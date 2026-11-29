@@ -9,7 +9,12 @@ import { resolveBatchTrackLines, resolveMusicInput } from '../providers';
 import { sanitizeThumbnailUrl } from '../providers/youtubeSearchParsers';
 import type { ResolvedTrackMetadata } from '../providers/types';
 import { roomManager } from '../roomManager';
-import { broadcastRoomPlayback, broadcastRoomToast, emitImportProgressToUser } from '../socket';
+import {
+  broadcastRoomPlayback,
+  broadcastRoomToast,
+  emitImportProgressToUser,
+  emitRoomInviteToUser,
+} from '../socket';
 
 const router = Router();
 router.use(requireAuth);
@@ -338,6 +343,81 @@ router.post('/:code/batch-tracks', async (req: AuthedRequest, res) => {
     });
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to match track list.',
+    });
+  }
+});
+
+const createInviteSchema = z.object({
+  targetUserId: z.number().int().positive(),
+});
+
+router.get('/:code/invitable-users', async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    const member = room.members.get(req.user!.id);
+    if (!member || member.kicked) {
+      res.status(403).json({ error: 'Join the room before inviting others.' });
+      return;
+    }
+
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const users = await roomManager.listInvitableUsers(room, req.user!.id, q);
+    res.json({ users });
+  } catch (err) {
+    logger.error('invitable_users_error', {
+      roomCode: req.params.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Failed to search users.' });
+  }
+});
+
+router.post('/:code/invites', async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    const member = room.members.get(req.user!.id);
+    if (!member || member.kicked) {
+      res.status(403).json({ error: 'Join the room before inviting others.' });
+      return;
+    }
+
+    const parsed = createInviteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Choose a valid user to invite.' });
+      return;
+    }
+
+    const { invite, targetUsername } = await roomManager.createRoomInvite(
+      room,
+      req.user!,
+      parsed.data.targetUserId
+    );
+    emitRoomInviteToUser(parsed.data.targetUserId, invite);
+
+    logger.info('room_invite_sent', {
+      roomCode: room.code,
+      inviter: req.user!.username,
+      invitee: targetUsername,
+    });
+
+    res.status(201).json({ ok: true, invite, targetUsername });
+  } catch (err) {
+    logger.warn('create_invite_error', {
+      roomCode: req.params.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Could not send invitation.',
     });
   }
 });

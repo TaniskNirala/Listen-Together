@@ -15,6 +15,7 @@ import { pruneExpiredCache } from './src/server/providers/cache';
 import authRoutes from './src/server/routes/authRoutes';
 import adminRoutes from './src/server/routes/adminRoutes';
 import roomRoutes from './src/server/routes/roomRoutes';
+import inviteRoutes from './src/server/routes/inviteRoutes';
 import musicRoutes from './src/server/routes/musicRoutes';
 
 const startedAt = Date.now();
@@ -151,6 +152,7 @@ async function bootstrap() {
   app.use('/api/auth', authRoutes);
   app.use('/api/admin', adminRoutes);
   app.use('/api/rooms', roomRoutes);
+  app.use('/api/invites', inviteRoutes);
   app.use('/api/music', musicRoutes);
 
   app.use('/api', (_req, res) => {

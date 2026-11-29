@@ -1,7 +1,7 @@
 import { logger } from './logger';
 import { searchYouTube } from './providers/youtube';
 import type { ResolvedTrackMetadata } from './providers/types';
-import type { RoomRuntime } from './roomManager';
+import { roomManager, type RoomRuntime } from './roomManager';
 import {
   buildAutoplaySearchQueries,
   buildAutoplayTasteProfile,
@@ -14,18 +14,20 @@ export interface AutoplayPickResult {
 }
 
 /**
- * Selects the next Autoplay track for a room by reading its play history,
- * respecting user customization (mode, moodHint, duration, repeats),
- * and adapting away from disliked songs & blocked artists.
+ * Selects the next Autoplay track for a room by reading its play history
+ * and the individual song likes of room members, respecting customization
+ * (mode, moodHint, duration, repeats), and adapting away from dislikes.
  */
 export async function pickAutoplayTrackForRoom(
   room: RoomRuntime,
   options?: { extraExcludedYoutubeIds?: string[]; avoidArtists?: string[] }
 ): Promise<AutoplayPickResult | null> {
+  const memberLikes = await roomManager.getOnlineMemberLikesForAutoplay(room);
   const profile = buildAutoplayTasteProfile(
     room.history,
     room.playback.currentTrack,
-    room.autoplay
+    room.autoplay,
+    memberLikes
   );
 
   for (const id of options?.extraExcludedYoutubeIds || []) {

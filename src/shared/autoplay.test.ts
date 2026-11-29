@@ -173,3 +173,62 @@ test('rankAutoplayCandidates skips 24/7 radio livestreams and respects avoidArti
     ['fresh-song']
   );
 });
+
+test('buildAutoplayTasteProfile learns from individual member likes and prioritizes multi-member consensus', () => {
+  const config = sanitizeAutoplayConfig({ enabled: true, mode: 'similar', moodHint: '' });
+
+  // Brand-new room with empty history, but alice and bob both liked Daft Punk while only alice liked Coldplay
+  const memberLikes = [
+    {
+      youtubeId: 'dp-1',
+      title: 'Instant Crush',
+      artist: 'Daft Punk',
+      userId: 1,
+      username: 'alice',
+      createdAt: '2026-11-29T10:00:00.000Z',
+    },
+    {
+      youtubeId: 'dp-1',
+      title: 'Instant Crush',
+      artist: 'Daft Punk',
+      userId: 2,
+      username: 'bob',
+      createdAt: '2026-11-29T10:01:00.000Z',
+    },
+    {
+      youtubeId: 'cp-1',
+      title: 'Clocks',
+      artist: 'Coldplay',
+      userId: 1,
+      username: 'alice',
+      createdAt: '2026-11-29T10:02:00.000Z',
+    },
+  ];
+
+  const profile = buildAutoplayTasteProfile([], null, config, memberLikes);
+  assert.deepEqual(profile.contributingMembers.sort(), ['alice', 'bob']);
+  assert.equal(profile.seedTracks[0].artist, 'Daft Punk');
+  assert.deepEqual(profile.seedTracks[0].likedBy, ['alice', 'bob']);
+
+  const queries = buildAutoplaySearchQueries(profile, config, 0);
+  assert.match(queries[0].query.toLowerCase(), /daft punk/);
+  assert.match(queries[0].reason, /Loved by alice & bob/i);
+
+  const ranked = rankAutoplayCandidates(
+    [
+      { youtubeId: 'cand-cp', title: 'Viva La Vida', artist: 'Coldplay', durationSec: 242 },
+      { youtubeId: 'cand-dp', title: 'Digital Love', artist: 'Daft Punk', durationSec: 298 },
+    ],
+    {
+      profile,
+      config,
+      currentTrack: null,
+      queue: [],
+      history: [],
+      jitterSeed: 3,
+    }
+  );
+  assert.equal(ranked[0].candidate.youtubeId, 'cand-dp');
+  assert.ok(ranked[0].score > ranked[1].score);
+});
+

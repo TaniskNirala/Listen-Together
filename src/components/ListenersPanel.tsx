@@ -1,4 +1,4 @@
-import { Crown, Disc3, Shield, UserMinus } from 'lucide-react';
+import { Crown, Disc3, Shield, UserMinus, UserPlus } from 'lucide-react';
 import type { ControlMode, RoomListener } from '../shared/types';
 
 interface ListenersPanelProps {
@@ -6,6 +6,7 @@ interface ListenersPanelProps {
   currentUserId: number;
   controlMode: ControlMode;
   canManage: boolean;
+  onOpenInviteModal: () => void;
   onChangeControlMode: (mode: ControlMode) => void;
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
@@ -16,6 +17,7 @@ export function ListenersPanel({
   currentUserId,
   controlMode,
   canManage,
+  onOpenInviteModal,
   onChangeControlMode,
   onChangeMemberRole,
   onKickMember,
@@ -65,9 +67,19 @@ export function ListenersPanel({
 
       {/* Online Listeners List */}
       <div className="flex-1 overflow-y-auto px-4 py-3">
-        <p className="mb-2 text-xs text-slate-500 tabular-nums dark:text-slate-400">
-          {listeners.length} {listeners.length === 1 ? 'listener' : 'listeners'} in room
-        </p>
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+            {listeners.length} {listeners.length === 1 ? 'listener' : 'listeners'} in room
+          </p>
+          <button
+            type="button"
+            onClick={onOpenInviteModal}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-200 dark:hover:bg-[#242C3D]"
+          >
+            <UserPlus className="h-3 w-3" aria-hidden="true" />
+            Invite
+          </button>
+        </div>
 
         <ul className="divide-y divide-slate-200/70 dark:divide-[#1E2636]">
           {listeners.map((member) => {

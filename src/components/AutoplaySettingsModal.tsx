@@ -6,6 +6,8 @@ import { normalizeArtistKey } from '../shared/autoplay';
 interface AutoplaySettingsModalProps {
   config: AutoplayConfig;
   historyCount: number;
+  likeCount: number;
+  uniqueLikers: number;
   canControl: boolean;
   onSave: (patch: Partial<AutoplayConfig>) => void;
   onClose: () => void;
@@ -44,6 +46,8 @@ const DURATION_OPTIONS = [
 export function AutoplaySettingsModal({
   config,
   historyCount,
+  likeCount,
+  uniqueLikers,
   canControl,
   onSave,
   onClose,
@@ -120,10 +124,13 @@ export function AutoplaySettingsModal({
               >
                 Customize Autoplay
               </h2>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {historyCount > 0
-                  ? `Learning from ${historyCount} track${historyCount === 1 ? '' : 's'} in room history`
-                  : 'Plays automatically when the queue finishes'}
+              <p
+                data-testid="autoplay-taste-summary"
+                className="text-[11px] text-slate-500 dark:text-slate-400"
+              >
+                {historyCount > 0 || likeCount > 0
+                  ? `Learning from ${historyCount} history track${historyCount === 1 ? '' : 's'} · ${likeCount} like${likeCount === 1 ? '' : 's'}${uniqueLikers > 0 ? ` across ${uniqueLikers} member${uniqueLikers === 1 ? '' : 's'}` : ''}`
+                  : 'Learns from room history and each member’s song likes'}
               </p>
             </div>
           </div>
@@ -146,7 +153,7 @@ export function AutoplaySettingsModal({
                   Autoplay when queue ends
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Automatically picks and plays matching music from your history.
+                  Blends room history with individual song likes from everyone listening.
                 </p>
               </div>
               <button

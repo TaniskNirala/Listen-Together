@@ -98,6 +98,34 @@ export interface RoomPlaybackState {
   version: number;
 }
 
+export interface TrackLikeRecord {
+  youtubeId: string;
+  title: string;
+  artist: string;
+  userId: number;
+  username: string;
+  createdAt: string;
+}
+
+export interface RoomInvite {
+  id: number;
+  roomId: number;
+  roomCode: string;
+  roomName: string;
+  hasPassword: boolean;
+  inviterUserId: number;
+  inviterUsername: string;
+  createdAt: string;
+}
+
+export interface InvitableUser {
+  id: number;
+  username: string;
+  online: boolean;
+  alreadyInRoom: boolean;
+  alreadyInvited: boolean;
+}
+
 export interface RoomFullState {
   id: number;
   code: string;
@@ -111,6 +139,7 @@ export interface RoomFullState {
   listeners: RoomListener[];
   chat: ChatMessage[];
   history: HistoryItem[];
+  likes: TrackLikeRecord[];
 }
 
 export interface RoomSummary {

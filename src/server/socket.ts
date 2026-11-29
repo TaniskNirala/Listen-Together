@@ -14,7 +14,7 @@ import {
 import { roomManager, type RoomRuntime } from './roomManager';
 import { pickAutoplayTrackForRoom } from './autoplayService';
 import { normalizeReactionEmoji } from '../shared/validation';
-import type { AuthUser, PlaylistImportProgress, ReactionEvent } from '../shared/types';
+import type { AuthUser, PlaylistImportProgress, ReactionEvent, RoomInvite } from '../shared/types';
 
 let ioInstance: SocketIOServer | null = null;
 
@@ -32,8 +32,16 @@ type AuthedSocket = Socket<AnyEventMap, AnyEventMap, AnyEventMap, SocketData>;
 const joinSchema = z.object({
   code: z.string().trim().min(3).max(16),
   password: z.string().max(64).optional(),
+  inviteId: z.number().int().positive().optional(),
   tabActive: z.boolean().optional(),
   inChat: z.boolean().optional(),
+});
+
+const trackLikeToggleSchema = z.object({
+  youtubeId: z.string().regex(/^[a-zA-Z0-9_-]{11}$/, 'Invalid track ID.'),
+  title: z.string().trim().min(1).max(200),
+  artist: z.string().trim().min(1).max(120).default('YouTube'),
+  durationSec: z.number().int().min(0).max(86_400).optional(),
 });
 
 const presenceSchema = z.object({
@@ -55,6 +63,10 @@ const reorderSchema = z.object({
   fromIndex: z.number().int().min(0),
   toIndex: z.number().int().min(0),
   clientEventId: z.string().max(80).optional(),
+});
+
+const historyRemoveSchema = z.object({
+  historyId: z.number().int().positive(),
 });
 
 const repeatSchema = z.object({
@@ -163,6 +175,21 @@ function broadcastAutoplayStatus(roomCode: string, loading: boolean): void {
   ioInstance.to(getRoomChannel(roomCode)).emit('room:autoplay_status', { loading });
 }
 
+export function broadcastRoomLikes(room: RoomRuntime): void {
+  if (!ioInstance) return;
+  ioInstance.to(getRoomChannel(room.code)).emit('room:likes', {
+    likes: [...room.likes],
+  });
+}
+
+export function emitRoomInviteToUser(inviteeUserId: number, invite: RoomInvite): void {
+  if (!ioInstance) return;
+  const socketIds = roomManager.getSocketIdsForUser(inviteeUserId);
+  for (const sid of socketIds) {
+    ioInstance.to(sid).emit('room:invite_received', { invite });
+  }
+}
+
 async function maybeFillWithAutoplay(
   room: RoomRuntime,
   options?: { excludedYoutubeIds?: string[]; avoidArtists?: string[] }
@@ -244,10 +271,13 @@ export function syncUserRenameAcrossSockets(userId: number, updatedUser: AuthUse
     }
   }
 
-  for (const { room, playbackChanged, chatChanged } of affectedRooms) {
+  for (const { room, playbackChanged, chatChanged, likesChanged } of affectedRooms) {
     broadcastRoomListeners(room);
     if (playbackChanged) {
       broadcastRoomPlayback(room);
+    }
+    if (likesChanged) {
+      broadcastRoomLikes(room);
     }
     if (chatChanged) {
       ioInstance.to(getRoomChannel(room.code)).emit('chat:user_renamed', {
@@ -353,6 +383,7 @@ export function attachSocketServer(
           user: socket.data.user,
           socketId: socket.id,
           password: parsed.data.password,
+          inviteId: parsed.data.inviteId,
           tabActive: parsed.data.tabActive,
           inChat: parsed.data.inChat,
         });
@@ -682,6 +713,88 @@ export function attachSocketServer(
         ack?.({ ok });
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Reorder failed.' });
+      }
+    });
+
+    socket.on('history:remove', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+        if (
+          !canControlPlayback({
+            globalRole: user.role,
+            roomRole: ctx.roomRole,
+            controlMode: ctx.room.controlMode,
+          })
+        ) {
+          return ack?.({ ok: false, error: 'Only DJs and the host can edit room history.' });
+        }
+
+        const parsed = historyRemoveSchema.safeParse(rawPayload);
+        if (!parsed.success) return ack?.({ ok: false, error: 'Invalid history item.' });
+
+        const removed = await roomManager.removeHistoryItem(ctx.room, parsed.data.historyId);
+        if (removed) {
+          broadcastRoomPlayback(ctx.room);
+        }
+        ack?.({ ok: removed });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not delete from history.',
+        });
+      }
+    });
+
+    socket.on('history:clear', async (_rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+        if (
+          !canControlPlayback({
+            globalRole: user.role,
+            roomRole: ctx.roomRole,
+            controlMode: ctx.room.controlMode,
+          })
+        ) {
+          return ack?.({ ok: false, error: 'Only DJs and the host can clear room history.' });
+        }
+
+        await roomManager.clearHistory(ctx.room);
+        broadcastRoomPlayback(ctx.room);
+        broadcastRoomToast(ctx.room.code, 'Cleared room play history.', 'info');
+        ack?.({ ok: true });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not clear history.',
+        });
+      }
+    });
+
+    // Individual member song like toggle — available to ALL active room members (host, DJ, or listener)
+    socket.on('track:toggle_like', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+
+        const parsed = trackLikeToggleSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Invalid track details.' });
+        }
+
+        const result = await roomManager.toggleTrackLike(
+          ctx.room,
+          socket.data.user,
+          parsed.data
+        );
+        broadcastRoomLikes(ctx.room);
+        ack?.({ ok: true, liked: result.liked });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not update song like.',
+        });
       }
     });
 

@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   GripVertical,
+  Heart,
   History,
   ListMusic,
   Play,
@@ -11,11 +12,15 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatDuration } from '../shared/sync';
-import type { AutoplayConfig, HistoryItem, Track } from '../shared/types';
+import { parseOneBasedQueuePosition } from '../shared/queueOrder';
+import { summarizeTrackLikes } from '../shared/likesAndInvites';
+import type { AutoplayConfig, HistoryItem, Track, TrackLikeRecord } from '../shared/types';
 
 interface QueuePanelProps {
   queue: Track[];
   history: HistoryItem[];
+  likes: TrackLikeRecord[];
+  currentUserId: number;
   autoplay: AutoplayConfig;
   autoplayLoading: boolean;
   canControl: boolean;
@@ -25,11 +30,16 @@ interface QueuePanelProps {
   onPlayNow: (trackId: string) => void;
   onRemove: (trackId: string) => void;
   onReorder: (fromIndex: number, toIndex: number) => void;
+  onRemoveHistoryItem: (historyId: number) => void;
+  onClearHistory: () => void;
+  onToggleLikeTrack: (track: Pick<Track, 'youtubeId' | 'title' | 'artist' | 'durationSec'>) => void;
 }
 
 export function QueuePanel({
   queue,
   history,
+  likes,
+  currentUserId,
   autoplay,
   autoplayLoading,
   canControl,
@@ -39,6 +49,9 @@ export function QueuePanel({
   onPlayNow,
   onRemove,
   onReorder,
+  onRemoveHistoryItem,
+  onClearHistory,
+  onToggleLikeTrack,
 }: QueuePanelProps) {
   const [subTab, setSubTab] = useState<'upnext' | 'history'>('upnext');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
@@ -73,10 +86,11 @@ export function QueuePanel({
           >
             <History className="h-3.5 w-3.5" aria-hidden="true" />
             <span>History</span>
+            <span className="font-mono text-[11px] tabular-nums opacity-75">{history.length}</span>
           </button>
         </div>
 
-        {canControl && queue.length > 0 && (
+        {subTab === 'upnext' && canControl && queue.length > 0 && (
           <button
             type="button"
             onClick={onOpenAddModal}
@@ -84,6 +98,19 @@ export function QueuePanel({
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             Add
+          </button>
+        )}
+
+        {subTab === 'history' && canControl && history.length > 0 && (
+          <button
+            type="button"
+            data-testid="clear-history-btn"
+            onClick={onClearHistory}
+            title="Clear all room play history"
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-600 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-300 dark:hover:border-red-500/40 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Clear
           </button>
         )}
       </div>
@@ -174,10 +201,48 @@ export function QueuePanel({
                   >
                     {canControl && (
                       <span
-                        className="hidden cursor-grab text-slate-400 sm:inline-flex"
+                        className="hidden cursor-grab text-slate-400 active:cursor-grabbing sm:inline-flex"
+                        title="Drag to reorder"
                         aria-hidden="true"
                       >
                         <GripVertical className="h-4 w-4" />
+                      </span>
+                    )}
+
+                    {/* Direct 1-based Queue Position Selector (works on desktop & mobile touch) */}
+                    {canControl && queue.length > 1 ? (
+                      <select
+                        data-testid={`queue-pos-select-${idx}`}
+                        aria-label={`Change queue position for ${track.title}`}
+                        title="Change queue position"
+                        value={idx + 1}
+                        onChange={(e) => {
+                          const targetIdx = parseOneBasedQueuePosition(
+                            Number(e.target.value),
+                            queue.length
+                          );
+                          if (targetIdx !== null && targetIdx !== idx) {
+                            onReorder(idx, targetIdx);
+                          }
+                        }}
+                        className={`h-7 w-11 shrink-0 cursor-pointer rounded-lg border px-1 text-center font-mono text-[11px] font-semibold tabular-nums transition-colors focus:border-orange-500 focus:outline-none ${
+                          idx === 0
+                            ? 'border-orange-500/35 bg-orange-500/10 text-orange-600 dark:text-orange-400'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 dark:border-[#242C3D] dark:bg-[#0B0E14] dark:text-slate-300'
+                        }`}
+                      >
+                        {queue.map((_, posIdx) => (
+                          <option key={posIdx} value={posIdx + 1}>
+                            #{posIdx + 1}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span
+                        className="inline-flex h-7 w-8 shrink-0 items-center justify-center font-mono text-[11px] font-semibold text-slate-400 tabular-nums dark:text-slate-500"
+                        aria-label={`Queue position ${idx + 1}`}
+                      >
+                        #{idx + 1}
                       </span>
                     )}
 
@@ -215,50 +280,91 @@ export function QueuePanel({
                       </div>
                     </div>
 
-                    {canControl && (
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => onPlayNow(track.id)}
-                          aria-label={`Play ${track.title} now`}
-                          title="Play now"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-orange-600 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-orange-400"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                        </button>
-                        {idx > 0 && (
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {(() => {
+                        const likeInfo = summarizeTrackLikes(likes, track.youtubeId, currentUserId);
+                        return (
                           <button
                             type="button"
-                            onClick={() => onReorder(idx, idx - 1)}
-                            aria-label={`Move ${track.title} up`}
-                            title="Move up"
-                            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-slate-100"
+                            data-testid={`queue-like-btn-${idx}`}
+                            aria-pressed={likeInfo.likedByMe}
+                            aria-label={
+                              likeInfo.likedByMe
+                                ? `Unlike ${track.title}`
+                                : `Like ${track.title}`
+                            }
+                            title={
+                              likeInfo.label ||
+                              'Like this song so Autoplay learns your taste'
+                            }
+                            onClick={() =>
+                              onToggleLikeTrack({
+                                youtubeId: track.youtubeId,
+                                title: track.title,
+                                artist: track.artist,
+                                durationSec: track.durationSec,
+                              })
+                            }
+                            className={`inline-flex h-8 items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] font-medium tabular-nums transition-colors ${
+                              likeInfo.likedByMe
+                                ? 'text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10'
+                                : 'text-slate-400 hover:bg-slate-200 hover:text-rose-600 dark:text-slate-500 dark:hover:bg-[#242C3D] dark:hover:text-rose-400'
+                            }`}
                           >
-                            <ArrowUp className="h-3.5 w-3.5" />
+                            <Heart
+                              className={`h-3.5 w-3.5 ${likeInfo.likedByMe ? 'fill-current' : ''}`}
+                              aria-hidden="true"
+                            />
+                            {likeInfo.count > 0 && <span>{likeInfo.count}</span>}
                           </button>
-                        )}
-                        {idx < queue.length - 1 && (
+                        );
+                      })()}
+
+                      {canControl && (
+                        <>
                           <button
                             type="button"
-                            onClick={() => onReorder(idx, idx + 1)}
-                            aria-label={`Move ${track.title} down`}
-                            title="Move down"
-                            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-slate-100"
+                            onClick={() => onPlayNow(track.id)}
+                            aria-label={`Play ${track.title} now`}
+                            title="Play now"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-orange-600 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-orange-400"
                           >
-                            <ArrowDown className="h-3.5 w-3.5" />
+                            <Play className="h-3.5 w-3.5" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onRemove(track.id)}
-                          aria-label={`Remove ${track.title} from queue`}
-                          title="Remove"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )}
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onReorder(idx, idx - 1)}
+                              aria-label={`Move ${track.title} up`}
+                              title="Move up"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-slate-100"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {idx < queue.length - 1 && (
+                            <button
+                              type="button"
+                              onClick={() => onReorder(idx, idx + 1)}
+                              aria-label={`Move ${track.title} down`}
+                              title="Move down"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-slate-100"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onRemove(track.id)}
+                            aria-label={`Remove ${track.title} from queue`}
+                            title="Remove"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </li>
                 );
               })}
@@ -270,24 +376,77 @@ export function QueuePanel({
           </div>
         ) : (
           <ul className="divide-y divide-slate-200/70 dark:divide-[#1E2636]">
-            {history.map((item) => (
-              <li key={item.id} className="flex items-center gap-3 px-2 py-2.5">
-                <img
-                  src={item.track.thumbnailUrl}
-                  alt={item.track.title}
-                  referrerPolicy="no-referrer"
-                  className="h-9 w-12 shrink-0 rounded-md bg-slate-200 object-cover opacity-80 dark:bg-[#1A202E]"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm text-slate-800 dark:text-slate-200">
-                    {item.track.title}
-                  </p>
-                  <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                    {item.track.artist} · Queued by {item.addedByUsername}
-                  </p>
-                </div>
-              </li>
-            ))}
+            {history.map((item) => {
+              const likeInfo = summarizeTrackLikes(likes, item.track.youtubeId, currentUserId);
+              return (
+                <li
+                  key={item.id}
+                  data-testid={`history-item-${item.id}`}
+                  className="group flex items-center gap-3 px-2 py-2.5"
+                >
+                  <img
+                    src={item.track.thumbnailUrl}
+                    alt={item.track.title}
+                    referrerPolicy="no-referrer"
+                    className="h-9 w-12 shrink-0 rounded-md bg-slate-200 object-cover opacity-80 dark:bg-[#1A202E]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm text-slate-800 dark:text-slate-200">
+                      {item.track.title}
+                    </p>
+                    <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                      {item.track.artist} · Queued by {item.addedByUsername}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      data-testid={`history-like-btn-${item.id}`}
+                      aria-pressed={likeInfo.likedByMe}
+                      aria-label={
+                        likeInfo.likedByMe
+                          ? `Unlike ${item.track.title}`
+                          : `Like ${item.track.title}`
+                      }
+                      title={
+                        likeInfo.label || 'Like this song so Autoplay learns your taste'
+                      }
+                      onClick={() =>
+                        onToggleLikeTrack({
+                          youtubeId: item.track.youtubeId,
+                          title: item.track.title,
+                          artist: item.track.artist,
+                          durationSec: item.track.durationSec,
+                        })
+                      }
+                      className={`inline-flex h-8 items-center justify-center gap-1 rounded-lg px-1.5 text-[11px] font-medium tabular-nums transition-colors ${
+                        likeInfo.likedByMe
+                          ? 'text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10'
+                          : 'text-slate-400 hover:bg-slate-200 hover:text-rose-600 dark:text-slate-500 dark:hover:bg-[#242C3D] dark:hover:text-rose-400'
+                      }`}
+                    >
+                      <Heart
+                        className={`h-3.5 w-3.5 ${likeInfo.likedByMe ? 'fill-current' : ''}`}
+                        aria-hidden="true"
+                      />
+                      {likeInfo.count > 0 && <span>{likeInfo.count}</span>}
+                    </button>
+                    {canControl && (
+                      <button
+                        type="button"
+                        data-testid="delete-history-item"
+                        onClick={() => onRemoveHistoryItem(item.id)}
+                        aria-label={`Delete ${item.track.title} from history`}
+                        title="Delete from history"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:text-slate-500 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

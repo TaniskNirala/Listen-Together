@@ -10,6 +10,8 @@ import {
   cloneDefaultAutoplayConfig,
   sanitizeAutoplayConfig,
 } from '../shared/autoplay';
+import { removeHistoryById, reorderArrayItem } from '../shared/queueOrder';
+import { canInviteUserToRoom, toggleTrackLikeInList } from '../shared/likesAndInvites';
 import { buildReplySnippet } from '../shared/validation';
 import type {
   AuthUser,
@@ -18,13 +20,16 @@ import type {
   ChatReplyReference,
   ControlMode,
   HistoryItem,
+  InvitableUser,
   RepeatMode,
   RoomFullState,
+  RoomInvite,
   RoomListener,
   RoomPlaybackState,
   RoomRole,
   RoomSummary,
   Track,
+  TrackLikeRecord,
 } from '../shared/types';
 import type { ResolvedTrackMetadata } from './providers/types';
 
@@ -82,6 +87,15 @@ interface ChatRow {
   created_at: string;
 }
 
+interface TrackLikeRow {
+  youtube_id: string;
+  title: string;
+  artist: string;
+  user_id: number;
+  username: string;
+  created_at: string;
+}
+
 export interface RoomRuntime {
   id: number;
   code: string;
@@ -98,6 +112,7 @@ export interface RoomRuntime {
   onlineSockets: Map<number, Set<string>>;
   chat: ChatMessage[];
   history: HistoryItem[];
+  likes: TrackLikeRecord[];
   recentEventIds: Set<string>;
 }
 
@@ -337,6 +352,7 @@ class RoomManager {
       onlineSockets: new Map(),
       chat: [],
       history: [],
+      likes: [],
       recentEventIds: new Set(),
     };
 
@@ -366,7 +382,7 @@ class RoomManager {
     if (roomRes.rows.length === 0) return null;
     const row = roomRes.rows[0];
 
-    const [membersRes, queueRes, historyRes, chatRes] = await Promise.all([
+    const [membersRes, queueRes, historyRes, chatRes, likesRes] = await Promise.all([
       db.query<MemberRow>(
         `SELECT rm.room_id, rm.user_id, u.username, rm.role, rm.kicked
          FROM room_members rm
@@ -397,6 +413,15 @@ class RoomManager {
          ORDER BY created_at DESC
          LIMIT $2`,
         [row.id, config.maxChatMessages]
+      ),
+      db.query<TrackLikeRow>(
+        `SELECT tl.youtube_id, tl.title, tl.artist, tl.user_id, u.username, tl.created_at
+         FROM track_likes tl
+         JOIN users u ON u.id = tl.user_id
+         WHERE tl.room_id = $1
+         ORDER BY tl.created_at DESC
+         LIMIT 200`,
+        [row.id]
       ),
     ]);
 
@@ -446,6 +471,15 @@ class RoomManager {
       }))
       .reverse();
 
+    const likes: TrackLikeRecord[] = likesRes.rows.map((l) => ({
+      youtubeId: l.youtube_id,
+      title: l.title,
+      artist: l.artist,
+      userId: l.user_id,
+      username: l.username,
+      createdAt: l.created_at,
+    }));
+
     const runtime: RoomRuntime = {
       id: row.id,
       code: row.code,
@@ -471,6 +505,7 @@ class RoomManager {
       onlineSockets: new Map(),
       chat,
       history,
+      likes,
       recentEventIds: new Set(),
     };
 
@@ -483,6 +518,7 @@ class RoomManager {
     user: AuthUser;
     socketId: string;
     password?: string;
+    inviteId?: number;
     tabActive?: boolean;
     inChat?: boolean;
   }): Promise<{ room: RoomRuntime; role: RoomRole }> {
@@ -496,10 +532,34 @@ class RoomManager {
       throw new Error('You have been removed from this room by the host.');
     }
 
+    // Check if the user has a valid room invitation (allows passwordless entry when invited)
+    let hasValidInvite = false;
+    if (params.inviteId) {
+      const inviteRes = await db.query<{ id: number }>(
+        `SELECT id FROM room_invites
+         WHERE id = $1 AND room_id = $2 AND invitee_user_id = $3 AND status IN ('pending', 'accepted')`,
+        [params.inviteId, room.id, params.user.id]
+      );
+      if (inviteRes.rows.length > 0) {
+        hasValidInvite = true;
+      }
+    } else if (room.passwordHash && !existingMember) {
+      // Also allow passwordless join if user has a pending invite to this room
+      const pendingInviteRes = await db.query<{ id: number }>(
+        `SELECT id FROM room_invites
+         WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'`,
+        [room.id, params.user.id]
+      );
+      if (pendingInviteRes.rows.length > 0) {
+        hasValidInvite = true;
+      }
+    }
+
     const alreadyMember = Boolean(existingMember && !existingMember.kicked);
     if (
       room.passwordHash &&
       !alreadyMember &&
+      !hasValidInvite &&
       params.user.id !== room.hostUserId &&
       params.user.role !== 'admin'
     ) {
@@ -510,6 +570,14 @@ class RoomManager {
         throw err;
       }
     }
+
+    // Mark any pending invite for this user + room as accepted upon joining
+    await db.query(
+      `UPDATE room_invites
+       SET status = 'accepted'
+       WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'`,
+      [room.id, params.user.id]
+    );
 
     const isAlreadyOnline = room.onlineSockets.has(params.user.id);
     if (!isAlreadyOnline && room.onlineSockets.size >= config.maxUsersPerRoom) {
@@ -618,6 +686,7 @@ class RoomManager {
       listeners: this.getListeners(room),
       chat: [...room.chat],
       history: [...room.history],
+      likes: [...room.likes],
     };
   }
 
@@ -947,21 +1016,31 @@ class RoomManager {
   }
 
   async reorderQueue(room: RoomRuntime, fromIndex: number, toIndex: number): Promise<boolean> {
-    const len = room.playback.queue.length;
-    if (
-      fromIndex < 0 ||
-      fromIndex >= len ||
-      toIndex < 0 ||
-      toIndex >= len ||
-      fromIndex === toIndex
-    ) {
-      return false;
-    }
-    const [moved] = room.playback.queue.splice(fromIndex, 1);
-    room.playback.queue.splice(toIndex, 0, moved);
+    const nextQueue = reorderArrayItem(room.playback.queue, fromIndex, toIndex);
+    if (!nextQueue) return false;
+    room.playback.queue = nextQueue;
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
     return true;
+  }
+
+  async removeHistoryItem(room: RoomRuntime, historyId: number): Promise<boolean> {
+    const res = await db.query(
+      'DELETE FROM play_history WHERE room_id = $1 AND id = $2 RETURNING id',
+      [room.id, historyId]
+    );
+    const { nextHistory, removed } = removeHistoryById(room.history, historyId);
+    if (removed) {
+      room.history = nextHistory;
+    }
+    return removed || res.rows.length > 0;
+  }
+
+  async clearHistory(room: RoomRuntime): Promise<number> {
+    const prevCount = room.history.length;
+    await db.query('DELETE FROM play_history WHERE room_id = $1', [room.id]);
+    room.history = [];
+    return prevCount;
   }
 
   async setRepeatMode(room: RoomRuntime, repeatMode: RepeatMode): Promise<void> {
@@ -1129,19 +1208,283 @@ class RoomManager {
   }
 
   /**
-   * Updates cached member, chat, and queue usernames across all loaded rooms when a user renames.
+   * Toggles an individual member's like on a track inside this room.
+   */
+  async toggleTrackLike(
+    room: RoomRuntime,
+    user: AuthUser,
+    input: { youtubeId: string; title: string; artist: string; durationSec?: number }
+  ): Promise<{ liked: boolean; likes: TrackLikeRecord[] }> {
+    const existingRes = await db.query<{ id: number }>(
+      `SELECT id FROM track_likes
+       WHERE room_id = $1 AND user_id = $2 AND youtube_id = $3`,
+      [room.id, user.id, input.youtubeId]
+    );
+
+    const nowIso = new Date().toISOString();
+    if (existingRes.rows.length > 0) {
+      await db.query(
+        `DELETE FROM track_likes
+         WHERE room_id = $1 AND user_id = $2 AND youtube_id = $3`,
+        [room.id, user.id, input.youtubeId]
+      );
+    } else {
+      await db.query(
+        `INSERT INTO track_likes (room_id, user_id, youtube_id, title, artist, duration_sec)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (room_id, user_id, youtube_id) DO NOTHING`,
+        [
+          room.id,
+          user.id,
+          input.youtubeId,
+          input.title.slice(0, 200),
+          input.artist.slice(0, 120),
+          Math.max(0, Math.round(input.durationSec || 0)),
+        ]
+      );
+    }
+
+    const { nextLikes, liked } = toggleTrackLikeInList(room.likes, {
+      youtubeId: input.youtubeId,
+      title: input.title.slice(0, 200),
+      artist: input.artist.slice(0, 120),
+      userId: user.id,
+      username: user.username,
+      createdAt: nowIso,
+    });
+    room.likes = nextLikes.slice(0, 200);
+    return { liked, likes: [...room.likes] };
+  }
+
+  /**
+   * Aggregates likes from this room AND recent personal likes of all currently online room members
+   * so Autoplay understands every listener's taste even in a brand-new room.
+   */
+  async getOnlineMemberLikesForAutoplay(room: RoomRuntime): Promise<TrackLikeRecord[]> {
+    const onlineUserIds = Array.from(room.onlineSockets.keys());
+    const combined: TrackLikeRecord[] = [...room.likes];
+    const seen = new Set(combined.map((l) => `${l.userId}:${l.youtubeId}`));
+
+    if (onlineUserIds.length > 0) {
+      const res = await db.query<TrackLikeRow>(
+        `SELECT tl.youtube_id, tl.title, tl.artist, tl.user_id, u.username, tl.created_at
+         FROM track_likes tl
+         JOIN users u ON u.id = tl.user_id
+         WHERE tl.user_id = ANY($1::int[])
+           AND tl.room_id <> $2
+         ORDER BY tl.created_at DESC
+         LIMIT 80`,
+        [onlineUserIds, room.id]
+      );
+      for (const row of res.rows) {
+        const key = `${row.user_id}:${row.youtube_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        combined.push({
+          youtubeId: row.youtube_id,
+          title: row.title,
+          artist: row.artist,
+          userId: row.user_id,
+          username: row.username,
+          createdAt: row.created_at,
+        });
+      }
+    }
+
+    return combined;
+  }
+
+  /**
+   * Lists active accounts eligible to invite into a room (exposes only safe public fields).
+   */
+  async listInvitableUsers(
+    room: RoomRuntime,
+    requesterUserId: number,
+    query = ''
+  ): Promise<InvitableUser[]> {
+    const cleanedQuery = query.trim().slice(0, 40);
+    const pattern = cleanedQuery ? `%${cleanedQuery}%` : '%';
+
+    const [usersRes, pendingRes] = await Promise.all([
+      db.query<{ id: number; username: string }>(
+        `SELECT id, username
+         FROM users
+         WHERE disabled = FALSE
+           AND id <> $1
+           AND username ILIKE $2
+         ORDER BY username ASC
+         LIMIT 30`,
+        [requesterUserId, pattern]
+      ),
+      db.query<{ invitee_user_id: number }>(
+        `SELECT invitee_user_id
+         FROM room_invites
+         WHERE room_id = $1 AND status = 'pending'`,
+        [room.id]
+      ),
+    ]);
+
+    const invitedSet = new Set(pendingRes.rows.map((r) => r.invitee_user_id));
+
+    const results: InvitableUser[] = [];
+    for (const u of usersRes.rows) {
+      const member = room.members.get(u.id);
+      if (member?.kicked) continue;
+      const presence = this.getUserOnlinePresence(u.id);
+      const alreadyInRoom = room.onlineSockets.has(u.id);
+      results.push({
+        id: u.id,
+        username: u.username,
+        online: presence.online,
+        alreadyInRoom,
+        alreadyInvited: !alreadyInRoom && invitedSet.has(u.id),
+      });
+    }
+
+    // Sort online users first, then not-yet-in-room, then alphabetical
+    results.sort((a, b) => {
+      if (a.alreadyInRoom !== b.alreadyInRoom) return a.alreadyInRoom ? 1 : -1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.username.localeCompare(b.username);
+    });
+
+    return results;
+  }
+
+  async createRoomInvite(
+    room: RoomRuntime,
+    inviter: AuthUser,
+    targetUserId: number
+  ): Promise<{ invite: RoomInvite; targetUsername: string }> {
+    const targetRes = await db.query<{ id: number; username: string; disabled: boolean }>(
+      'SELECT id, username, disabled FROM users WHERE id = $1',
+      [targetUserId]
+    );
+    const target = targetRes.rows[0];
+    if (!target) {
+      throw new Error('User not found.');
+    }
+
+    const member = room.members.get(target.id);
+    const check = canInviteUserToRoom({
+      inviterUserId: inviter.id,
+      targetUserId: target.id,
+      targetDisabled: target.disabled,
+      targetKicked: Boolean(member?.kicked),
+      targetAlreadyOnlineInRoom: room.onlineSockets.has(target.id),
+    });
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+
+    const res = await db.query<{ id: number; created_at: string }>(
+      `INSERT INTO room_invites (room_id, inviter_user_id, invitee_user_id, status, created_at)
+       VALUES ($1, $2, $3, 'pending', NOW())
+       ON CONFLICT (room_id, invitee_user_id)
+       DO UPDATE SET inviter_user_id = EXCLUDED.inviter_user_id,
+                     status = 'pending',
+                     created_at = NOW()
+       RETURNING id, created_at`,
+      [room.id, inviter.id, target.id]
+    );
+
+    const row = res.rows[0];
+    return {
+      targetUsername: target.username,
+      invite: {
+        id: row.id,
+        roomId: room.id,
+        roomCode: room.code,
+        roomName: room.name,
+        hasPassword: room.hasPassword,
+        inviterUserId: inviter.id,
+        inviterUsername: inviter.username,
+        createdAt: row.created_at,
+      },
+    };
+  }
+
+  async listPendingInvitesForUser(userId: number): Promise<RoomInvite[]> {
+    const res = await db.query<{
+      id: number;
+      room_id: number;
+      room_code: string;
+      room_name: string;
+      password_hash: string | null;
+      inviter_user_id: number;
+      inviter_username: string;
+      created_at: string;
+    }>(
+      `SELECT ri.id, ri.room_id, r.code AS room_code, r.name AS room_name,
+              r.password_hash, ri.inviter_user_id, u.username AS inviter_username, ri.created_at
+       FROM room_invites ri
+       JOIN rooms r ON r.id = ri.room_id
+       JOIN users u ON u.id = ri.inviter_user_id
+       WHERE ri.invitee_user_id = $1
+         AND ri.status = 'pending'
+       ORDER BY ri.created_at DESC
+       LIMIT 20`,
+      [userId]
+    );
+
+    return res.rows.map((r) => ({
+      id: r.id,
+      roomId: r.room_id,
+      roomCode: r.room_code,
+      roomName: r.room_name,
+      hasPassword: Boolean(r.password_hash),
+      inviterUserId: r.inviter_user_id,
+      inviterUsername: r.inviter_username,
+      createdAt: r.created_at,
+    }));
+  }
+
+  async respondToInvite(
+    inviteId: number,
+    userId: number,
+    action: 'accept' | 'decline'
+  ): Promise<{ roomCode: string; roomName: string } | null> {
+    const nextStatus = action === 'accept' ? 'accepted' : 'declined';
+    const res = await db.query<{ room_code: string; room_name: string }>(
+      `UPDATE room_invites ri
+       SET status = $3
+       FROM rooms r
+       WHERE ri.id = $1
+         AND ri.invitee_user_id = $2
+         AND ri.status = 'pending'
+         AND r.id = ri.room_id
+       RETURNING r.code AS room_code, r.name AS room_name`,
+      [inviteId, userId, nextStatus]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return { roomCode: row.room_code, roomName: row.room_name };
+  }
+
+  /**
+   * Updates cached member, chat, queue, and like usernames across all loaded rooms when a user renames.
    */
   updateUsernameInMemory(
     userId: number,
     newUsername: string
-  ): Array<{ room: RoomRuntime; playbackChanged: boolean; chatChanged: boolean }> {
-    const affected: Array<{ room: RoomRuntime; playbackChanged: boolean; chatChanged: boolean }> =
-      [];
+  ): Array<{
+    room: RoomRuntime;
+    playbackChanged: boolean;
+    chatChanged: boolean;
+    likesChanged: boolean;
+  }> {
+    const affected: Array<{
+      room: RoomRuntime;
+      playbackChanged: boolean;
+      chatChanged: boolean;
+      likesChanged: boolean;
+    }> = [];
 
     for (const room of this.roomsByCode.values()) {
       let memberChanged = false;
       let playbackChanged = false;
       let chatChanged = false;
+      let likesChanged = false;
 
       const member = room.members.get(userId);
       if (member && member.username !== newUsername) {
@@ -1174,8 +1517,15 @@ class RoomManager {
         }
       }
 
-      if (memberChanged || playbackChanged || chatChanged) {
-        affected.push({ room, playbackChanged, chatChanged });
+      for (let i = 0; i < room.likes.length; i++) {
+        if (room.likes[i].userId === userId && room.likes[i].username !== newUsername) {
+          room.likes[i] = { ...room.likes[i], username: newUsername };
+          likesChanged = true;
+        }
+      }
+
+      if (memberChanged || playbackChanged || chatChanged || likesChanged) {
+        affected.push({ room, playbackChanged, chatChanged, likesChanged });
       }
     }
 

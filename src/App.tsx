@@ -20,6 +20,7 @@ import { LobbyView } from './components/LobbyView';
 import { AdminPanel } from './components/AdminPanel';
 import { RoomView } from './components/RoomView';
 import { ChangeUsernameModal } from './components/ChangeUsernameModal';
+import { InviteNotificationBanner } from './components/InviteNotificationBanner';
 import { ReconnectingOverlay } from './components/ReconnectingOverlay';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
 import type {
@@ -32,9 +33,12 @@ import type {
   ReactionEvent,
   RepeatMode,
   RoomFullState,
+  RoomInvite,
   RoomListener,
   RoomPlaybackState,
   RoomRole,
+  Track,
+  TrackLikeRecord,
 } from './shared/types';
 
 function readRoomCodeFromUrl(): string | null {
@@ -65,6 +69,7 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
+  const [pendingInvites, setPendingInvites] = useState<RoomInvite[]>([]);
   const [notificationSoundEnabled, setNotificationSoundEnabled] = useState<boolean>(() =>
     readNotificationSoundPreference()
   );
@@ -142,7 +147,7 @@ export default function App() {
   }, [notify]);
 
   const joinRoomViaSocket = useCallback(
-    (code: string, password?: string) => {
+    (code: string, password?: string, inviteId?: number) => {
       const s = getSocket();
       const normalized = code.trim().toUpperCase();
       activeRoomPasswordRef.current = password;
@@ -161,6 +166,7 @@ export default function App() {
         {
           code: normalized,
           password,
+          inviteId,
           tabActive: isVisible,
           inChat: isVisible && isRejoiningSameRoom ? latestPresenceRef.current.inChat : false,
         },
@@ -183,6 +189,7 @@ export default function App() {
             setPasswordPromptCode(null);
             setPendingRoomCode(null);
             setActiveRoom(resp.state);
+            setPendingInvites((prev) => prev.filter((inv) => inv.roomCode !== resp.state!.code));
             setActiveView('room');
             if (window.location.pathname !== `/room/${resp.state.code}`) {
               window.history.replaceState(null, '', `/room/${resp.state.code}`);
@@ -194,6 +201,25 @@ export default function App() {
     },
     [notify, refreshClock]
   );
+
+  // Load persisted pending room invitations whenever user signs in
+  useEffect(() => {
+    if (!userId) {
+      setPendingInvites([]);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ invites: RoomInvite[] }>('/api/invites')
+      .then((data) => {
+        if (!cancelled) setPendingInvites(data.invites || []);
+      })
+      .catch(() => {
+        // Non-fatal on initial load
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
 
   // Manage Socket.IO lifecycle, auto-reconnect, retry countdown, and room resync
   useEffect(() => {
@@ -411,6 +437,32 @@ export default function App() {
       notify(payload.reason || 'Session ended.', 'warning');
     };
 
+    const onRoomLikesUpdate = (payload: { likes: TrackLikeRecord[] }) => {
+      setActiveRoom((prev) => (prev ? { ...prev, likes: payload.likes || [] } : prev));
+    };
+
+    const onRoomInviteReceived = (payload: { invite?: RoomInvite }) => {
+      const invite = payload?.invite;
+      if (!invite) return;
+      setPendingInvites((prev) => [
+        invite,
+        ...prev.filter((item) => item.id !== invite.id && item.roomCode !== invite.roomCode),
+      ]);
+      const now = Date.now();
+      if (
+        shouldPlayNotificationSound({
+          enabled: notificationSoundEnabledRef.current,
+          isOwnEvent: false,
+          nowMs: now,
+          lastPlayedAtMs: lastSoundAtRef.current,
+        })
+      ) {
+        if (playSubtleNotificationSound('room')) {
+          lastSoundAtRef.current = now;
+        }
+      }
+    };
+
     const onImportProgress = (progress: PlaylistImportProgress) => {
       setImportProgress(progress);
       if (progress.stage === 'done' || progress.stage === 'error') {
@@ -425,6 +477,8 @@ export default function App() {
     s.on('room:listeners', onListenersUpdate);
     s.on('room:autoplay', onAutoplayUpdate);
     s.on('room:autoplay_status', onAutoplayStatus);
+    s.on('room:likes', onRoomLikesUpdate);
+    s.on('room:invite_received', onRoomInviteReceived);
     s.on('room:my_role', onMyRole);
     s.on('chat:message', onChatMessage);
     s.on('chat:user_renamed', onChatUserRenamed);
@@ -454,6 +508,8 @@ export default function App() {
       s.off('room:listeners', onListenersUpdate);
       s.off('room:autoplay', onAutoplayUpdate);
       s.off('room:autoplay_status', onAutoplayStatus);
+      s.off('room:likes', onRoomLikesUpdate);
+      s.off('room:invite_received', onRoomInviteReceived);
       s.off('room:my_role', onMyRole);
       s.off('chat:message', onChatMessage);
       s.off('chat:user_renamed', onChatUserRenamed);
@@ -528,6 +584,49 @@ export default function App() {
     notify(`Username updated to "${data.user.username}".`, 'success');
   };
 
+  const handleAcceptInvite = useCallback(
+    async (invite: RoomInvite) => {
+      setPendingInvites((prev) => prev.filter((item) => item.id !== invite.id));
+      try {
+        await apiFetch(`/api/invites/${invite.id}/respond`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'accept' }),
+        });
+      } catch {
+        // Still attempt socket join with inviteId in case invite was already accepted
+      }
+      joinRoomViaSocket(invite.roomCode, undefined, invite.id);
+    },
+    [joinRoomViaSocket]
+  );
+
+  const handleDeclineInvite = useCallback(
+    async (invite: RoomInvite) => {
+      setPendingInvites((prev) => prev.filter((item) => item.id !== invite.id));
+      try {
+        await apiFetch(`/api/invites/${invite.id}/respond`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'decline' }),
+        });
+      } catch {
+        // Non-fatal
+      }
+    },
+    []
+  );
+
+  const handleToggleLikeTrack = useCallback(
+    (track: Pick<Track, 'youtubeId' | 'title' | 'artist' | 'durationSec'>) => {
+      emitWithAck('track:toggle_like', {
+        youtubeId: track.youtubeId,
+        title: track.title,
+        artist: track.artist,
+        durationSec: track.durationSec,
+      });
+    },
+    [emitWithAck]
+  );
+
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -537,6 +636,7 @@ export default function App() {
     disconnectSocket();
     setUser(null);
     setActiveRoom(null);
+    setPendingInvites([]);
     setReactions([]);
     setShowRenameModal(false);
     setActiveView('lobby');
@@ -621,6 +721,8 @@ export default function App() {
           onReorderQueue={(fromIndex, toIndex) =>
             emitWithAck('queue:reorder', { fromIndex, toIndex })
           }
+          onRemoveHistoryItem={(historyId) => emitWithAck('history:remove', { historyId })}
+          onClearHistory={() => emitWithAck('history:clear', {})}
           onCycleRepeat={(repeatMode) => emitWithAck('queue:repeat', { repeatMode })}
           onToggleShuffle={(shuffleEnabled) => emitWithAck('queue:shuffle', { shuffleEnabled })}
           onChangeControlMode={(controlMode) => emitWithAck('room:control_mode', { controlMode })}
@@ -642,6 +744,7 @@ export default function App() {
           onDislikeTrack={(trackId, blockArtist) =>
             emitWithAck('autoplay:dislike', { trackId, blockArtist })
           }
+          onToggleLikeTrack={handleToggleLikeTrack}
           notificationSoundEnabled={notificationSoundEnabled}
           onToggleNotificationSound={handleToggleNotificationSound}
           onNotify={notify}
@@ -649,6 +752,9 @@ export default function App() {
       ) : (
         <LobbyView
           user={user}
+          invites={pendingInvites}
+          onAcceptInvite={(invite) => void handleAcceptInvite(invite)}
+          onDeclineInvite={(invite) => void handleDeclineInvite(invite)}
           onEnterRoom={(code, password) => joinRoomViaSocket(code, password)}
           onNotify={notify}
         />
@@ -729,6 +835,15 @@ export default function App() {
           if (!s.connected) s.connect();
         }}
       />
+
+      {user && (
+        <InviteNotificationBanner
+          invites={pendingInvites}
+          activeRoomCode={activeRoom?.code ?? null}
+          onAccept={(invite) => void handleAcceptInvite(invite)}
+          onDecline={(invite) => void handleDeclineInvite(invite)}
+        />
+      )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

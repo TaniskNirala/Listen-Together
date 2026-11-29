@@ -1,15 +1,25 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, Lock, Music2, Plus, RefreshCw, Trash2, Users } from 'lucide-react';
+import { ArrowRight, Lock, Music2, Plus, RefreshCw, Trash2, UserPlus, Users } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
-import type { AuthUser, ControlMode, RoomSummary } from '../shared/types';
+import type { AuthUser, ControlMode, RoomInvite, RoomSummary } from '../shared/types';
 
 interface LobbyViewProps {
   user: AuthUser;
+  invites: RoomInvite[];
+  onAcceptInvite: (invite: RoomInvite) => void;
+  onDeclineInvite: (invite: RoomInvite) => void;
   onEnterRoom: (code: string, password?: string) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
-export function LobbyView({ user, onEnterRoom, onNotify }: LobbyViewProps) {
+export function LobbyView({
+  user,
+  invites,
+  onAcceptInvite,
+  onDeclineInvite,
+  onEnterRoom,
+  onNotify,
+}: LobbyViewProps) {
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [joinCode, setJoinCode] = useState('');
@@ -106,6 +116,75 @@ export function LobbyView({ user, onEnterRoom, onNotify }: LobbyViewProps) {
           Refresh
         </button>
       </div>
+
+      {/* Pending Room Invitations */}
+      {invites.length > 0 && (
+        <section
+          aria-labelledby="pending-invites-heading"
+          data-testid="lobby-pending-invites"
+          className="mb-6 rounded-2xl border border-orange-500/30 bg-orange-500/5 p-4 sm:p-5 dark:border-orange-500/30 dark:bg-orange-500/10"
+        >
+          <div className="mb-3 flex items-center gap-2">
+            <UserPlus className="h-4 w-4 text-orange-600 dark:text-orange-400" aria-hidden="true" />
+            <h2
+              id="pending-invites-heading"
+              className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100"
+            >
+              Room invitations ({invites.length})
+            </h2>
+          </div>
+          <ul className="space-y-2.5">
+            {invites.map((invite) => (
+              <li
+                key={invite.id}
+                data-testid={`lobby-invite-${invite.roomCode}`}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 dark:border-[#242C3D] dark:bg-[#131822]"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {invite.roomName}
+                    </span>
+                    <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                      {invite.roomCode}
+                    </span>
+                    {invite.hasPassword && (
+                      <Lock
+                        className="h-3 w-3 shrink-0 text-slate-400"
+                        aria-label="Password protected"
+                      />
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Invited by{' '}
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      {invite.inviterUsername}
+                    </span>
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onDeclineInvite(invite)}
+                    className="inline-flex h-9 items-center rounded-lg border border-slate-200 px-3 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:text-slate-300 dark:hover:bg-[#1A202E]"
+                  >
+                    Decline
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`lobby-accept-invite-${invite.roomCode}`}
+                    onClick={() => onAcceptInvite(invite)}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-orange-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-orange-500"
+                  >
+                    Join room
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Left column: Join by code + Create Room */}

@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Check,
-  Copy,
+  Heart,
   ListMusic,
   Loader2,
   MessageSquare,
@@ -17,10 +16,12 @@ import {
   SlidersHorizontal,
   Sparkles,
   ThumbsDown,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
 import { resolveClientPresence, type PresenceSnapshot } from '../shared/presence';
 import { computeExpectedPositionSec, formatDuration } from '../shared/sync';
 import type {
@@ -31,10 +32,12 @@ import type {
   ReactionEvent,
   RepeatMode,
   RoomFullState,
+  Track,
 } from '../shared/types';
 import { AddMusicModal } from './AddMusicModal';
 import { AutoplaySettingsModal } from './AutoplaySettingsModal';
 import { ChatPanel } from './ChatPanel';
+import { InviteRoomModal } from './InviteRoomModal';
 import { ListenersPanel } from './ListenersPanel';
 import { QueuePanel } from './QueuePanel';
 import { ReactionPicker } from './ReactionPicker';
@@ -79,6 +82,8 @@ interface RoomViewProps {
   onPlayQueueItemNow: (trackId: string) => void;
   onRemoveQueueItem: (trackId: string) => void;
   onReorderQueue: (fromIndex: number, toIndex: number) => void;
+  onRemoveHistoryItem: (historyId: number) => void;
+  onClearHistory: () => void;
   onCycleRepeat: (nextMode: RepeatMode) => void;
   onToggleShuffle: (enabled: boolean) => void;
   onChangeControlMode: (mode: ControlMode) => void;
@@ -90,6 +95,7 @@ interface RoomViewProps {
   autoplayLoading: boolean;
   onUpdateAutoplay: (patch: Partial<AutoplayConfig>) => void;
   onDislikeTrack: (trackId: string, blockArtist?: boolean) => void;
+  onToggleLikeTrack: (track: Pick<Track, 'youtubeId' | 'title' | 'artist' | 'durationSec'>) => void;
   notificationSoundEnabled: boolean;
   onToggleNotificationSound: () => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
@@ -115,6 +121,8 @@ export function RoomView({
   onPlayQueueItemNow,
   onRemoveQueueItem,
   onReorderQueue,
+  onRemoveHistoryItem,
+  onClearHistory,
   onCycleRepeat,
   onToggleShuffle,
   onChangeControlMode,
@@ -126,6 +134,7 @@ export function RoomView({
   autoplayLoading,
   onUpdateAutoplay,
   onDislikeTrack,
+  onToggleLikeTrack,
   notificationSoundEnabled,
   onToggleNotificationSound,
   onNotify,
@@ -137,7 +146,7 @@ export function RoomView({
   );
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAutoplayModal, setShowAutoplayModal] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [showInviteModal, setShowInviteModal] = useState(false);
   const lastSentPresenceRef = useRef<string | null>(null);
   const onPresenceChangeRef = useRef(onPresenceChange);
   onPresenceChangeRef.current = onPresenceChange;
@@ -251,7 +260,7 @@ export function RoomView({
       ) {
         return;
       }
-      if (!canControl || showAddModal) return;
+      if (!canControl || showAddModal || showInviteModal || showAutoplayModal) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -269,19 +278,31 @@ export function RoomView({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [canControl, showAddModal, room.playback.isPlaying, onPlay, onPause, onSkip]);
+  }, [
+    canControl,
+    showAddModal,
+    showInviteModal,
+    showAutoplayModal,
+    room.playback.isPlaying,
+    onPlay,
+    onPause,
+    onSkip,
+  ]);
 
-  const handleCopyInvite = async () => {
-    const inviteUrl = `${window.location.origin}/room/${room.code}`;
-    try {
-      await navigator.clipboard.writeText(inviteUrl);
-      setCopied(true);
-      onNotify(`Copied room link (${room.code}).`, 'success');
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      onNotify(`Room code: ${room.code}`, 'info');
-    }
-  };
+  const currentTrackLikes = useMemo(
+    () =>
+      summarizeTrackLikes(
+        room.likes ?? [],
+        currentTrack?.youtubeId ?? '',
+        user.id
+      ),
+    [room.likes, currentTrack, user.id]
+  );
+
+  const roomLikeStats = useMemo(
+    () => summarizeRoomLikeStats(room.likes ?? []),
+    [room.likes]
+  );
 
   const nextRepeatMode = (): RepeatMode => {
     if (room.playback.repeatMode === 'off') return 'all';
@@ -326,15 +347,12 @@ export function RoomView({
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleCopyInvite()}
+            data-testid="open-invite-modal-btn"
+            onClick={() => setShowInviteModal(true)}
             className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1A202E]"
           >
-            {copied ? (
-              <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            {copied ? 'Copied' : 'Copy link'}
+            <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+            Invite
           </button>
 
           {canControl && (
@@ -445,21 +463,70 @@ export function RoomView({
                       </span>
                     </>
                   )}
+                  {currentTrack && currentTrackLikes.label && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        data-testid="current-track-likes-label"
+                        className="font-medium text-rose-600 dark:text-rose-400"
+                      >
+                        {currentTrackLikes.label}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
-              {currentTrack?.autoplay && canControl && (
-                <button
-                  type="button"
-                  data-testid="autoplay-dislike-btn"
-                  disabled={autoplayLoading}
-                  onClick={() => onDislikeTrack(currentTrack.id)}
-                  title="Skip this autoplayed song and steer Autoplay away from similar tracks"
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10 dark:hover:text-rose-300"
-                >
-                  <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Not interested</span>
-                </button>
+              {currentTrack && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="current-track-like-btn"
+                    aria-pressed={currentTrackLikes.likedByMe}
+                    aria-label={
+                      currentTrackLikes.likedByMe
+                        ? `Unlike ${currentTrack.title}`
+                        : `Like ${currentTrack.title}`
+                    }
+                    onClick={() =>
+                      onToggleLikeTrack({
+                        youtubeId: currentTrack.youtubeId,
+                        title: currentTrack.title,
+                        artist: currentTrack.artist,
+                        durationSec: currentTrack.durationSec,
+                      })
+                    }
+                    title={
+                      currentTrackLikes.label ||
+                      'Like this song individually so Autoplay learns your taste'
+                    }
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium tabular-nums transition-colors ${
+                      currentTrackLikes.likedByMe
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-600 hover:bg-rose-500/15 dark:text-rose-400'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10 dark:hover:text-rose-300'
+                    }`}
+                  >
+                    <Heart
+                      className={`h-3.5 w-3.5 ${currentTrackLikes.likedByMe ? 'fill-current' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{currentTrackLikes.count > 0 ? currentTrackLikes.count : 'Like'}</span>
+                  </button>
+
+                  {currentTrack.autoplay && canControl && (
+                    <button
+                      type="button"
+                      data-testid="autoplay-dislike-btn"
+                      disabled={autoplayLoading}
+                      onClick={() => onDislikeTrack(currentTrack.id)}
+                      title="Skip this autoplayed song and steer Autoplay away from similar tracks"
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-medium text-slate-700 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10 dark:hover:text-rose-300"
+                    >
+                      <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Not interested</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -750,6 +817,8 @@ export function RoomView({
               <QueuePanel
                 queue={room.playback.queue}
                 history={room.history}
+                likes={room.likes || []}
+                currentUserId={user.id}
                 autoplay={room.autoplay}
                 autoplayLoading={autoplayLoading}
                 canControl={canControl}
@@ -759,6 +828,9 @@ export function RoomView({
                 onPlayNow={onPlayQueueItemNow}
                 onRemove={onRemoveQueueItem}
                 onReorder={onReorderQueue}
+                onRemoveHistoryItem={onRemoveHistoryItem}
+                onClearHistory={onClearHistory}
+                onToggleLikeTrack={onToggleLikeTrack}
               />
             )}
             {(mobileTab === 'chat' || (mobileTab === 'player' && sideTab === 'chat')) && (
@@ -778,6 +850,7 @@ export function RoomView({
                 currentUserId={user.id}
                 controlMode={room.controlMode}
                 canManage={canManage}
+                onOpenInviteModal={() => setShowInviteModal(true)}
                 onChangeControlMode={onChangeControlMode}
                 onChangeMemberRole={onChangeMemberRole}
                 onKickMember={onKickMember}
@@ -866,9 +939,22 @@ export function RoomView({
         <AutoplaySettingsModal
           config={room.autoplay}
           historyCount={room.history.length}
+          likeCount={roomLikeStats.totalLikes}
+          uniqueLikers={roomLikeStats.uniqueLikers}
           canControl={canControl}
           onSave={onUpdateAutoplay}
           onClose={() => setShowAutoplayModal(false)}
+        />
+      )}
+
+      {/* Invite to Room Modal */}
+      {showInviteModal && (
+        <InviteRoomModal
+          roomCode={room.code}
+          roomName={room.name}
+          hasPassword={room.hasPassword}
+          onNotify={onNotify}
+          onClose={() => setShowInviteModal(false)}
         />
       )}
     </main>

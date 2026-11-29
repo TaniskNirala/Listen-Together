@@ -4,6 +4,7 @@ import type {
   AutoplayMode,
   HistoryItem,
   Track,
+  TrackLikeRecord,
 } from './types';
 
 export const DEFAULT_AUTOPLAY_CONFIG: AutoplayConfig = {
@@ -229,22 +230,34 @@ export function applyDislikeToAutoplayConfig(
 export interface AutoplayTasteProfile {
   likedArtistWeights: Map<string, number>;
   likedArtistDisplay: Map<string, string>;
+  artistLikerUsernames: Map<string, string[]>;
   penalizedArtistCounts: Map<string, number>;
   likedTokens: Map<string, number>;
   penalizedTokens: Map<string, number>;
-  seedTracks: Array<{ title: string; artist: string; cleanTitle: string; artistKey: string }>;
+  seedTracks: Array<{
+    title: string;
+    artist: string;
+    cleanTitle: string;
+    artistKey: string;
+    likedBy: string[];
+  }>;
   blockedArtistKeys: Set<string>;
   dislikedVideoIds: Set<string>;
+  contributingMembers: string[];
 }
 
 /**
- * Analyzes room listening history + current track against dislike/block feedback
- * to produce a weighted room taste profile for Autoplay.
+ * Analyzes room listening history, current track, AND individual member song likes
+ * against dislike/block feedback to produce a balanced group taste profile for Autoplay.
+ *
+ * Member likes use per-member diminishing returns so every listener shapes the vibe,
+ * and artists/songs liked by multiple distinct members earn a strong consensus bonus.
  */
 export function buildAutoplayTasteProfile(
   history: HistoryItem[],
   currentTrack: Track | null,
-  config: AutoplayConfig
+  config: AutoplayConfig,
+  memberLikes: TrackLikeRecord[] = []
 ): AutoplayTasteProfile {
   const dislikedVideoIds = new Set(config.dislikedTracks.map((d) => d.youtubeId));
   const blockedArtistKeys = new Set(
@@ -268,11 +281,111 @@ export function buildAutoplayTasteProfile(
 
   const likedArtistWeights = new Map<string, number>();
   const likedArtistDisplay = new Map<string, string>();
+  const artistLikerSets = new Map<string, Set<string>>();
   const likedTokens = new Map<string, number>();
-  const seedTracks: Array<{ title: string; artist: string; cleanTitle: string; artistKey: string }> =
-    [];
-  const seenSeedKeys = new Set<string>();
+  const seedTracks: Array<{
+    title: string;
+    artist: string;
+    cleanTitle: string;
+    artistKey: string;
+    likedBy: string[];
+  }> = [];
+  const seedIndexByKey = new Map<string, number>();
+  const contributingMembersSet = new Set<string>();
 
+  // 1. Individual member song likes (strongest explicit taste signal!)
+  // Group likes by track so multi-member favorites rise to the top of seedTracks
+  const likesByTrack = new Map<
+    string,
+    {
+      youtubeId: string;
+      title: string;
+      artist: string;
+      likers: Array<{ userId: number; username: string }>;
+    }
+  >();
+  const memberLikeCount = new Map<number, number>();
+
+  for (const like of memberLikes.slice(0, 120)) {
+    if (!like.youtubeId || dislikedVideoIds.has(like.youtubeId)) continue;
+    const artistKey = normalizeArtistKey(like.artist);
+    if (artistKey && blockedArtistKeys.has(artistKey)) continue;
+
+    contributingMembersSet.add(like.username);
+    const rankForMember = (memberLikeCount.get(like.userId) || 0) + 1;
+    memberLikeCount.set(like.userId, rankForMember);
+
+    const dislikePenaltyCount = artistKey ? penalizedArtistCounts.get(artistKey) || 0 : 0;
+    const penaltyMultiplier = dislikePenaltyCount > 0 ? Math.pow(0.45, dislikePenaltyCount) : 1;
+    // Gentle diminishing returns per member so quieter listeners are still represented fairly
+    const memberFairnessWeight = (1.9 / Math.sqrt(rankForMember)) * penaltyMultiplier;
+
+    if (artistKey) {
+      let likerSet = artistLikerSets.get(artistKey);
+      if (!likerSet) {
+        likerSet = new Set<string>();
+        artistLikerSets.set(artistKey, likerSet);
+      }
+      const isNewMemberForArtist = !likerSet.has(like.username);
+      likerSet.add(like.username);
+      // Multi-member overlap bonus when 2+ distinct members like the same artist
+      const consensusBonus = isNewMemberForArtist && likerSet.size >= 2 ? 1.45 : 0;
+      likedArtistWeights.set(
+        artistKey,
+        (likedArtistWeights.get(artistKey) || 0) + memberFairnessWeight + consensusBonus
+      );
+      if (!likedArtistDisplay.has(artistKey)) {
+        likedArtistDisplay.set(
+          artistKey,
+          like.artist.replace(/\s*-\s*topic\b/gi, '').trim() || like.artist
+        );
+      }
+    }
+
+    const cleanTitle = cleanTrackTitleForQuery(like.title);
+    for (const token of extractMeaningfulTokens(`${cleanTitle} ${like.artist}`)) {
+      likedTokens.set(token, (likedTokens.get(token) || 0) + memberFairnessWeight);
+    }
+
+    let bucket = likesByTrack.get(like.youtubeId);
+    if (!bucket) {
+      bucket = {
+        youtubeId: like.youtubeId,
+        title: like.title,
+        artist: like.artist,
+        likers: [],
+      };
+      likesByTrack.set(like.youtubeId, bucket);
+    }
+    if (!bucket.likers.some((u) => u.userId === like.userId)) {
+      bucket.likers.push({ userId: like.userId, username: like.username });
+    }
+  }
+
+  // Sort liked seed tracks so multi-member favorites come first
+  const sortedLikedBuckets = Array.from(likesByTrack.values()).sort(
+    (a, b) => b.likers.length - a.likers.length
+  );
+  for (const bucket of sortedLikedBuckets) {
+    const artistKey = normalizeArtistKey(bucket.artist);
+    const dislikePenaltyCount = artistKey ? penalizedArtistCounts.get(artistKey) || 0 : 0;
+    if (dislikePenaltyCount > 0) continue;
+    const cleanTitle = cleanTrackTitleForQuery(bucket.title);
+    if (!cleanTitle) continue;
+    const seedKey = `${artistKey}:${cleanTitle.toLowerCase()}`;
+    if (!seedIndexByKey.has(seedKey)) {
+      seedIndexByKey.set(seedKey, seedTracks.length);
+      seedTracks.push({
+        title: bucket.title,
+        artist: bucket.artist.replace(/\s*-\s*topic\b/gi, '').trim() || bucket.artist,
+        cleanTitle,
+        artistKey,
+        likedBy: bucket.likers.map((u) => u.username),
+      });
+    }
+  }
+
+  // 2. Room listening history + current track
   for (let i = 0; i < Math.min(orderedTracks.length, 30); i++) {
     const track = orderedTracks[i];
     if (dislikedVideoIds.has(track.youtubeId)) continue;
@@ -303,15 +416,21 @@ export function buildAutoplayTasteProfile(
     }
 
     const seedDedupeKey = `${artistKey}:${cleanTitle.toLowerCase()}`;
-    if (cleanTitle && !seenSeedKeys.has(seedDedupeKey) && dislikePenaltyCount === 0) {
-      seenSeedKeys.add(seedDedupeKey);
+    if (cleanTitle && !seedIndexByKey.has(seedDedupeKey) && dislikePenaltyCount === 0) {
+      seedIndexByKey.set(seedDedupeKey, seedTracks.length);
       seedTracks.push({
         title: track.title,
         artist: track.artist.replace(/\s*-\s*topic\b/gi, '').trim() || track.artist,
         cleanTitle,
         artistKey,
+        likedBy: [],
       });
     }
+  }
+
+  const artistLikerUsernames = new Map<string, string[]>();
+  for (const [key, set] of artistLikerSets.entries()) {
+    artistLikerUsernames.set(key, Array.from(set));
   }
 
   // Extract penalized tokens from disliked tracks, ignoring strongly liked tokens
@@ -329,12 +448,14 @@ export function buildAutoplayTasteProfile(
   return {
     likedArtistWeights,
     likedArtistDisplay,
+    artistLikerUsernames,
     penalizedArtistCounts,
     likedTokens,
     penalizedTokens,
     seedTracks,
     blockedArtistKeys,
     dislikedVideoIds,
+    contributingMembers: Array.from(contributingMembersSet),
   };
 }
 
@@ -369,19 +490,31 @@ export function buildAutoplaySearchQueries(
     rankedArtists.length > 1 ? rankedArtists[(rotationIndex + 1) % rankedArtists.length] : null;
 
   if (seed && primaryArtist) {
+    const seedLikers = seed.likedBy;
+    const primaryLikers = profile.artistLikerUsernames.get(primaryArtist.key) || [];
+    const likersForReason = seedLikers.length > 0 ? seedLikers : primaryLikers;
+    const memberTastePrefix =
+      likersForReason.length >= 2
+        ? `Loved by ${likersForReason[0]} & ${likersForReason[1]}`
+        : likersForReason.length === 1
+        ? `Matches ${likersForReason[0]}'s likes`
+        : null;
+
     if (config.mode === 'familiar') {
       queries.push({
         query: mood
           ? `${primaryArtist.name} ${mood} official audio`
           : `${primaryArtist.name} best songs official audio`,
-        reason: mood
+        reason: memberTastePrefix
+          ? `${memberTastePrefix} · ${primaryArtist.name}`
+          : mood
           ? `${primaryArtist.name} · ${mood}`
           : `More from ${primaryArtist.name}`,
       });
       if (secondaryArtist) {
         queries.push({
           query: `${secondaryArtist.name} top songs official audio`,
-          reason: `From your history · ${secondaryArtist.name}`,
+          reason: `From room taste · ${secondaryArtist.name}`,
         });
       }
     } else if (config.mode === 'discovery') {
@@ -389,7 +522,9 @@ export function buildAutoplaySearchQueries(
         query: mood
           ? `songs like ${primaryArtist.name} ${mood} music`
           : `artists similar to ${primaryArtist.name} songs`,
-        reason: mood
+        reason: memberTastePrefix
+          ? `${memberTastePrefix} · ${primaryArtist.name}`
+          : mood
           ? `Discovering ${mood} via ${primaryArtist.name}`
           : `Discovery inspired by ${primaryArtist.name}`,
       });
@@ -397,7 +532,7 @@ export function buildAutoplaySearchQueries(
         query: mood
           ? `${mood} indie music audio`
           : `if you like ${seed.cleanTitle} ${seed.artist} songs`,
-        reason: `Fresh pick from your history`,
+        reason: memberTastePrefix || `Fresh pick from your history`,
       });
     } else {
       // 'similar' balanced mode
@@ -405,7 +540,9 @@ export function buildAutoplaySearchQueries(
         query: mood
           ? `${seed.artist} ${mood} songs`
           : `songs like ${seed.cleanTitle} ${seed.artist}`,
-        reason: mood
+        reason: memberTastePrefix
+          ? `${memberTastePrefix} · ${seed.artist}`
+          : mood
           ? `Similar to ${seed.artist} · ${mood}`
           : `Similar to ${seed.artist}`,
       });
@@ -415,7 +552,7 @@ export function buildAutoplaySearchQueries(
           : `${primaryArtist.name} songs official audio`,
         reason: secondaryArtist
           ? `Blended from ${primaryArtist.name} & ${secondaryArtist.name}`
-          : `Based on ${primaryArtist.name}`,
+          : memberTastePrefix || `Based on ${primaryArtist.name}`,
       });
     }
   } else if (mood) {
@@ -546,8 +683,11 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       score -= 30;
     }
 
-    // 1. Artist affinity according to Autoplay mode
+    // 1. Artist affinity according to Autoplay mode + multi-member like consensus bonus
     const artistAffinity = artistKey ? profile.likedArtistWeights.get(artistKey) || 0 : 0;
+    const artistLikerCount = artistKey
+      ? (profile.artistLikerUsernames.get(artistKey) || []).length
+      : 0;
     if (config.mode === 'familiar') {
       score += Math.min(35, artistAffinity * 14);
     } else if (config.mode === 'discovery') {
@@ -558,7 +698,12 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       }
     } else {
       // 'similar' balanced
-      score += Math.min(20, artistAffinity * 7);
+      score += Math.min(24, artistAffinity * 7);
+    }
+
+    // Group consensus bonus when multiple members liked this artist
+    if (artistLikerCount >= 2 && config.mode !== 'discovery') {
+      score += Math.min(18, artistLikerCount * 6);
     }
 
     // Avoid playing the exact same artist twice in a row unless familiar mode

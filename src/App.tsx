@@ -19,6 +19,7 @@ import { AuthView } from './components/AuthView';
 import { LobbyView } from './components/LobbyView';
 import { AdminPanel } from './components/AdminPanel';
 import { RoomView } from './components/RoomView';
+import { StatsView } from './components/StatsView';
 import { ChangeUsernameModal } from './components/ChangeUsernameModal';
 import { InviteNotificationBanner } from './components/InviteNotificationBanner';
 import { ReconnectingOverlay } from './components/ReconnectingOverlay';
@@ -687,6 +688,18 @@ export default function App() {
             setUser(authedUser);
             notify(`Signed in as ${authedUser.username}.`, 'success');
           }}
+        />
+      ) : activeView === 'stats' ? (
+        <StatsView
+          activeRoomCode={activeRoom?.code ?? null}
+          onJumpToRoom={(code) => {
+            if (activeRoom && activeRoom.code === code) {
+              setActiveView('room');
+              return;
+            }
+            joinRoomViaSocket(code);
+          }}
+          onOpenLobby={() => setActiveView('lobby')}
         />
       ) : activeView === 'admin' && user.role === 'admin' ? (
         <AdminPanel

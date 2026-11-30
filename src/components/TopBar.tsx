@@ -2,7 +2,7 @@ import { LogOut, Moon, Sun, UserPen } from 'lucide-react';
 import type { AuthUser } from '../shared/types';
 import type { Theme } from '../hooks/useTheme';
 
-export type AppView = 'lobby' | 'room' | 'admin';
+export type AppView = 'lobby' | 'room' | 'stats' | 'admin';
 
 interface TopBarProps {
   user: AuthUser | null;
@@ -41,7 +41,7 @@ export function TopBar({
         {user ? (
           <nav
             aria-label="Main navigation"
-            className="flex min-w-0 items-center gap-2.5 text-xs font-medium sm:gap-6 sm:text-sm"
+            className="flex min-w-0 items-center gap-2 text-xs font-medium sm:gap-6 sm:text-sm"
           >
             <button
               type="button"
@@ -67,6 +67,18 @@ export function TopBar({
                 <span className="hidden sm:inline">Live </span>Room
               </button>
             )}
+            <button
+              type="button"
+              data-testid="nav-stats-btn"
+              onClick={() => onNavigate('stats')}
+              className={`shrink-0 whitespace-nowrap py-1 transition-colors ${
+                activeView === 'stats'
+                  ? 'text-orange-600 dark:text-orange-400'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              Stats
+            </button>
             {user.role === 'admin' && (
               <button
                 type="button"

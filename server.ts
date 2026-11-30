@@ -17,6 +17,8 @@ import adminRoutes from './src/server/routes/adminRoutes';
 import roomRoutes from './src/server/routes/roomRoutes';
 import inviteRoutes from './src/server/routes/inviteRoutes';
 import musicRoutes from './src/server/routes/musicRoutes';
+import statsRoutes from './src/server/routes/statsRoutes';
+import { listeningStatsService } from './src/server/statsService';
 
 const startedAt = Date.now();
 
@@ -42,6 +44,9 @@ async function bootstrap() {
     void pruneExpiredCache();
   }, 1000 * 60 * 60);
   cachePruneTimer.unref();
+
+  // Start server-authoritative listening stats sampler
+  listeningStatsService.start();
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -154,6 +159,7 @@ async function bootstrap() {
   app.use('/api/rooms', roomRoutes);
   app.use('/api/invites', inviteRoutes);
   app.use('/api/music', musicRoutes);
+  app.use('/api/stats', statsRoutes);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
@@ -204,6 +210,13 @@ async function bootstrap() {
     shuttingDown = true;
     logger.info('server_shutdown_start', { signal });
     clearInterval(cachePruneTimer);
+    try {
+      await listeningStatsService.stop();
+    } catch (err) {
+      logger.error('stats_flush_shutdown_error', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
 
     io.close();
     httpServer.close(async () => {

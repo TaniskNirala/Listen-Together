@@ -186,3 +186,77 @@ export interface DriftDecision {
   playbackRate: number;
   targetPositionSec: number;
 }
+
+export type StatsTimeframe = 'daily' | 'weekly' | 'monthly' | 'all';
+
+export interface ListeningStatsTimelinePoint {
+  key: string;
+  label: string;
+  fullLabel: string;
+  listenedSec: number;
+  togetherSec: number;
+  soloSec: number;
+  tracksPlayed: number;
+  isCurrent: boolean;
+}
+
+export interface TogetherBuddyStat {
+  userId: number;
+  username: string;
+  togetherSec: number;
+  sharedRoomsCount: number;
+  lastRoomName: string | null;
+}
+
+export interface TopSongStat {
+  youtubeId: string;
+  title: string;
+  artist: string;
+  playCount: number;
+  listenedSec: number;
+  togetherPlayCount: number;
+}
+
+export interface TopArtistStat {
+  artist: string;
+  playCount: number;
+  listenedSec: number;
+}
+
+export interface TopRoomStat {
+  roomId: number;
+  roomCode: string;
+  roomName: string;
+  listenedSec: number;
+  togetherSec: number;
+  tracksPlayed: number;
+}
+
+export interface ListeningStatsSummary {
+  totalListenedSec: number;
+  togetherListenedSec: number;
+  soloListenedSec: number;
+  togetherPct: number;
+  tracksPlayed: number;
+  togetherTracksPlayed: number;
+  likedTracksCount: number;
+  activeDays: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+}
+
+export interface ListeningStatsResponse {
+  timeframe: StatsTimeframe;
+  selectedRoomCode: string | null;
+  selectedRoomName: string | null;
+  summary: ListeningStatsSummary;
+  timelineMode: 'daily' | 'monthly';
+  timeline: ListeningStatsTimelinePoint[];
+  buddies: TogetherBuddyStat[];
+  topSongs: TopSongStat[];
+  topArtists: TopArtistStat[];
+  topRooms: TopRoomStat[];
+  availableRooms: Array<{ code: string; name: string }>;
+  generatedAt: string;
+}
+

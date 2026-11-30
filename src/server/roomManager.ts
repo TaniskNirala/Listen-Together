@@ -244,6 +244,10 @@ class RoomManager {
     return ids;
   }
 
+  listLoadedRooms(): RoomRuntime[] {
+    return Array.from(this.roomsByCode.values());
+  }
+
   async listRooms(): Promise<RoomSummary[]> {
     const res = await db.query<{
       id: number;

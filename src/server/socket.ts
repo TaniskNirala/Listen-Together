@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { findUserById, toAuthUser } from './auth';
 import { logger } from './logger';
 import {
+  canAddTracks,
   canChangeMemberRole,
   canControlPlayback,
   canKickMember,
@@ -67,6 +68,12 @@ const reorderSchema = z.object({
 
 const historyRemoveSchema = z.object({
   historyId: z.number().int().positive(),
+});
+
+const historyReplaySchema = z.object({
+  historyId: z.number().int().positive(),
+  playNow: z.boolean().default(false),
+  clientEventId: z.string().max(80).optional(),
 });
 
 const repeatSchema = z.object({
@@ -742,6 +749,55 @@ export function attachSocketServer(
         ack?.({
           ok: false,
           error: err instanceof Error ? err.message : 'Could not delete from history.',
+        });
+      }
+    });
+
+    socket.on('history:replay', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+
+        const parsed = historyReplaySchema.safeParse(rawPayload);
+        if (!parsed.success) return ack?.({ ok: false, error: 'Invalid history item.' });
+
+        const permCtx = {
+          globalRole: user.role,
+          roomRole: ctx.roomRole,
+          controlMode: ctx.room.controlMode,
+        };
+        if (parsed.data.playNow) {
+          if (!canControlPlayback(permCtx)) {
+            return ack?.({ ok: false, error: 'Only DJs and the host can switch playback.' });
+          }
+        } else if (!canAddTracks(permCtx)) {
+          return ack?.({ ok: false, error: 'Only DJs and the host can add tracks to the queue.' });
+        }
+
+        if (!roomManager.markEventProcessed(ctx.room, parsed.data.clientEventId)) {
+          return ack?.({ ok: true });
+        }
+
+        const result = await roomManager.replayHistoryItem(
+          ctx.room,
+          parsed.data.historyId,
+          socket.data.user,
+          { playNow: parsed.data.playNow }
+        );
+        if (!result) {
+          return ack?.({ ok: false, error: 'That history track is no longer available.' });
+        }
+
+        broadcastRoomPlayback(ctx.room);
+        ack?.({
+          ok: true,
+          trackTitle: result.track.title,
+          startedImmediately: result.startedImmediately,
+        });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not replay track from history.',
         });
       }
     });

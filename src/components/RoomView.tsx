@@ -82,6 +82,8 @@ interface RoomViewProps {
   onPlayQueueItemNow: (trackId: string) => void;
   onRemoveQueueItem: (trackId: string) => void;
   onReorderQueue: (fromIndex: number, toIndex: number) => void;
+  onPlayHistoryItem: (historyId: number) => void;
+  onQueueHistoryItem: (historyId: number) => void;
   onRemoveHistoryItem: (historyId: number) => void;
   onClearHistory: () => void;
   onCycleRepeat: (nextMode: RepeatMode) => void;
@@ -121,6 +123,8 @@ export function RoomView({
   onPlayQueueItemNow,
   onRemoveQueueItem,
   onReorderQueue,
+  onPlayHistoryItem,
+  onQueueHistoryItem,
   onRemoveHistoryItem,
   onClearHistory,
   onCycleRepeat,
@@ -828,6 +832,8 @@ export function RoomView({
                 onPlayNow={onPlayQueueItemNow}
                 onRemove={onRemoveQueueItem}
                 onReorder={onReorderQueue}
+                onPlayHistoryItem={onPlayHistoryItem}
+                onQueueHistoryItem={onQueueHistoryItem}
                 onRemoveHistoryItem={onRemoveHistoryItem}
                 onClearHistory={onClearHistory}
                 onToggleLikeTrack={onToggleLikeTrack}

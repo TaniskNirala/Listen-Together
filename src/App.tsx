@@ -628,6 +628,40 @@ export default function App() {
     [emitWithAck]
   );
 
+  const handleReplayHistoryItem = useCallback(
+    (historyId: number, playNow: boolean) => {
+      const s = getSocket();
+      if (!s.connected) {
+        notify('Reconnecting to server. Please wait a moment...', 'warning');
+        return;
+      }
+      s.emit(
+        'history:replay',
+        { historyId, playNow, clientEventId: crypto.randomUUID() },
+        (resp?: {
+          ok: boolean;
+          error?: string;
+          trackTitle?: string;
+          startedImmediately?: boolean;
+        }) => {
+          if (resp && !resp.ok) {
+            notify(resp.error || 'Could not replay track from history.', 'error');
+            return;
+          }
+          if (resp?.trackTitle) {
+            notify(
+              resp.startedImmediately
+                ? `Now playing "${resp.trackTitle}".`
+                : `Added "${resp.trackTitle}" to queue.`,
+              'success'
+            );
+          }
+        }
+      );
+    },
+    [notify]
+  );
+
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -734,6 +768,8 @@ export default function App() {
           onReorderQueue={(fromIndex, toIndex) =>
             emitWithAck('queue:reorder', { fromIndex, toIndex })
           }
+          onPlayHistoryItem={(historyId) => handleReplayHistoryItem(historyId, true)}
+          onQueueHistoryItem={(historyId) => handleReplayHistoryItem(historyId, false)}
           onRemoveHistoryItem={(historyId) => emitWithAck('history:remove', { historyId })}
           onClearHistory={() => emitWithAck('history:clear', {})}
           onCycleRepeat={(repeatMode) => emitWithAck('queue:repeat', { repeatMode })}

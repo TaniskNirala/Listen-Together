@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildReplayTrackMetadata,
+  findHistoryItemById,
   parseOneBasedQueuePosition,
   removeHistoryById,
   reorderArrayItem,
@@ -41,3 +43,34 @@ test('removeHistoryById deletes matching entry without mutating original array',
   assert.equal(missing.removed, false);
   assert.equal(missing.nextHistory.length, 3);
 });
+
+test('findHistoryItemById and buildReplayTrackMetadata validate and sanitize history replay data', () => {
+  const history = [
+    { id: 4, track: { youtubeId: 'dQw4w9WgXcQ', title: 'Midnight Groove' } },
+    { id: 9, track: { youtubeId: 'jfKfPfyJRdk', title: 'Velvet Horizon' } },
+  ];
+
+  assert.equal(findHistoryItemById(history, 9)?.track.title, 'Velvet Horizon');
+  assert.equal(findHistoryItemById(history, 0), null);
+  assert.equal(findHistoryItemById(history, -2), null);
+  assert.equal(findHistoryItemById(history, 99), null);
+
+  const rebuilt = buildReplayTrackMetadata({
+    youtubeId: 'dQw4w9WgXcQ',
+    title: '  Midnight Groove  ',
+    artist: 'Neon Pulse',
+    durationSec: 215.4,
+    thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+    source: 'youtube',
+    sourceUrl: 'javascript:alert(1)',
+  });
+  assert.ok(rebuilt);
+  assert.equal(rebuilt.title, 'Midnight Groove');
+  assert.equal(rebuilt.durationSec, 215);
+  assert.equal(rebuilt.sourceUrl, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+
+  // Rejects invalid YouTube IDs
+  assert.equal(buildReplayTrackMetadata({ youtubeId: 'bad-id', title: 'Nope' }), null);
+  assert.equal(buildReplayTrackMetadata(null), null);
+});
+

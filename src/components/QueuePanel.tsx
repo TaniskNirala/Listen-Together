@@ -1,11 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   GripVertical,
   Heart,
   History,
   ListMusic,
+  ListPlus,
   Play,
   Plus,
   Sparkles,
@@ -30,6 +32,8 @@ interface QueuePanelProps {
   onPlayNow: (trackId: string) => void;
   onRemove: (trackId: string) => void;
   onReorder: (fromIndex: number, toIndex: number) => void;
+  onPlayHistoryItem: (historyId: number) => void;
+  onQueueHistoryItem: (historyId: number) => void;
   onRemoveHistoryItem: (historyId: number) => void;
   onClearHistory: () => void;
   onToggleLikeTrack: (track: Pick<Track, 'youtubeId' | 'title' | 'artist' | 'durationSec'>) => void;
@@ -49,6 +53,8 @@ export function QueuePanel({
   onPlayNow,
   onRemove,
   onReorder,
+  onPlayHistoryItem,
+  onQueueHistoryItem,
   onRemoveHistoryItem,
   onClearHistory,
   onToggleLikeTrack,
@@ -56,6 +62,27 @@ export function QueuePanel({
   const [subTab, setSubTab] = useState<'upnext' | 'history'>('upnext');
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [queuedFeedbackId, setQueuedFeedbackId] = useState<number | null>(null);
+  const queuedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (queuedTimerRef.current !== null) {
+        window.clearTimeout(queuedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleQueueHistoryClick = (historyId: number) => {
+    onQueueHistoryItem(historyId);
+    setQueuedFeedbackId(historyId);
+    if (queuedTimerRef.current !== null) {
+      window.clearTimeout(queuedTimerRef.current);
+    }
+    queuedTimerRef.current = window.setTimeout(() => {
+      setQueuedFeedbackId((prev) => (prev === historyId ? null : prev));
+    }, 1400);
+  };
 
   return (
     <div className="flex h-full flex-col">
@@ -399,6 +426,38 @@ export function QueuePanel({
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-0.5">
+                    {canControl && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid={`history-play-btn-${item.id}`}
+                          onClick={() => onPlayHistoryItem(item.id)}
+                          aria-label={`Play ${item.track.title} now`}
+                          title="Play now"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-200 hover:text-orange-600 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-orange-400"
+                        >
+                          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`history-queue-btn-${item.id}`}
+                          onClick={() => handleQueueHistoryClick(item.id)}
+                          aria-label={`Add ${item.track.title} to queue`}
+                          title={queuedFeedbackId === item.id ? 'Added to queue' : 'Add to queue'}
+                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                            queuedFeedbackId === item.id
+                              ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400'
+                              : 'text-slate-500 hover:bg-slate-200 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#242C3D] dark:hover:text-slate-100'
+                          }`}
+                        >
+                          {queuedFeedbackId === item.id ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       data-testid={`history-like-btn-${item.id}`}
@@ -440,7 +499,7 @@ export function QueuePanel({
                         title="Delete from history"
                         className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:text-slate-500 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
                     )}
                   </div>

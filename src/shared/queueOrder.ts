@@ -44,3 +44,74 @@ export function removeHistoryById<T extends { id: number }>(
     removed: nextHistory.length !== history.length,
   };
 }
+
+/**
+ * Pure helper to look up a history entry by numeric ID.
+ */
+export function findHistoryItemById<T extends { id: number }>(
+  history: readonly T[],
+  historyId: number
+): T | null {
+  if (!Number.isInteger(historyId) || historyId <= 0) return null;
+  return history.find((item) => item.id === historyId) ?? null;
+}
+
+export interface ReplayableTrackInput {
+  youtubeId: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  thumbnailUrl: string;
+  source: 'youtube' | 'spotify';
+  sourceUrl: string;
+  matchedVia?: 'youtube';
+}
+
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
+/**
+ * Builds clean, re-queueable track metadata from a historical track record,
+ * stripping autoplay attribution and validating core fields.
+ */
+export function buildReplayTrackMetadata(
+  track: Partial<ReplayableTrackInput> | null | undefined
+): ReplayableTrackInput | null {
+  if (!track || typeof track.youtubeId !== 'string' || !YOUTUBE_ID_RE.test(track.youtubeId)) {
+    return null;
+  }
+
+  const youtubeId = track.youtubeId;
+  const title =
+    typeof track.title === 'string' && track.title.trim()
+      ? track.title.trim().slice(0, 200)
+      : 'Untitled Track';
+  const artist =
+    typeof track.artist === 'string' && track.artist.trim()
+      ? track.artist.trim().slice(0, 120)
+      : 'YouTube';
+  const durationSec =
+    typeof track.durationSec === 'number' && Number.isFinite(track.durationSec)
+      ? Math.max(0, Math.min(86_400, Math.round(track.durationSec)))
+      : 0;
+  const source: 'youtube' | 'spotify' = track.source === 'spotify' ? 'spotify' : 'youtube';
+  const safeFallbackUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
+  const sourceUrl =
+    typeof track.sourceUrl === 'string' && /^https:\/\//i.test(track.sourceUrl.trim())
+      ? track.sourceUrl.trim().slice(0, 500)
+      : safeFallbackUrl;
+
+  return {
+    youtubeId,
+    title,
+    artist,
+    durationSec,
+    thumbnailUrl:
+      typeof track.thumbnailUrl === 'string' && track.thumbnailUrl.trim()
+        ? track.thumbnailUrl.trim()
+        : `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`,
+    source,
+    sourceUrl,
+    matchedVia: source === 'spotify' ? 'youtube' : track.matchedVia,
+  };
+}
+

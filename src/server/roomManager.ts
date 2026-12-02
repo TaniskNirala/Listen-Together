@@ -10,9 +10,15 @@ import {
   cloneDefaultAutoplayConfig,
   sanitizeAutoplayConfig,
 } from '../shared/autoplay';
-import { removeHistoryById, reorderArrayItem } from '../shared/queueOrder';
+import {
+  buildReplayTrackMetadata,
+  findHistoryItemById,
+  removeHistoryById,
+  reorderArrayItem,
+} from '../shared/queueOrder';
 import { canInviteUserToRoom, toggleTrackLikeInList } from '../shared/likesAndInvites';
 import { buildReplySnippet } from '../shared/validation';
+import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import type {
   AuthUser,
   AutoplayConfig,
@@ -1045,6 +1051,44 @@ class RoomManager {
     await db.query('DELETE FROM play_history WHERE room_id = $1', [room.id]);
     room.history = [];
     return prevCount;
+  }
+
+  async replayHistoryItem(
+    room: RoomRuntime,
+    historyId: number,
+    actor: AuthUser,
+    options: { playNow: boolean }
+  ): Promise<{ track: Track; startedImmediately: boolean } | null> {
+    let sourceTrack: Track | null = findHistoryItemById(room.history, historyId)?.track ?? null;
+
+    if (!sourceTrack) {
+      const res = await db.query<{ track_json: Track | string }>(
+        'SELECT track_json FROM play_history WHERE room_id = $1 AND id = $2',
+        [room.id, historyId]
+      );
+      if (res.rows[0]) {
+        sourceTrack = parseJsonField<Track>(res.rows[0].track_json);
+      }
+    }
+
+    const metadata = buildReplayTrackMetadata(sourceTrack);
+    if (!metadata) return null;
+
+    const hadCurrent = Boolean(room.playback.currentTrack);
+    const sanitizedMetadata: ResolvedTrackMetadata = {
+      ...metadata,
+      thumbnailUrl: sanitizeThumbnailUrl(metadata.thumbnailUrl, metadata.youtubeId),
+    };
+
+    const [created] = await this.enqueueTracks(room, [sanitizedMetadata], actor, {
+      playNow: options.playNow,
+    });
+    if (!created) return null;
+
+    return {
+      track: created,
+      startedImmediately: options.playNow || !hadCurrent,
+    };
   }
 
   async setRepeatMode(room: RoomRuntime, repeatMode: RepeatMode): Promise<void> {

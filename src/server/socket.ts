@@ -15,9 +15,20 @@ import {
 import { roomManager, type RoomRuntime } from './roomManager';
 import { pickAutoplayTrackForRoom } from './autoplayService';
 import { normalizeReactionEmoji } from '../shared/validation';
-import type { AuthUser, PlaylistImportProgress, ReactionEvent, RoomInvite } from '../shared/types';
+import {
+  evaluateAutoPauseDecision,
+  shouldAutoResumeOnAudioJoin,
+} from '../shared/autoPause';
+import type {
+  AuthUser,
+  AutoPauseReason,
+  PlaylistImportProgress,
+  ReactionEvent,
+  RoomInvite,
+} from '../shared/types';
 
 let ioInstance: SocketIOServer | null = null;
+const roomAutoPauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 interface SocketData {
   user: AuthUser;
@@ -48,6 +59,7 @@ const trackLikeToggleSchema = z.object({
 const presenceSchema = z.object({
   tabActive: z.boolean(),
   inChat: z.boolean(),
+  audioJoined: z.boolean().optional(),
 });
 
 const userStatusSchema = z.object({
@@ -140,6 +152,15 @@ const chatSchema = z
     message: 'Enter a message or tag a lyric verse.',
   });
 
+const chatEditSchema = z.object({
+  messageId: z.string().trim().min(1).max(80),
+  body: z.string().trim().max(500),
+});
+
+const chatDeleteSchema = z.object({
+  messageId: z.string().trim().min(1).max(80),
+});
+
 const reactionSchema = z.object({
   emoji: z.string().min(1).max(16),
 });
@@ -197,6 +218,74 @@ export function broadcastRoomPlayback(room: RoomRuntime): void {
     lastRoomActivitySummary.set(room.code, summaryKey);
     broadcastOnlineDirectory();
   }
+}
+
+function cancelRoomAutoPauseTimer(roomCode: string): void {
+  const existing = roomAutoPauseTimers.get(roomCode);
+  if (existing) {
+    clearTimeout(existing);
+    roomAutoPauseTimers.delete(roomCode);
+  }
+}
+
+async function executeRoomAutoPause(room: RoomRuntime, reason: AutoPauseReason): Promise<void> {
+  cancelRoomAutoPauseTimer(room.code);
+  const decision = evaluateAutoPauseDecision({
+    hasCurrentTrack: Boolean(room.playback.currentTrack),
+    isPlaying: room.playback.isPlaying,
+    onlineListenerCount: room.onlineSockets.size,
+    audioJoinedCount: roomManager.getRoomAudioJoinedCount(room),
+    immediateIfEmpty: true,
+  });
+  if (!decision.shouldAutoPause) return;
+
+  const finalReason = decision.reason ?? reason;
+  await roomManager.pause(room, { autoPausedReason: finalReason });
+  broadcastRoomPlayback(room);
+  logger.info('room_auto_paused', {
+    roomCode: room.code,
+    reason: finalReason,
+    onlineListeners: room.onlineSockets.size,
+    audioJoinedListeners: roomManager.getRoomAudioJoinedCount(room),
+  });
+  if (room.onlineSockets.size > 0 && finalReason === 'no_audio_listeners') {
+    broadcastRoomToast(
+      room.code,
+      'Auto-paused — no one has joined the music yet.',
+      'info'
+    );
+  }
+}
+
+function scheduleRoomAutoPauseCheck(
+  room: RoomRuntime,
+  options?: { immediateIfEmpty?: boolean }
+): void {
+  const decision = evaluateAutoPauseDecision({
+    hasCurrentTrack: Boolean(room.playback.currentTrack),
+    isPlaying: room.playback.isPlaying,
+    onlineListenerCount: room.onlineSockets.size,
+    audioJoinedCount: roomManager.getRoomAudioJoinedCount(room),
+    immediateIfEmpty: options?.immediateIfEmpty,
+  });
+
+  if (!decision.shouldAutoPause || !decision.reason) {
+    cancelRoomAutoPauseTimer(room.code);
+    return;
+  }
+
+  if (decision.delayMs <= 0) {
+    void executeRoomAutoPause(room, decision.reason);
+    return;
+  }
+
+  cancelRoomAutoPauseTimer(room.code);
+  const reason = decision.reason;
+  const timer = setTimeout(() => {
+    roomAutoPauseTimers.delete(room.code);
+    void executeRoomAutoPause(room, reason);
+  }, decision.delayMs);
+  roomAutoPauseTimers.set(room.code, timer);
 }
 
 export function broadcastRoomListeners(room: RoomRuntime): void {
@@ -597,11 +686,18 @@ export function attachSocketServer(
         if (prevCode && prevCode !== room.code) {
           socket.leave(getRoomChannel(prevCode));
           const prevRoom = await roomManager.getOrLoadRoom(prevCode);
-          if (prevRoom) broadcastRoomListeners(prevRoom);
+          if (prevRoom) {
+            broadcastRoomListeners(prevRoom);
+            scheduleRoomAutoPauseCheck(prevRoom, { immediateIfEmpty: true });
+          }
         }
 
         socket.data.roomCode = room.code;
         await socket.join(getRoomChannel(room.code));
+
+        if (roomManager.getRoomAudioJoinedCount(room) > 0) {
+          cancelRoomAutoPauseTimer(room.code);
+        }
 
         broadcastRoomListeners(room);
         broadcastOnlineDirectory();
@@ -638,7 +734,10 @@ export function attachSocketServer(
       roomManager.unregisterSocket(socket.id);
       roomManager.registerSocket(socket.id, socket.data.user);
       const prevRoom = await roomManager.getOrLoadRoom(prevCode);
-      if (prevRoom) broadcastRoomListeners(prevRoom);
+      if (prevRoom) {
+        broadcastRoomListeners(prevRoom);
+        scheduleRoomAutoPauseCheck(prevRoom, { immediateIfEmpty: true });
+      }
       socket.emit('room:join_requests_sync', { roomCode: null, requests: [] });
       broadcastOnlineDirectory();
     });
@@ -648,10 +747,37 @@ export function attachSocketServer(
         const parsed = presenceSchema.safeParse(rawPayload);
         if (!parsed.success) return;
 
-        const { changed, roomCode } = roomManager.updateSocketPresence(socket.id, parsed.data);
-        if (changed && roomCode) {
-          const room = await roomManager.getOrLoadRoom(roomCode);
-          if (room) broadcastRoomListeners(room);
+        const update = roomManager.updateSocketPresence(socket.id, parsed.data);
+        if (update.changed && update.roomCode) {
+          const room = await roomManager.getOrLoadRoom(update.roomCode);
+          if (room) {
+            broadcastRoomListeners(room);
+
+            if (update.audioJoinedChanged) {
+              if (
+                shouldAutoResumeOnAudioJoin({
+                  hasCurrentTrack: Boolean(room.playback.currentTrack),
+                  isPlaying: room.playback.isPlaying,
+                  autoPausedReason: room.playback.autoPausedReason,
+                  prevAudioJoinedCount: update.prevAudioJoinedCount,
+                  nextAudioJoinedCount: update.nextAudioJoinedCount,
+                })
+              ) {
+                cancelRoomAutoPauseTimer(room.code);
+                await roomManager.play(room);
+                broadcastRoomPlayback(room);
+                broadcastRoomToast(
+                  room.code,
+                  `Music resumed — ${socket.data.user.username} joined the audio.`,
+                  'info'
+                );
+              } else if (update.nextAudioJoinedCount > 0) {
+                cancelRoomAutoPauseTimer(room.code);
+              } else {
+                scheduleRoomAutoPauseCheck(room, { immediateIfEmpty: false });
+              }
+            }
+          }
         }
       } catch {
         // Non-fatal presence update
@@ -680,7 +806,11 @@ export function attachSocketServer(
           return ack?.({ ok: true });
         }
 
+        // Explicitly pressing Play joins the music audio for this listener
+        roomManager.setSocketAudioJoined(socket.id, true);
+        cancelRoomAutoPauseTimer(ctx.room.code);
         await roomManager.play(ctx.room);
+        broadcastRoomListeners(ctx.room);
         broadcastRoomPlayback(ctx.room);
         ack?.({ ok: true });
       } catch (err) {
@@ -710,6 +840,7 @@ export function attachSocketServer(
           return ack?.({ ok: true });
         }
 
+        cancelRoomAutoPauseTimer(ctx.room.code);
         await roomManager.pause(ctx.room);
         broadcastRoomPlayback(ctx.room);
         ack?.({ ok: true });
@@ -1345,6 +1476,7 @@ export function attachSocketServer(
           }
         }
         broadcastRoomListeners(ctx.room);
+        scheduleRoomAutoPauseCheck(ctx.room, { immediateIfEmpty: true });
         broadcastOnlineDirectory();
         broadcastRoomToast(ctx.room.code, `${target.username} was removed from the room.`, 'warning');
         ack?.({ ok: true });
@@ -1383,6 +1515,60 @@ export function attachSocketServer(
         ack?.({ ok: true });
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Failed to send message.' });
+      }
+    });
+
+    socket.on('chat:edit', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+
+        const parsed = chatEditSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Invalid edit request.' });
+        }
+
+        const updated = await roomManager.editChatMessage(
+          ctx.room,
+          socket.data.user,
+          parsed.data.messageId,
+          parsed.data.body
+        );
+        io.to(getRoomChannel(ctx.room.code)).emit('chat:message_edited', { message: updated });
+        ack?.({ ok: true, message: updated });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to edit message.',
+        });
+      }
+    });
+
+    socket.on('chat:delete', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+
+        const parsed = chatDeleteSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Invalid delete request.' });
+        }
+
+        const deletedId = await roomManager.deleteChatMessage(
+          ctx.room,
+          socket.data.user,
+          ctx.roomRole,
+          parsed.data.messageId
+        );
+        io.to(getRoomChannel(ctx.room.code)).emit('chat:message_deleted', {
+          messageId: deletedId,
+        });
+        ack?.({ ok: true, messageId: deletedId });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to delete message.',
+        });
       }
     });
 
@@ -1430,7 +1616,10 @@ export function attachSocketServer(
       const { leftRoomCode } = roomManager.unregisterSocket(socket.id);
       if (leftRoomCode) {
         const room = await roomManager.getOrLoadRoom(leftRoomCode);
-        if (room) broadcastRoomListeners(room);
+        if (room) {
+          broadcastRoomListeners(room);
+          scheduleRoomAutoPauseCheck(room, { immediateIfEmpty: false });
+        }
       }
       broadcastOnlineDirectory();
     });

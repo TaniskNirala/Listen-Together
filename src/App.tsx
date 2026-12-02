@@ -17,6 +17,7 @@ import {
   sanitizeUserStatusPreference,
   USER_STATUS_STORAGE_KEY,
 } from './shared/userStatus';
+import { applyChatMessageDelete, applyChatMessageEdit } from './shared/chatActions';
 import { useTheme } from './hooks/useTheme';
 import { useClockSync } from './hooks/useClockSync';
 import { TopBar, type AppView } from './components/TopBar';
@@ -98,9 +99,10 @@ export default function App() {
 
   const activeRoomCodeRef = useRef<string | null>(null);
   const activeRoomPasswordRef = useRef<string | undefined>(undefined);
-  const latestPresenceRef = useRef<{ tabActive: boolean; inChat: boolean }>({
+  const latestPresenceRef = useRef<{ tabActive: boolean; inChat: boolean; audioJoined?: boolean }>({
     tabActive: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
     inChat: false,
+    audioJoined: false,
   });
   const currentUserRef = useRef<AuthUser | null>(null);
   const myStatusRef = useRef<UserStatusPreference>(myStatus);
@@ -407,6 +409,32 @@ export default function App() {
       });
     };
 
+    const onChatMessageEdited = (payload: { message?: ChatMessage }) => {
+      if (!payload?.message) return;
+      const updated = payload.message;
+      setActiveRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              chat: applyChatMessageEdit(prev.chat, updated),
+            }
+          : prev
+      );
+    };
+
+    const onChatMessageDeleted = (payload: { messageId?: string }) => {
+      if (!payload?.messageId) return;
+      const deletedId = payload.messageId;
+      setActiveRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              chat: applyChatMessageDelete(prev.chat, deletedId),
+            }
+          : prev
+      );
+    };
+
     const onReactionBurst = (event: ReactionEvent) => {
       const now = Date.now();
       const comboKey = `${event.username}:${event.emoji}`;
@@ -617,6 +645,8 @@ export default function App() {
     s.on('room:invite_received', onRoomInviteReceived);
     s.on('room:my_role', onMyRole);
     s.on('chat:message', onChatMessage);
+    s.on('chat:message_edited', onChatMessageEdited);
+    s.on('chat:message_deleted', onChatMessageDeleted);
     s.on('chat:user_renamed', onChatUserRenamed);
     s.on('reaction:burst', onReactionBurst);
     s.on('auth:user_updated', onUserUpdated);
@@ -655,6 +685,8 @@ export default function App() {
       s.off('room:invite_received', onRoomInviteReceived);
       s.off('room:my_role', onMyRole);
       s.off('chat:message', onChatMessage);
+      s.off('chat:message_edited', onChatMessageEdited);
+      s.off('chat:message_deleted', onChatMessageDeleted);
       s.off('chat:user_renamed', onChatUserRenamed);
       s.off('reaction:burst', onReactionBurst);
       s.off('auth:user_updated', onUserUpdated);
@@ -682,7 +714,7 @@ export default function App() {
   );
 
   const handlePresenceChange = useCallback(
-    (presence: { tabActive: boolean; inChat: boolean }) => {
+    (presence: { tabActive: boolean; inChat: boolean; audioJoined?: boolean }) => {
       latestPresenceRef.current = presence;
       const s = getSocket();
       if (s.connected) {
@@ -800,6 +832,7 @@ export default function App() {
     latestPresenceRef.current = {
       tabActive: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
       inChat: false,
+      audioJoined: false,
     };
     setActiveView('lobby');
     window.history.replaceState(null, '', '/');
@@ -1021,6 +1054,8 @@ export default function App() {
               clientMessageId: crypto.randomUUID(),
             })
           }
+          onEditChat={(messageId, body) => emitWithAck('chat:edit', { messageId, body })}
+          onDeleteChat={(messageId) => emitWithAck('chat:delete', { messageId })}
           onSendReaction={(emoji) => emitWithAck('reaction:send', { emoji })}
           onPresenceChange={handlePresenceChange}
           autoplayLoading={autoplayLoading}

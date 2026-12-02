@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Disc3, Headphones, Loader2 } from 'lucide-react';
+import { getAutoPauseStatusLabel } from '../shared/autoPause';
 import {
   shouldShowAudioArtworkStage,
   shouldShowLyricsStage,
@@ -527,6 +528,8 @@ export function YouTubeSyncPlayer({
                     ? 'Playing audio'
                     : playback.isPlaying
                     ? 'Ready to listen'
+                    : playback.autoPausedReason
+                    ? 'Auto-paused'
                     : 'Paused'}
                 </span>
               </div>
@@ -569,16 +572,29 @@ export function YouTubeSyncPlayer({
               className="mb-4 h-20 w-36 rounded-lg object-cover opacity-90 shadow-lg"
             />
           )}
+          {!playback.isPlaying && playback.autoPausedReason && (
+            <p
+              data-testid="autopause-status-banner"
+              className="mb-3 rounded-lg border border-amber-400/30 bg-amber-500/15 px-3 py-1 text-[11px] font-medium text-amber-200"
+            >
+              {getAutoPauseStatusLabel(playback.autoPausedReason)}
+            </p>
+          )}
           <button
             type="button"
+            data-testid="tap-join-music-btn"
             onClick={handleTapJoin}
             className="inline-flex h-12 items-center gap-2.5 rounded-xl bg-orange-600 px-6 text-sm font-semibold text-white shadow-lg shadow-orange-950/40 transition-transform hover:bg-orange-500 active:scale-[0.98]"
           >
             <Headphones className="h-4 w-4" aria-hidden="true" />
-            Tap to join the music
+            {!playback.isPlaying && playback.autoPausedReason
+              ? 'Tap to join & resume music'
+              : 'Tap to join the music'}
           </button>
           <p className="mt-2.5 text-xs text-slate-300">
-            Unlocks browser audio and syncs straight to the room’s live position.
+            {!playback.isPlaying && playback.autoPausedReason
+              ? 'Playback stays paused until someone joins the music.'
+              : 'Unlocks browser audio and syncs straight to the room’s live position.'}
           </p>
         </div>
       )}
@@ -593,7 +609,9 @@ export function YouTubeSyncPlayer({
             className="pointer-events-auto inline-flex h-9 items-center gap-2 rounded-xl border border-orange-400/40 bg-orange-600/95 px-4 text-xs font-semibold text-white shadow-lg shadow-slate-950/60 backdrop-blur-md transition-colors hover:bg-orange-500"
           >
             <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
-            Tap to unlock audio & sync
+            {!playback.isPlaying && playback.autoPausedReason
+              ? 'Auto-paused · Tap to join & resume'
+              : 'Tap to unlock audio & sync'}
           </button>
         </div>
       )}

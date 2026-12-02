@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth';
 import { searchYouTube } from '../providers';
 import { lookupTrackLyrics } from '../providers/lyrics';
+import { LYRICS_LANGUAGE_CODES } from '../../shared/lyrics';
 import { logger } from '../logger';
 
 const router = Router();
@@ -22,6 +23,7 @@ const lyricsSchema = z.object({
     .trim()
     .regex(/^[a-zA-Z0-9_-]{11}$/)
     .optional(),
+  lang: z.enum(LYRICS_LANGUAGE_CODES).optional().default('original'),
 });
 
 router.get('/search', async (req, res) => {
@@ -53,6 +55,7 @@ router.get('/lyrics', async (req, res) => {
       artist: parsed.data.artist,
       durationSec: parsed.data.durationSec,
       youtubeId: parsed.data.youtubeId,
+      lang: parsed.data.lang,
     });
     res.json({ lyrics });
   } catch (err) {

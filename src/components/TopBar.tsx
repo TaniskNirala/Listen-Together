@@ -32,12 +32,12 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md dark:border-[#1E2636] dark:bg-[#0B0E14]/90">
-      <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-3 sm:gap-8 sm:px-6">
+      <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-1.5 px-2 sm:gap-8 sm:px-6">
         {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"
           onClick={() => onNavigate('lobby')}
-          className="font-display shrink-0 whitespace-nowrap text-base font-bold tracking-tight text-slate-900 transition-colors hover:text-orange-600 sm:text-lg dark:text-slate-100 dark:hover:text-orange-400"
+          className="font-display shrink-0 whitespace-nowrap text-sm font-bold tracking-tight text-slate-900 transition-colors hover:text-orange-600 sm:text-lg dark:text-slate-100 dark:hover:text-orange-400"
         >
           PulseRoom
         </button>
@@ -46,7 +46,7 @@ export function TopBar({
         {user ? (
           <nav
             aria-label="Main navigation"
-            className="flex min-w-0 items-center gap-2 text-xs font-medium sm:gap-6 sm:text-sm"
+            className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium sm:gap-6 sm:text-sm"
           >
             <button
               type="button"
@@ -109,7 +109,7 @@ export function TopBar({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
             title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:h-10 sm:w-10 dark:text-slate-400 dark:hover:bg-[#1A202E] dark:hover:text-slate-100"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:h-10 sm:w-10 dark:text-slate-400 dark:hover:bg-[#1A202E] dark:hover:text-slate-100"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
@@ -128,7 +128,7 @@ export function TopBar({
                 onClick={onSignOut}
                 aria-label="Sign out"
                 title="Sign out"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 sm:h-10 sm:w-10 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-[#1A202E] dark:hover:text-slate-100"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 sm:h-10 sm:w-10 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-[#1A202E] dark:hover:text-slate-100"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
               </button>

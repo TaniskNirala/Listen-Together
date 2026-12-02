@@ -139,14 +139,20 @@ test('buildAutoplaySearchQueries reads history and adapts queries to mode and mo
   const profile = buildAutoplayTasteProfile(history, null, discoveryConfig);
   const queries = buildAutoplaySearchQueries(profile, discoveryConfig, 0);
 
-  assert.ok(queries.length >= 1);
-  assert.match(queries[0].query.toLowerCase(), /tame impala/);
+  assert.ok(queries.length >= 2);
+  // Mood-first query leads so moodHint decisively steers picks across different artists
+  assert.equal(queries[0].sourceTag, 'mood');
   assert.match(queries[0].query.toLowerCase(), /dreamy/);
-  assert.match(queries[0].reason.toLowerCase(), /tame impala/);
+  assert.match(queries[0].reason.toLowerCase(), /dreamy/);
+  // Blended artist+mood query still connects to room history
+  assert.equal(queries[1].sourceTag, 'artist_blend');
+  assert.match(queries[1].query.toLowerCase(), /tame impala/);
+  assert.match(queries[1].query.toLowerCase(), /dreamy/);
 
   // Empty history with moodHint uses moodHint directly
   const emptyProfile = buildAutoplayTasteProfile([], null, discoveryConfig);
   const emptyQueries = buildAutoplaySearchQueries(emptyProfile, discoveryConfig, 0);
+  assert.equal(emptyQueries[0].sourceTag, 'mood');
   assert.match(emptyQueries[0].query.toLowerCase(), /dreamy/);
 });
 
@@ -365,5 +371,219 @@ test('rankAutoplayCandidates blocks alternate YouTube videos of played, queued, 
   // Official upload must beat slowed+reverb duplicate
   assert.ok(!pickedIds.includes('save-tears-slowed'));
 });
+
+test('rankAutoplayCandidates prevents single-artist loops even when room history and likes only contain one artist', () => {
+  const config = sanitizeAutoplayConfig({
+    enabled: true,
+    mode: 'similar',
+    moodHint: '',
+    allowRepeats: false,
+  });
+
+  const currentTrack = makeTrack({
+    youtubeId: 'wk-now',
+    title: 'The Weeknd - Blinding Lights',
+    artist: 'The Weeknd',
+  });
+  const history = makeHistory([
+    makeTrack({ youtubeId: 'wk-1', title: 'Starboy', artist: 'The Weeknd - Topic', autoplay: true }),
+    makeTrack({ youtubeId: 'wk-2', title: 'Save Your Tears', artist: 'The Weeknd' }),
+  ]);
+  const memberLikes = [
+    {
+      youtubeId: 'wk-now',
+      title: 'Blinding Lights',
+      artist: 'The Weeknd',
+      userId: 1,
+      username: 'alice',
+      createdAt: '2026-12-01T10:00:00.000Z',
+    },
+    {
+      youtubeId: 'wk-2',
+      title: 'Save Your Tears',
+      artist: 'The Weeknd',
+      userId: 2,
+      username: 'bob',
+      createdAt: '2026-12-01T10:05:00.000Z',
+    },
+  ];
+
+  const profile = buildAutoplayTasteProfile(history, currentTrack, config, memberLikes);
+  const queries = buildAutoplaySearchQueries(profile, config, 0);
+  // Every query in similar mode seeks related/other artists instead of just `${artist} songs`
+  assert.ok(queries.every((q) => q.sourceTag !== 'familiar_artist'));
+
+  const ranked = rankAutoplayCandidates(
+    [
+      {
+        youtubeId: 'wk-cand-1',
+        title: 'The Weeknd - After Hours (Official Audio)',
+        artist: 'The Weeknd',
+        durationSec: 260,
+        sourceTag: 'related_artists',
+      },
+      {
+        youtubeId: 'other-1',
+        title: 'Kavinsky - Nightcall (Official Audio)',
+        artist: 'Kavinsky',
+        durationSec: 258,
+        sourceTag: 'related_artists',
+      },
+      {
+        youtubeId: 'other-2',
+        title: 'Bruno Mars - Locked Out of Heaven',
+        artist: 'Bruno Mars',
+        durationSec: 233,
+        sourceTag: 'related_artists',
+      },
+    ],
+    {
+      profile,
+      config,
+      currentTrack,
+      queue: [],
+      history,
+      jitterSeed: 5,
+    }
+  );
+
+  // Different artists MUST beat a 4th consecutive track by The Weeknd
+  assert.notEqual(ranked[0].candidate.artist, 'The Weeknd');
+  assert.notEqual(ranked[1].candidate.artist, 'The Weeknd');
+  assert.equal(ranked[2].candidate.youtubeId, 'wk-cand-1');
+});
+
+test('rankAutoplayCandidates lets moodHint decisively steer recommendations over unrelated history artists', () => {
+  const config = sanitizeAutoplayConfig({
+    enabled: true,
+    mode: 'similar',
+    moodHint: 'workout',
+    allowRepeats: false,
+  });
+
+  const currentTrack = makeTrack({
+    youtubeId: 'sad-now',
+    title: 'Someone Like You',
+    artist: 'Adele',
+  });
+  const history = makeHistory([
+    makeTrack({ youtubeId: 'sad-1', title: 'Fix You', artist: 'Coldplay' }),
+  ]);
+
+  const profile = buildAutoplayTasteProfile(history, currentTrack, config);
+  const queries = buildAutoplaySearchQueries(profile, config, 0);
+  assert.equal(queries[0].sourceTag, 'mood');
+  assert.match(queries[0].query.toLowerCase(), /workout/);
+
+  const ranked = rankAutoplayCandidates(
+    [
+      {
+        youtubeId: 'coldplay-ballad',
+        title: 'Yellow',
+        artist: 'Coldplay',
+        durationSec: 268,
+        sourceTag: 'related_artists',
+      },
+      {
+        youtubeId: 'workout-pick',
+        title: 'Till I Collapse',
+        artist: 'Eminem',
+        durationSec: 297,
+        sourceTag: 'mood',
+      },
+    ],
+    {
+      profile,
+      config,
+      currentTrack,
+      queue: [],
+      history,
+      jitterSeed: 9,
+    }
+  );
+
+  assert.equal(ranked[0].candidate.youtubeId, 'workout-pick');
+  assert.ok(ranked[0].score > ranked[1].score + 30);
+});
+
+test('rankAutoplayCandidates rotates away from artists played within the last few tracks', () => {
+  const config = sanitizeAutoplayConfig({
+    enabled: true,
+    mode: 'similar',
+    moodHint: '',
+    allowRepeats: false,
+  });
+
+  const currentTrack = makeTrack({ youtubeId: 'now-a', title: 'Track A', artist: 'Artist A' });
+  const history = makeHistory([
+    makeTrack({ youtubeId: 'h-b', title: 'Track B', artist: 'Artist B' }),
+    makeTrack({ youtubeId: 'h-c', title: 'Track C', artist: 'Artist C' }),
+  ]);
+  const profile = buildAutoplayTasteProfile(history, currentTrack, config);
+
+  const ranked = rankAutoplayCandidates(
+    [
+      { youtubeId: 'cand-a', title: 'Another A', artist: 'Artist A', durationSec: 210, sourceTag: 'related_artists' },
+      { youtubeId: 'cand-b', title: 'Another B', artist: 'Artist B', durationSec: 210, sourceTag: 'related_artists' },
+      { youtubeId: 'cand-fresh', title: 'Fresh Song', artist: 'Artist D', durationSec: 210, sourceTag: 'related_artists' },
+    ],
+    {
+      profile,
+      config,
+      currentTrack,
+      queue: [],
+      history,
+      jitterSeed: 2,
+    }
+  );
+
+  assert.equal(ranked[0].candidate.youtubeId, 'cand-fresh');
+  assert.equal(ranked[2].candidate.youtubeId, 'cand-a');
+});
+
+test('rankAutoplayCandidates catches 3rd-party mashups mentioning recent artist in brackets', () => {
+  const current = makeTrack({
+    youtubeId: 'dQw4w9WgXcQ',
+    title: 'Rick Astley - Never Gonna Give You Up (Official Video)',
+    artist: 'Rick Astley',
+  });
+  const config = {
+    ...cloneDefaultAutoplayConfig(),
+    enabled: true,
+    mode: 'similar' as const,
+    moodHint: 'workout',
+  };
+  const profile = buildAutoplayTasteProfile([], current, config, []);
+
+  const ranked = rankAutoplayCandidates(
+    [
+      {
+        youtubeId: 'mashup1',
+        title: 'Never Gonna Give Together Forever Up [Rick Astley mash-up]',
+        artist: 'Modophone',
+        durationSec: 220,
+        sourceTag: 'artist_blend',
+      },
+      {
+        youtubeId: 'workout1',
+        title: 'Eye of the Tiger (Official Audio)',
+        artist: 'Survivor',
+        durationSec: 245,
+        sourceTag: 'mood',
+      },
+    ],
+    {
+      profile,
+      config,
+      currentTrack: current,
+      queue: [],
+      history: [],
+      jitterSeed: 3,
+    }
+  );
+
+  assert.equal(ranked[0].candidate.youtubeId, 'workout1');
+});
+
 
 

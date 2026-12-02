@@ -23,10 +23,21 @@ import {
   sanitizeUserStatusPreference,
 } from '../shared/userStatus';
 import { sanitizeChatLyricTag } from '../shared/lyrics';
+import {
+  applyChatMessageDelete,
+  applyChatMessageEdit,
+  canDeleteChatMessage,
+  canEditChatMessage,
+  computeMessageReplySnippet,
+  DELETED_REPLY_PLACEHOLDER,
+  validateEditedChatBody,
+} from '../shared/chatActions';
 import { buildReplySnippet } from '../shared/validation';
+import { shouldStartTrackAutoPaused } from '../shared/autoPause';
 import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import type {
   AuthUser,
+  AutoPauseReason,
   AutoplayConfig,
   ChatLyricTag,
   ChatMessage,
@@ -103,6 +114,7 @@ interface ChatRow {
   reply_to_body: string | null;
   lyric_tag_json?: ChatLyricTag | string | null;
   created_at: string;
+  edited_at?: string | null;
 }
 
 interface TrackLikeRow {
@@ -143,6 +155,7 @@ interface GlobalSocketPresence {
   roomName: string | null;
   tabActive: boolean;
   inChat: boolean;
+  audioJoined: boolean;
 }
 
 const JOIN_REQUEST_TTL_MS = 10 * 60 * 1000;
@@ -200,6 +213,7 @@ class RoomManager {
       roomName: null,
       tabActive: true,
       inChat: false,
+      audioJoined: false,
     });
   }
 
@@ -483,22 +497,82 @@ class RoomManager {
     };
   }
 
+  getRoomAudioJoinedCount(room: RoomRuntime): number {
+    let count = 0;
+    for (const sockets of room.onlineSockets.values()) {
+      for (const sid of sockets) {
+        if (this.socketPresence.get(sid)?.audioJoined) {
+          count += 1;
+          break;
+        }
+      }
+    }
+    return count;
+  }
+
+  setSocketAudioJoined(socketId: string, audioJoined: boolean): void {
+    const presence = this.socketPresence.get(socketId);
+    if (!presence) return;
+    presence.audioJoined = Boolean(audioJoined);
+  }
+
   updateSocketPresence(
     socketId: string,
-    params: { tabActive: boolean; inChat: boolean }
-  ): { changed: boolean; roomCode: string | null } {
+    params: { tabActive: boolean; inChat: boolean; audioJoined?: boolean }
+  ): {
+    changed: boolean;
+    audioJoinedChanged: boolean;
+    roomCode: string | null;
+    prevAudioJoinedCount: number;
+    nextAudioJoinedCount: number;
+  } {
     const presence = this.socketPresence.get(socketId);
-    if (!presence) return { changed: false, roomCode: null };
+    if (!presence) {
+      return {
+        changed: false,
+        audioJoinedChanged: false,
+        roomCode: null,
+        prevAudioJoinedCount: 0,
+        nextAudioJoinedCount: 0,
+      };
+    }
+
+    const room = presence.roomCode ? this.roomsByCode.get(presence.roomCode) : undefined;
+    const prevAudioJoinedCount = room ? this.getRoomAudioJoinedCount(room) : 0;
 
     const nextTabActive = Boolean(params.tabActive);
     const nextInChat = nextTabActive && Boolean(params.inChat);
-    if (presence.tabActive === nextTabActive && presence.inChat === nextInChat) {
-      return { changed: false, roomCode: presence.roomCode };
+    const nextAudioJoined =
+      typeof params.audioJoined === 'boolean' ? params.audioJoined : presence.audioJoined;
+
+    const audioJoinedChanged = presence.audioJoined !== nextAudioJoined;
+    const changed =
+      presence.tabActive !== nextTabActive ||
+      presence.inChat !== nextInChat ||
+      audioJoinedChanged;
+
+    if (!changed) {
+      return {
+        changed: false,
+        audioJoinedChanged: false,
+        roomCode: presence.roomCode,
+        prevAudioJoinedCount,
+        nextAudioJoinedCount: prevAudioJoinedCount,
+      };
     }
 
     presence.tabActive = nextTabActive;
     presence.inChat = nextInChat;
-    return { changed: true, roomCode: presence.roomCode };
+    presence.audioJoined = nextAudioJoined;
+    const nextAudioJoinedCount = room ? this.getRoomAudioJoinedCount(room) : 0;
+
+    return {
+      changed: true,
+      audioJoinedChanged,
+      roomCode: presence.roomCode,
+      prevAudioJoinedCount,
+      nextAudioJoinedCount,
+    };
   }
 
   unregisterSocket(socketId: string): { leftRoomCode: string | null; userId: number | null } {
@@ -735,7 +809,7 @@ class RoomManager {
       ),
       db.query<ChatRow>(
         `SELECT id, room_id, user_id, username, body,
-                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
          FROM chat_messages
          WHERE room_id = $1
          ORDER BY created_at DESC
@@ -788,6 +862,7 @@ class RoomManager {
         username: c.username,
         body: c.body,
         createdAt: c.created_at,
+        editedAt: c.edited_at ?? null,
         replyTo:
           c.reply_to_id && c.reply_to_username && c.reply_to_body
             ? {
@@ -809,6 +884,18 @@ class RoomManager {
       createdAt: l.created_at,
     }));
 
+    const loadedTrack = parseJsonField<Track>(row.current_track_json);
+    const wasPlayingWhileEmpty = Boolean(row.is_playing && loadedTrack);
+    const frozenPos = wasPlayingWhileEmpty
+      ? computeExpectedPositionSec({
+          isPlaying: true,
+          positionAtTimestamp: Number(row.position_at_timestamp) || 0,
+          serverTimestamp: Number(row.server_timestamp) || Date.now(),
+          estimatedServerNowMs: Date.now(),
+          durationSec: loadedTrack?.durationSec || 0,
+        })
+      : Number(row.position_at_timestamp) || 0;
+
     const runtime: RoomRuntime = {
       id: row.id,
       code: row.code,
@@ -818,14 +905,15 @@ class RoomManager {
       hostUserId: row.host_user_id,
       controlMode: row.control_mode,
       playback: {
-        currentTrack: parseJsonField<Track>(row.current_track_json),
-        isPlaying: row.is_playing,
-        positionAtTimestamp: Number(row.position_at_timestamp) || 0,
-        serverTimestamp: Number(row.server_timestamp) || Date.now(),
+        currentTrack: loadedTrack,
+        isPlaying: false,
+        positionAtTimestamp: frozenPos,
+        serverTimestamp: Date.now(),
         queue,
         repeatMode: row.repeat_mode,
         shuffleEnabled: row.shuffle_enabled,
         version: row.state_version || 1,
+        autoPausedReason: wasPlayingWhileEmpty ? 'room_empty' : null,
       },
       autoplay: sanitizeAutoplayConfig(parseJsonField<Partial<AutoplayConfig>>(row.autoplay_json ?? null)),
       autoplayRotationIndex: 0,
@@ -837,6 +925,10 @@ class RoomManager {
       likes,
       recentEventIds: new Set(),
     };
+
+    if (wasPlayingWhileEmpty) {
+      await this.persistPlaybackState(runtime);
+    }
 
     this.roomsByCode.set(runtime.code, runtime);
     return runtime;
@@ -978,6 +1070,7 @@ class RoomManager {
       roomName: room.name,
       tabActive,
       inChat,
+      audioJoined: prev?.roomCode === room.code ? Boolean(prev.audioJoined) : false,
     });
 
     return { room, role };
@@ -995,6 +1088,7 @@ class RoomManager {
         return {
           tabActive: p ? p.tabActive : true,
           inChat: p ? p.inChat : false,
+          audioJoined: p ? p.audioJoined : false,
         };
       });
       const aggregated = aggregateUserPresence(socketSnapshots);
@@ -1007,6 +1101,7 @@ class RoomManager {
         online: true,
         tabActive: aggregated.tabActive,
         inChat: aggregated.inChat,
+        audioJoined: Boolean(aggregated.audioJoined),
         availability: statusPref.availability === 'invisible' ? 'online' : statusPref.availability,
         customText: statusPref.customText,
       });
@@ -1144,8 +1239,10 @@ class RoomManager {
         await this.recordHistory(room, previous);
       }
       const [first, ...rest] = created;
+      const startAutoPaused = shouldStartTrackAutoPaused(this.getRoomAudioJoinedCount(room));
       room.playback.currentTrack = first;
-      room.playback.isPlaying = true;
+      room.playback.isPlaying = !startAutoPaused;
+      room.playback.autoPausedReason = startAutoPaused ? 'no_audio_listeners' : null;
       room.playback.positionAtTimestamp = 0;
       room.playback.serverTimestamp = Date.now();
       if (rest.length > 0) {
@@ -1162,6 +1259,7 @@ class RoomManager {
       logger.info(options?.playNow ? 'room_play_track_now' : 'room_autostart_first_track', {
         roomCode: room.code,
         trackId: room.playback.currentTrack?.id,
+        autoPaused: !room.playback.isPlaying,
       });
     }
     return created;
@@ -1175,6 +1273,7 @@ class RoomManager {
       room.playback.queue = rest;
       room.playback.positionAtTimestamp = 0;
       room.playback.isPlaying = true;
+      room.playback.autoPausedReason = null;
       room.playback.serverTimestamp = now;
       await this.persistQueue(room);
       await this.persistPlaybackState(room);
@@ -1184,11 +1283,15 @@ class RoomManager {
     if (!room.playback.currentTrack || room.playback.isPlaying) return;
 
     room.playback.isPlaying = true;
+    room.playback.autoPausedReason = null;
     room.playback.serverTimestamp = now;
     await this.persistPlaybackState(room);
   }
 
-  async pause(room: RoomRuntime): Promise<void> {
+  async pause(
+    room: RoomRuntime,
+    options?: { autoPausedReason?: AutoPauseReason | null }
+  ): Promise<void> {
     if (!room.playback.currentTrack || !room.playback.isPlaying) return;
     const now = Date.now();
     const pos = computeExpectedPositionSec({
@@ -1200,6 +1303,7 @@ class RoomManager {
     });
     room.playback.positionAtTimestamp = pos;
     room.playback.isPlaying = false;
+    room.playback.autoPausedReason = options?.autoPausedReason ?? null;
     room.playback.serverTimestamp = now;
     await this.persistPlaybackState(room);
   }
@@ -1246,7 +1350,14 @@ class RoomManager {
     room.playback.queue = transition.nextQueue;
     room.playback.positionAtTimestamp = 0;
     room.playback.serverTimestamp = Date.now();
-    room.playback.isPlaying = Boolean(transition.nextTrack);
+    if (transition.nextTrack) {
+      const startAutoPaused = shouldStartTrackAutoPaused(this.getRoomAudioJoinedCount(room));
+      room.playback.isPlaying = !startAutoPaused;
+      room.playback.autoPausedReason = startAutoPaused ? 'no_audio_listeners' : null;
+    } else {
+      room.playback.isPlaying = false;
+      room.playback.autoPausedReason = null;
+    }
 
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
@@ -1294,8 +1405,10 @@ class RoomManager {
       autoplayReason: reason,
     };
 
+    const startAutoPaused = shouldStartTrackAutoPaused(this.getRoomAudioJoinedCount(room));
     room.playback.currentTrack = track;
-    room.playback.isPlaying = true;
+    room.playback.isPlaying = !startAutoPaused;
+    room.playback.autoPausedReason = startAutoPaused ? 'no_audio_listeners' : null;
     room.playback.positionAtTimestamp = 0;
     room.playback.serverTimestamp = Date.now();
     await this.persistPlaybackState(room);
@@ -1345,10 +1458,12 @@ class RoomManager {
     }
 
     const [selected] = room.playback.queue.splice(idx, 1);
+    const startAutoPaused = shouldStartTrackAutoPaused(this.getRoomAudioJoinedCount(room));
     room.playback.currentTrack = selected;
     room.playback.positionAtTimestamp = 0;
     room.playback.serverTimestamp = Date.now();
-    room.playback.isPlaying = true;
+    room.playback.isPlaying = !startAutoPaused;
+    room.playback.autoPausedReason = startAutoPaused ? 'no_audio_listeners' : null;
 
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
@@ -1558,6 +1673,7 @@ class RoomManager {
       username: user.username,
       body,
       createdAt: res.rows[0].created_at,
+      editedAt: null,
       replyTo,
       lyricTag,
     };
@@ -1580,6 +1696,144 @@ class RoomManager {
     }
 
     return msg;
+  }
+
+  async editChatMessage(
+    room: RoomRuntime,
+    actor: AuthUser,
+    messageId: string,
+    rawBody: string
+  ): Promise<ChatMessage> {
+    let target = room.chat.find((m) => m.id === messageId) ?? null;
+    if (!target) {
+      const lookup = await db.query<ChatRow>(
+        `SELECT id, room_id, user_id, username, body,
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
+         FROM chat_messages
+         WHERE id = $1 AND room_id = $2
+         LIMIT 1`,
+        [messageId, room.id]
+      );
+      const row = lookup.rows[0];
+      if (row) {
+        target = {
+          id: row.id,
+          roomId: row.room_id,
+          userId: row.user_id,
+          username: row.username,
+          body: row.body,
+          createdAt: row.created_at,
+          editedAt: row.edited_at ?? null,
+          replyTo:
+            row.reply_to_id && row.reply_to_username && row.reply_to_body
+              ? {
+                  id: row.reply_to_id,
+                  username: row.reply_to_username,
+                  body: row.reply_to_body,
+                }
+              : null,
+          lyricTag: sanitizeChatLyricTag(parseJsonField<ChatLyricTag>(row.lyric_tag_json ?? null)),
+        };
+      }
+    }
+
+    if (!target) {
+      throw new Error('Message not found.');
+    }
+
+    if (!canEditChatMessage(target, { userId: actor.id })) {
+      throw new Error('You can only edit your own messages.');
+    }
+
+    const validated = validateEditedChatBody(rawBody, Boolean(target.lyricTag));
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+
+    if (validated.body === target.body) {
+      return target;
+    }
+
+    const updateRes = await db.query<{ edited_at: string }>(
+      `UPDATE chat_messages
+       SET body = $1, edited_at = NOW()
+       WHERE id = $2 AND room_id = $3
+       RETURNING edited_at`,
+      [validated.body, messageId, room.id]
+    );
+    if (updateRes.rows.length === 0) {
+      throw new Error('Message not found.');
+    }
+
+    const updated: ChatMessage = {
+      ...target,
+      body: validated.body,
+      editedAt: updateRes.rows[0].edited_at,
+    };
+
+    const nextSnippet = computeMessageReplySnippet(updated);
+    await db.query(
+      `UPDATE chat_messages
+       SET reply_to_body = $1
+       WHERE room_id = $2 AND reply_to_id = $3`,
+      [nextSnippet, room.id, messageId]
+    );
+
+    room.chat = applyChatMessageEdit(room.chat, updated);
+    return updated;
+  }
+
+  async deleteChatMessage(
+    room: RoomRuntime,
+    actor: AuthUser,
+    actorRole: RoomRole,
+    messageId: string
+  ): Promise<string> {
+    let targetUserId: number | null | undefined;
+    const inMem = room.chat.find((m) => m.id === messageId);
+    if (inMem) {
+      targetUserId = inMem.userId;
+    } else {
+      const lookup = await db.query<{ user_id: number | null }>(
+        `SELECT user_id
+         FROM chat_messages
+         WHERE id = $1 AND room_id = $2
+         LIMIT 1`,
+        [messageId, room.id]
+      );
+      if (lookup.rows.length > 0) {
+        targetUserId = lookup.rows[0].user_id;
+      }
+    }
+
+    if (targetUserId === undefined) {
+      throw new Error('Message not found.');
+    }
+
+    if (
+      !canDeleteChatMessage(
+        { userId: targetUserId },
+        { userId: actor.id, globalRole: actor.role, roomRole: actorRole }
+      )
+    ) {
+      throw new Error('You do not have permission to delete this message.');
+    }
+
+    await db.query(
+      `DELETE FROM chat_messages
+       WHERE id = $1 AND room_id = $2`,
+      [messageId, room.id]
+    );
+
+    await db.query(
+      `UPDATE chat_messages
+       SET reply_to_body = $1
+       WHERE room_id = $2 AND reply_to_id = $3`,
+      [DELETED_REPLY_PLACEHOLDER, room.id, messageId]
+    );
+
+    room.chat = applyChatMessageDelete(room.chat, messageId);
+    return messageId;
   }
 
   /**

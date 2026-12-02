@@ -105,6 +105,8 @@ interface RoomViewProps {
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
   onSendChat: (body: string, replyToId?: string, lyricTag?: ChatLyricTag | null) => void;
+  onEditChat: (messageId: string, body: string) => void;
+  onDeleteChat: (messageId: string) => void;
   onSendReaction: (emoji: string) => void;
   onPresenceChange: (presence: PresenceSnapshot) => void;
   autoplayLoading: boolean;
@@ -149,6 +151,8 @@ export function RoomView({
   onChangeMemberRole,
   onKickMember,
   onSendChat,
+  onEditChat,
+  onDeleteChat,
   onSendReaction,
   onPresenceChange,
   autoplayLoading,
@@ -230,24 +234,29 @@ export function RoomView({
 
   const isChatOpen = isDesktop ? sideTab === 'chat' : mobileTab === 'chat';
 
-  // Report live foreground tab visibility + active chat presence to the room
+  // Report live foreground tab visibility, active chat presence, and audio-joined status to the room
   useEffect(() => {
     const publishPresence = () => {
       const next = resolveClientPresence({
         visibilityState: document.visibilityState,
         isChatOpen,
+        audioJoined: audioUnlocked,
       });
-      const key = `${room.code}:${next.tabActive ? 1 : 0}:${next.inChat ? 1 : 0}`;
+      const key = `${room.code}:${next.tabActive ? 1 : 0}:${next.inChat ? 1 : 0}:${next.audioJoined ? 1 : 0}`;
       if (lastSentPresenceRef.current === key) return;
       lastSentPresenceRef.current = key;
       onPresenceChangeRef.current(next);
     };
 
     const handlePageHide = () => {
-      const key = `${room.code}:0:0`;
+      const key = `${room.code}:0:0:${audioUnlocked ? 1 : 0}`;
       if (lastSentPresenceRef.current === key) return;
       lastSentPresenceRef.current = key;
-      onPresenceChangeRef.current({ tabActive: false, inChat: false });
+      onPresenceChangeRef.current({
+        tabActive: false,
+        inChat: false,
+        audioJoined: audioUnlocked,
+      });
     };
 
     publishPresence();
@@ -262,7 +271,7 @@ export function RoomView({
       window.removeEventListener('pageshow', publishPresence);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [room.code, isChatOpen]);
+  }, [room.code, isChatOpen, audioUnlocked]);
 
   // Update seek bar readout every 250ms purely in client UI (never writes to DB)
   useEffect(() => {
@@ -983,7 +992,10 @@ export function RoomView({
               <ChatPanel
                 messages={room.chat}
                 listeners={room.listeners}
+                currentUserId={user.id}
                 currentUsername={user.username}
+                currentGlobalRole={user.role}
+                currentRoomRole={room.myRole}
                 currentTrackYoutubeId={currentTrack?.youtubeId ?? null}
                 canSeek={canControl}
                 onSeekToTimestamp={onSeek}
@@ -992,6 +1004,8 @@ export function RoomView({
                 soundEnabled={notificationSoundEnabled}
                 onToggleSound={onToggleNotificationSound}
                 onSendMessage={onSendChat}
+                onEditMessage={onEditChat}
+                onDeleteMessage={onDeleteChat}
                 onSendReaction={onSendReaction}
               />
             )}

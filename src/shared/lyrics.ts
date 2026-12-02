@@ -1,4 +1,10 @@
-import type { ChatLyricTag, LyricLine, LyricVerse } from './types';
+import type {
+  ChatLyricTag,
+  LyricLine,
+  LyricsLanguageCode,
+  LyricsPayload,
+  LyricVerse,
+} from './types';
 
 const YOUTUBE_CLUTTER_PAREN_RE =
   /\(([^)]*(?:official|video|audio|music|lyrics?|visuali[sz]er|hd|hq|uhd|4k|8k|m\/?v|remaster(?:ed)?|explicit|clean|radio\s*edit|single|album|full|song|track|from\b|ost\b|soundtrack|live|acoustic|unplugged|slowed|reverb|sped\s*up|speed\s*up|nightcore|8d|bass|instrumental|karaoke|cover|remix|version|ver\.?|extended|clip|session|vevo|topic|ft\.?|feat\.?|featuring|prod\.?|with\s+lyrics|19\d\d|20\d\d)[^)]*)\)/gi;
@@ -302,5 +308,243 @@ export function sanitizeChatLyricTag(raw: unknown): ChatLyricTag | null {
     youtubeId,
     timestampSec,
     verseLabel,
+  };
+}
+
+export const LYRICS_LANGUAGE_STORAGE_KEY = 'pulseroom-lyrics-lang';
+
+export const LYRICS_LANGUAGE_CODES = [
+  'original',
+  'en',
+  'hi',
+  'es',
+  'fr',
+  'ko',
+  'ja',
+  'ar',
+  'pt',
+  'de',
+  'pa',
+  'ta',
+  'te',
+  'zh',
+  'ru',
+  'it',
+  'tr',
+  'id',
+] as const satisfies readonly LyricsLanguageCode[];
+
+export interface LyricsLanguageOption {
+  code: LyricsLanguageCode;
+  label: string;
+  nativeLabel: string;
+}
+
+export const LYRICS_LANGUAGE_OPTIONS: LyricsLanguageOption[] = [
+  { code: 'original', label: 'Original', nativeLabel: 'Original' },
+  { code: 'en', label: 'English', nativeLabel: 'English' },
+  { code: 'hi', label: 'Hindi', nativeLabel: 'हिन्दी' },
+  { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
+  { code: 'fr', label: 'French', nativeLabel: 'Français' },
+  { code: 'ko', label: 'Korean', nativeLabel: '한국어' },
+  { code: 'ja', label: 'Japanese', nativeLabel: '日本語' },
+  { code: 'ar', label: 'Arabic', nativeLabel: 'العربية' },
+  { code: 'pt', label: 'Portuguese', nativeLabel: 'Português' },
+  { code: 'de', label: 'German', nativeLabel: 'Deutsch' },
+  { code: 'pa', label: 'Punjabi', nativeLabel: 'ਪੰਜਾਬੀ' },
+  { code: 'ta', label: 'Tamil', nativeLabel: 'தமிழ்' },
+  { code: 'te', label: 'Telugu', nativeLabel: 'తెలుగు' },
+  { code: 'zh', label: 'Chinese', nativeLabel: '中文' },
+  { code: 'ru', label: 'Russian', nativeLabel: 'Русский' },
+  { code: 'it', label: 'Italian', nativeLabel: 'Italiano' },
+  { code: 'tr', label: 'Turkish', nativeLabel: 'Türkçe' },
+  { code: 'id', label: 'Indonesian', nativeLabel: 'Bahasa Indonesia' },
+];
+
+const LYRICS_LANGUAGE_SET = new Set<string>(LYRICS_LANGUAGE_CODES);
+
+export function parseLyricsLanguage(raw: unknown): LyricsLanguageCode {
+  if (typeof raw !== 'string') return 'original';
+  const normalized = raw.trim().toLowerCase();
+  return LYRICS_LANGUAGE_SET.has(normalized) ? (normalized as LyricsLanguageCode) : 'original';
+}
+
+export function getLyricsLanguageLabel(code: LyricsLanguageCode): string {
+  return LYRICS_LANGUAGE_OPTIONS.find((opt) => opt.code === code)?.label || 'Original';
+}
+
+/**
+ * Detects clearly identifiable non-Latin scripts in lyric lines so we can pass an
+ * accurate source language to translation and skip redundant self-translations.
+ * Returns null for Latin/mixed scripts so translation uses autodetect.
+ */
+export function detectLyricsScriptLanguage(lines: LyricLine[]): string | null {
+  const sample = lines
+    .map((l) => l.text)
+    .filter(Boolean)
+    .slice(0, 40)
+    .join(' ');
+  if (!sample) return null;
+
+  let totalLetters = 0;
+  const counts: Record<string, number> = {
+    hi: 0,
+    pa: 0,
+    ta: 0,
+    te: 0,
+    ko: 0,
+    ja: 0,
+    ar: 0,
+    ru: 0,
+    zh: 0,
+  };
+
+  for (const ch of sample) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp >= 0x0900 && cp <= 0x097f) {
+      counts.hi += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x0a00 && cp <= 0x0a7f) {
+      counts.pa += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x0b80 && cp <= 0x0bff) {
+      counts.ta += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x0c00 && cp <= 0x0c7f) {
+      counts.te += 1;
+      totalLetters += 1;
+    } else if ((cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x1100 && cp <= 0x11ff)) {
+      counts.ko += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x3040 && cp <= 0x30ff) {
+      counts.ja += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x0600 && cp <= 0x06ff) {
+      counts.ar += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x0400 && cp <= 0x04ff) {
+      counts.ru += 1;
+      totalLetters += 1;
+    } else if (cp >= 0x4e00 && cp <= 0x9fff) {
+      counts.zh += 1;
+      totalLetters += 1;
+    } else if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || (cp >= 0xc0 && cp <= 0x024f)) {
+      totalLetters += 1;
+    }
+  }
+
+  if (totalLetters < 6) return null;
+
+  // Japanese mixes Hiragana/Katakana with Kanji (CJK)
+  if (counts.ja >= 4 && (counts.ja + counts.zh) / totalLetters >= 0.25) {
+    return 'ja';
+  }
+
+  let bestCode: string | null = null;
+  let bestCount = 0;
+  for (const [code, count] of Object.entries(counts)) {
+    if (count > bestCount) {
+      bestCode = code;
+      bestCount = count;
+    }
+  }
+
+  if (bestCode && bestCount >= 6 && bestCount / totalLetters >= 0.25) {
+    return bestCode;
+  }
+
+  return null;
+}
+
+/**
+ * Deduplicates non-empty lyric lines (choruses repeat!) and packs them into bounded
+ * newline-delimited batches sized for translation API request limits.
+ */
+export function buildTranslationBatches(
+  lines: LyricLine[],
+  maxChars = 420,
+  maxUniqueLines = 120
+): string[][] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+
+  for (const line of lines) {
+    const trimmed = (line.text || '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    unique.push(trimmed);
+    if (unique.length >= maxUniqueLines) break;
+  }
+
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentLen = 0;
+
+  for (const text of unique) {
+    const addition = current.length === 0 ? text.length : text.length + 1;
+    if (current.length > 0 && currentLen + addition > maxChars) {
+      batches.push(current);
+      current = [text];
+      currentLen = text.length;
+    } else {
+      current.push(text);
+      currentLen += addition;
+    }
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+
+  return batches;
+}
+
+/**
+ * Applies a map of original -> translated lyric lines onto a LyricsPayload while
+ * preserving exact synced timestamps, verse grouping, and originalText fallback lines.
+ */
+export function applyTranslatedLinesToPayload(
+  base: LyricsPayload,
+  translations: Map<string, string>,
+  targetLang: LyricsLanguageCode,
+  detectedLanguage?: string | null
+): LyricsPayload {
+  let anyChanged = false;
+
+  const mapLine = (line: LyricLine): LyricLine => {
+    const original = (line.text || '').trim();
+    const translated = translations.get(original)?.trim();
+    if (translated && translated.toLowerCase() !== original.toLowerCase()) {
+      anyChanged = true;
+      return {
+        timeSec: line.timeSec,
+        text: translated,
+        originalText: original,
+      };
+    }
+    return {
+      timeSec: line.timeSec,
+      text: line.text,
+      originalText: null,
+    };
+  };
+
+  const verses: LyricVerse[] = base.verses.map((verse) => {
+    const mappedLines = verse.lines.map(mapLine);
+    return {
+      ...verse,
+      lines: mappedLines,
+      text: mappedLines.map((l) => l.text).join('\n'),
+    };
+  });
+
+  const lines: LyricLine[] = base.lines.map(mapLine);
+
+  return {
+    ...base,
+    verses,
+    lines,
+    language: targetLang,
+    detectedLanguage: detectedLanguage ?? null,
+    translated: anyChanged,
   };
 }

@@ -35,7 +35,18 @@ const MODE_OPTIONS: Array<{
   },
 ];
 
-const MOOD_PRESETS = ['Chill', 'Upbeat', 'Late night', 'Acoustic', 'Electronic', 'Indie'];
+const MOOD_PRESETS = [
+  'Chill',
+  'Upbeat',
+  'Late night',
+  'Romantic',
+  'Workout',
+  'Sad',
+  'Acoustic',
+  'Indie',
+  'Electronic',
+  'Lo-fi',
+];
 
 const DURATION_OPTIONS = [
   { label: 'Up to 6m', sec: 360 },
@@ -243,6 +254,9 @@ export function AutoplaySettingsModal({
                   );
                 })}
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Actively steers Autoplay toward this mood and rotates across different artists.
+              </p>
             </div>
 
             {/* Track Length & Repeats */}

@@ -1,6 +1,7 @@
 export interface PresenceSnapshot {
   tabActive: boolean;
   inChat: boolean;
+  audioJoined?: boolean;
 }
 
 /**
@@ -10,32 +11,41 @@ export interface PresenceSnapshot {
 export function resolveClientPresence(params: {
   visibilityState: string;
   isChatOpen: boolean;
+  audioJoined?: boolean;
 }): PresenceSnapshot {
   const tabActive = params.visibilityState === 'visible';
   return {
     tabActive,
     inChat: tabActive && params.isChatOpen,
+    ...(typeof params.audioJoined === 'boolean' ? { audioJoined: params.audioJoined } : {}),
   };
 }
 
 /**
  * Aggregates presence across multiple open tabs/sockets belonging to the same user in a room.
- * A user is considered active on screen if at least one tab is visible, and in chat if at least
- * one visible tab currently has chat open.
+ * A user is considered active on screen if at least one tab is visible, in chat if at least
+ * one visible tab currently has chat open, and audioJoined if at least one tab joined the music.
  */
 export function aggregateUserPresence(sockets: PresenceSnapshot[]): PresenceSnapshot {
   let tabActive = false;
   let inChat = false;
+  let audioJoined = false;
+  let hasAudioField = false;
 
   for (const s of sockets) {
     if (s.tabActive) {
       tabActive = true;
       if (s.inChat) {
         inChat = true;
-        break;
+      }
+    }
+    if (typeof s.audioJoined === 'boolean') {
+      hasAudioField = true;
+      if (s.audioJoined) {
+        audioJoined = true;
       }
     }
   }
 
-  return { tabActive, inChat };
+  return hasAudioField ? { tabActive, inChat, audioJoined } : { tabActive, inChat };
 }

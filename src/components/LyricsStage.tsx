@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Check,
+  Languages,
   Loader2,
   MessageSquareQuote,
   Music2,
@@ -9,9 +10,21 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
-import { findActiveLyricLineIndex } from '../shared/lyrics';
+import {
+  findActiveLyricLineIndex,
+  getLyricsLanguageLabel,
+  LYRICS_LANGUAGE_OPTIONS,
+  LYRICS_LANGUAGE_STORAGE_KEY,
+  parseLyricsLanguage,
+} from '../shared/lyrics';
 import { formatDuration } from '../shared/sync';
-import type { ChatLyricTag, LyricsPayload, LyricVerse, Track } from '../shared/types';
+import type {
+  ChatLyricTag,
+  LyricsLanguageCode,
+  LyricsPayload,
+  LyricVerse,
+  Track,
+} from '../shared/types';
 
 interface LyricsStageProps {
   track: Track;
@@ -19,6 +32,21 @@ interface LyricsStageProps {
   canSeek?: boolean;
   onSeekToTimestamp?: (sec: number) => void;
   onTagVerse: (tag: ChatLyricTag) => void;
+}
+
+interface ActiveLyricsQuery {
+  title: string;
+  artist: string;
+  durationSec: number;
+  youtubeId?: string;
+}
+
+function readStoredLyricsLanguage(): LyricsLanguageCode {
+  try {
+    return parseLyricsLanguage(window.localStorage.getItem(LYRICS_LANGUAGE_STORAGE_KEY));
+  } catch {
+    return 'original';
+  }
 }
 
 export function LyricsStage({
@@ -32,47 +60,50 @@ export function LyricsStage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [language, setLanguage] = useState<LyricsLanguageCode>(() => readStoredLyricsLanguage());
+  const [showOriginal, setShowOriginal] = useState(true);
   const [justTaggedVerseId, setJustTaggedVerseId] = useState<string | null>(null);
   const [showManualSearch, setShowManualSearch] = useState(false);
-  const [manualTitle, setManualTitle] = useState('');
-  const [manualArtist, setManualArtist] = useState('');
+  const [manualTitle, setManualTitle] = useState(track.title);
+  const [manualArtist, setManualArtist] = useState(track.artist);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [activeQuery, setActiveQuery] = useState<ActiveLyricsQuery>({
+    title: track.title,
+    artist: track.artist,
+    durationSec: track.durationSec,
+    youtubeId: track.youtubeId,
+  });
 
   const verseRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledVerseRef = useRef<string | null>(null);
   const taggedTimerRef = useRef<number | null>(null);
 
-  const fetchLyrics = async (
-    queryTitle: string,
-    queryArtist: string,
-    durationSec: number,
-    youtubeId?: string
-  ) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const qs = new URLSearchParams({
-        title: queryTitle,
-        artist: queryArtist,
-        durationSec: String(Math.round(durationSec || 0)),
-      });
-      if (youtubeId) qs.set('youtubeId', youtubeId);
-      const data = await apiFetch<{ lyrics: LyricsPayload }>(`/api/music/lyrics?${qs.toString()}`);
-      setLyrics(data.lyrics);
-    } catch {
-      setError('Could not load lyrics right now.');
-      setLyrics(null);
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // Sync activeQuery when the playing track changes
   useEffect(() => {
-    let cancelled = false;
     setShowManualSearch(false);
     setManualTitle(track.title);
     setManualArtist(track.artist);
     setJustTaggedVerseId(null);
+    lastScrolledVerseRef.current = null;
+    setActiveQuery((prev) =>
+      prev.title === track.title &&
+      prev.artist === track.artist &&
+      prev.durationSec === track.durationSec &&
+      prev.youtubeId === track.youtubeId
+        ? prev
+        : {
+            title: track.title,
+            artist: track.artist,
+            durationSec: track.durationSec,
+            youtubeId: track.youtubeId,
+          }
+    );
+  }, [track.youtubeId, track.title, track.artist, track.durationSec]);
+
+  // Fetch lyrics whenever activeQuery, selected language, or manual retry changes
+  useEffect(() => {
+    let cancelled = false;
     lastScrolledVerseRef.current = null;
 
     const run = async () => {
@@ -80,11 +111,14 @@ export function LyricsStage({
       setError(null);
       try {
         const qs = new URLSearchParams({
-          title: track.title,
-          artist: track.artist,
-          durationSec: String(Math.round(track.durationSec || 0)),
-          youtubeId: track.youtubeId,
+          title: activeQuery.title,
+          artist: activeQuery.artist,
+          durationSec: String(Math.round(activeQuery.durationSec || 0)),
+          lang: language,
         });
+        if (activeQuery.youtubeId) {
+          qs.set('youtubeId', activeQuery.youtubeId);
+        }
         const data = await apiFetch<{ lyrics: LyricsPayload }>(`/api/music/lyrics?${qs.toString()}`);
         if (!cancelled) {
           setLyrics(data.lyrics);
@@ -105,13 +139,23 @@ export function LyricsStage({
     return () => {
       cancelled = true;
     };
-  }, [track.youtubeId, track.title, track.artist, track.durationSec]);
+  }, [activeQuery, language, reloadNonce]);
 
   useEffect(() => {
     return () => {
       if (taggedTimerRef.current) window.clearTimeout(taggedTimerRef.current);
     };
   }, []);
+
+  const handleLanguageChange = (nextRaw: string) => {
+    const next = parseLyricsLanguage(nextRaw);
+    setLanguage(next);
+    try {
+      window.localStorage.setItem(LYRICS_LANGUAGE_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage failures in restricted contexts
+    }
+  };
 
   // Flatten all lines in verse order so we know which line & verse is currently singing
   const { flatLines, lineIndexToVerseId } = useMemo(() => {
@@ -151,13 +195,18 @@ export function LyricsStage({
   }, [autoScroll, activeVerseId]);
 
   const handleTagVerseClick = (verse: LyricVerse) => {
+    const verseLabel =
+      lyrics?.translated && language !== 'original'
+        ? `${verse.label} · ${getLyricsLanguageLabel(language)}`
+        : verse.label;
+
     onTagVerse({
       verseText: verse.text,
       trackTitle: track.title,
       trackArtist: track.artist,
       youtubeId: track.youtubeId,
       timestampSec: verse.startSec !== null ? Math.floor(verse.startSec) : null,
-      verseLabel: verse.label,
+      verseLabel,
     });
     setJustTaggedVerseId(verse.id);
     if (taggedTimerRef.current) window.clearTimeout(taggedTimerRef.current);
@@ -169,7 +218,11 @@ export function LyricsStage({
     const t = manualTitle.trim();
     if (!t) return;
     setShowManualSearch(false);
-    void fetchLyrics(t, manualArtist.trim(), track.durationSec);
+    setActiveQuery({
+      title: t,
+      artist: manualArtist.trim(),
+      durationSec: track.durationSec,
+    });
   };
 
   let runningLineIdx = 0;
@@ -195,13 +248,13 @@ export function LyricsStage({
       />
 
       {/* Compact Lyrics Stage Header */}
-      <div className="relative z-10 flex items-center justify-between gap-2 border-b border-white/10 px-4 py-2.5 sm:px-5">
+      <div className="relative z-10 flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5 sm:px-5">
         <div className="flex min-w-0 items-center gap-2 text-xs">
           <span className="truncate font-medium text-slate-200">
             {lyrics?.found ? lyrics.trackName : track.title}
           </span>
           {lyrics?.found && lyrics.synced && (
-            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-orange-400">
+            <span className="hidden shrink-0 items-center gap-1 text-[11px] font-medium text-orange-400 sm:inline-flex">
               <Sparkles className="h-3 w-3" aria-hidden="true" />
               Synced
             </span>
@@ -209,12 +262,54 @@ export function LyricsStage({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* Lyrics Language Selector */}
+          <div className="relative flex h-7 items-center rounded-lg border border-white/10 bg-white/5 px-1.5 text-[11px] text-slate-200 transition-colors hover:border-white/20 hover:bg-white/10">
+            <Languages className="mr-1 h-3.5 w-3.5 shrink-0 text-orange-400" aria-hidden="true" />
+            <select
+              data-testid="lyrics-lang-select"
+              aria-label="Lyrics language"
+              value={language}
+              onChange={(e) => handleLanguageChange(e.target.value)}
+              className="h-full max-w-[104px] cursor-pointer bg-transparent pr-1 text-[11px] font-medium text-slate-100 focus:outline-none sm:max-w-[128px]"
+            >
+              {LYRICS_LANGUAGE_OPTIONS.map((opt) => (
+                <option
+                  key={opt.code}
+                  value={opt.code}
+                  className="bg-[#131822] text-slate-100"
+                >
+                  {opt.code === 'original' || opt.label === opt.nativeLabel
+                    ? opt.label
+                    : `${opt.label} (${opt.nativeLabel})`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Toggle original lyric line underneath translated lyrics */}
+          {lyrics?.found && lyrics.translated && (
+            <button
+              type="button"
+              data-testid="lyrics-show-original-toggle"
+              onClick={() => setShowOriginal((prev) => !prev)}
+              aria-pressed={showOriginal}
+              title={showOriginal ? 'Hide original lyrics line' : 'Show original lyrics line'}
+              className={`inline-flex h-7 items-center rounded-lg px-2 text-[11px] font-medium transition-colors ${
+                showOriginal
+                  ? 'bg-white/15 text-slate-100'
+                  : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
+              }`}
+            >
+              Original
+            </button>
+          )}
+
           {lyrics?.found && lyrics.synced && (
             <button
               type="button"
               onClick={() => setAutoScroll((prev) => !prev)}
               aria-pressed={autoScroll}
-              className={`inline-flex h-7 items-center rounded-lg px-2 text-[11px] font-medium transition-colors ${
+              className={`hidden h-7 items-center rounded-lg px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
                 autoScroll
                   ? 'bg-orange-500/20 text-orange-300'
                   : 'bg-white/5 text-slate-400 hover:bg-white/10 hover:text-slate-200'
@@ -283,16 +378,18 @@ export function LyricsStage({
         {loading ? (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 text-slate-400">
             <Loader2 className="h-5 w-5 animate-spin text-orange-400" aria-hidden="true" />
-            <p className="text-xs">Loading lyrics...</p>
+            <p className="text-xs">
+              {language === 'original'
+                ? 'Loading lyrics...'
+                : `Translating lyrics to ${getLyricsLanguageLabel(language)}...`}
+            </p>
           </div>
         ) : error ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <p className="text-sm font-medium text-slate-200">{error}</p>
             <button
               type="button"
-              onClick={() =>
-                void fetchLyrics(track.title, track.artist, track.durationSec, track.youtubeId)
-              }
+              onClick={() => setReloadNonce((n) => n + 1)}
               className="mt-1 inline-flex h-8 items-center rounded-lg border border-white/15 bg-white/5 px-3 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10"
             >
               Try again
@@ -399,26 +496,39 @@ export function LyricsStage({
                     </button>
                   </div>
 
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     {verse.lines.map((line, lIdx) => {
                       const flatIdx = verseStartIndex + lIdx;
                       const isLineActive = lyrics.synced && flatIdx === activeFlatLineIndex;
                       const isLinePast =
                         lyrics.synced && activeFlatLineIndex >= 0 && flatIdx < activeFlatLineIndex;
+                      const hasOriginalSubline =
+                        showOriginal &&
+                        Boolean(line.originalText) &&
+                        line.originalText !== line.text;
 
                       return (
-                        <p
-                          key={`${verse.id}-${lIdx}`}
-                          className={`text-sm leading-relaxed transition-colors ${
-                            isLineActive
-                              ? 'font-semibold text-white'
-                              : isLinePast
-                              ? 'text-slate-400'
-                              : 'text-slate-200'
-                          }`}
-                        >
-                          {line.text}
-                        </p>
+                        <div key={`${verse.id}-${lIdx}`}>
+                          <p
+                            className={`text-sm leading-relaxed transition-colors ${
+                              isLineActive
+                                ? 'font-semibold text-white'
+                                : isLinePast
+                                ? 'text-slate-400'
+                                : 'text-slate-200'
+                            }`}
+                          >
+                            {line.text}
+                          </p>
+                          {hasOriginalSubline && (
+                            <p
+                              data-testid={`lyric-original-line-${vIdx}-${lIdx}`}
+                              className="text-[11px] leading-snug text-slate-400/75"
+                            >
+                              {line.originalText}
+                            </p>
+                          )}
+                        </div>
                       );
                     })}
                   </div>

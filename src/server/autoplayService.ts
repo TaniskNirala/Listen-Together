@@ -6,6 +6,7 @@ import {
   buildAutoplaySearchQueries,
   buildAutoplayTasteProfile,
   rankAutoplayCandidates,
+  type AutoplayQuerySource,
 } from '../shared/autoplay';
 
 export interface AutoplayPickResult {
@@ -13,10 +14,30 @@ export interface AutoplayPickResult {
   reason: string;
 }
 
+interface TaggedCandidate extends ResolvedTrackMetadata {
+  sourceTag: AutoplayQuerySource;
+  reason: string;
+  query: string;
+}
+
+const SOURCE_PRIORITY: Record<AutoplayQuerySource, number> = {
+  mood: 5,
+  artist_blend: 4,
+  related_artists: 3,
+  familiar_artist: 2,
+  starter: 1,
+};
+
+function toMetadata(candidate: TaggedCandidate): ResolvedTrackMetadata {
+  const { sourceTag: _sourceTag, reason: _reason, query: _query, ...metadata } = candidate;
+  return metadata;
+}
+
 /**
  * Selects the next Autoplay track for a room by reading its play history
- * and the individual song likes of room members, respecting customization
- * (mode, moodHint, duration, repeats), and adapting away from dislikes.
+ * and the individual song likes of room members, pooling results across
+ * multiple diverse queries, respecting customization (mode, moodHint,
+ * duration, repeats), and adapting away from dislikes & artist loops.
  */
 export async function pickAutoplayTrackForRoom(
   room: RoomRuntime,
@@ -41,70 +62,106 @@ export async function pickAutoplayTrackForRoom(
   const rotation = room.autoplayRotationIndex;
   room.autoplayRotationIndex = (room.autoplayRotationIndex + 1) % 1000;
 
-  const queries = buildAutoplaySearchQueries(profile, room.autoplay, rotation);
-  const collectedFallbackPool: Array<{ metadata: ResolvedTrackMetadata; reason: string }> = [];
+  const queries = buildAutoplaySearchQueries(profile, room.autoplay, rotation).slice(0, 3);
+  const mergedById = new Map<string, TaggedCandidate>();
 
-  for (const q of queries) {
-    try {
-      const results = await searchYouTube(q.query, 15);
-      if (results.length === 0) continue;
-
-      for (const item of results) {
-        collectedFallbackPool.push({ metadata: item, reason: q.reason });
-      }
-
-      const ranked = rankAutoplayCandidates(results, {
-        profile,
-        config: room.autoplay,
-        currentTrack: room.playback.currentTrack,
-        queue: room.playback.queue,
-        history: room.history,
-        extraExcludedTracks: options?.extraExcludedTracks,
-        avoidArtistKeys: options?.avoidArtists,
-        jitterSeed: Date.now() ^ rotation,
-      });
-
-      if (ranked.length > 0) {
-        const best = ranked[0].candidate;
-        logger.info('autoplay_track_selected', {
-          roomCode: room.code,
-          mode: room.autoplay.mode,
-          query: q.query,
-          youtubeId: best.youtubeId,
-          title: best.title,
-          artist: best.artist,
-          score: Math.round(ranked[0].score * 10) / 10,
+  const addBatchToPool = (
+    items: ResolvedTrackMetadata[],
+    sourceTag: AutoplayQuerySource,
+    reason: string,
+    query: string
+  ) => {
+    for (const item of items) {
+      if (!item.youtubeId) continue;
+      const existing = mergedById.get(item.youtubeId);
+      if (!existing || SOURCE_PRIORITY[sourceTag] > SOURCE_PRIORITY[existing.sourceTag]) {
+        mergedById.set(item.youtubeId, {
+          ...item,
+          sourceTag,
+          reason,
+          query,
         });
-        return {
-          metadata: best,
-          reason: q.reason,
-        };
       }
-    } catch (err) {
+    }
+  };
+
+  // Run all generated queries in parallel so Autoplay ranks across a genuinely diverse
+  // artist + mood pool instead of stopping on the first query's single-artist hits.
+  const settled = await Promise.allSettled(
+    queries.map(async (q) => {
+      const results = await searchYouTube(q.query, 12);
+      return { q, results };
+    })
+  );
+
+  for (let i = 0; i < settled.length; i++) {
+    const outcome = settled[i];
+    if (outcome.status === 'fulfilled') {
+      const { q, results } = outcome.value;
+      addBatchToPool(results, q.sourceTag, q.reason, q.query);
+    } else {
       logger.warn('autoplay_query_failed', {
         roomCode: room.code,
-        query: q.query,
-        message: err instanceof Error ? err.message : String(err),
+        query: queries[i]?.query,
+        message:
+          outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
       });
     }
   }
 
-  // Fallback pass 1: broader indie/pop song query matching mood if possible
-  try {
-    const fallbackQuery = room.autoplay.moodHint.trim()
-      ? `${room.autoplay.moodHint.trim()} indie pop song`
-      : 'indie electronic chill song official audio';
-    const fallbackResults = await searchYouTube(fallbackQuery, 15);
-    for (const item of fallbackResults) {
-      collectedFallbackPool.push({
-        metadata: item,
-        reason: room.autoplay.moodHint.trim()
-          ? `Autoplay · ${room.autoplay.moodHint.trim()}`
-          : 'Autoplay discovery pick',
-      });
-    }
+  const primaryPool = Array.from(mergedById.values());
+  if (primaryPool.length > 0) {
+    const ranked = rankAutoplayCandidates(primaryPool, {
+      profile,
+      config: room.autoplay,
+      currentTrack: room.playback.currentTrack,
+      queue: room.playback.queue,
+      history: room.history,
+      extraExcludedTracks: options?.extraExcludedTracks,
+      avoidArtistKeys: options?.avoidArtists,
+      jitterSeed: Date.now() ^ rotation,
+    });
 
-    const strictFallback = rankAutoplayCandidates(fallbackResults, {
+    if (ranked.length > 0) {
+      const top = ranked[0];
+      logger.info('autoplay_track_selected', {
+        roomCode: room.code,
+        mode: room.autoplay.mode,
+        moodHint: room.autoplay.moodHint || null,
+        sourceTag: top.candidate.sourceTag,
+        query: top.candidate.query,
+        poolSize: primaryPool.length,
+        youtubeId: top.candidate.youtubeId,
+        title: top.candidate.title,
+        artist: top.candidate.artist,
+        score: Math.round(top.score * 10) / 10,
+      });
+      return {
+        metadata: toMetadata(top.candidate),
+        reason: top.candidate.reason,
+      };
+    }
+  }
+
+  // Fallback pass 1: broader song query matching mood if set
+  const mood = room.autoplay.moodHint.trim();
+  try {
+    const fallbackQuery = mood
+      ? `${mood} popular songs official audio`
+      : 'indie electronic chill songs official audio';
+    const fallbackReason = mood ? `Mood · ${mood}` : 'Autoplay discovery pick';
+    const fallbackSourceTag: AutoplayQuerySource = mood ? 'mood' : 'related_artists';
+    const fallbackResults = await searchYouTube(fallbackQuery, 15);
+    addBatchToPool(fallbackResults, fallbackSourceTag, fallbackReason, fallbackQuery);
+
+    const taggedFallback: TaggedCandidate[] = fallbackResults.map((item) => ({
+      ...item,
+      sourceTag: fallbackSourceTag,
+      reason: fallbackReason,
+      query: fallbackQuery,
+    }));
+
+    const strictFallback = rankAutoplayCandidates(taggedFallback, {
       profile,
       config: room.autoplay,
       currentTrack: room.playback.currentTrack,
@@ -116,10 +173,8 @@ export async function pickAutoplayTrackForRoom(
     });
     if (strictFallback.length > 0) {
       return {
-        metadata: strictFallback[0].candidate,
-        reason: room.autoplay.moodHint.trim()
-          ? `Autoplay · ${room.autoplay.moodHint.trim()}`
-          : 'Autoplay discovery pick',
+        metadata: toMetadata(strictFallback[0].candidate),
+        reason: strictFallback[0].candidate.reason,
       };
     }
   } catch (err) {
@@ -129,28 +184,25 @@ export async function pickAutoplayTrackForRoom(
     });
   }
 
-  // Fallback pass 2: relax duration/mix limits while STILL strictly respecting dislikes, duplicate songs, & blocked/avoided artists
-  if (collectedFallbackPool.length > 0) {
-    const reasonById = new Map(collectedFallbackPool.map((p) => [p.metadata.youtubeId, p.reason]));
-    const relaxed = rankAutoplayCandidates(
-      collectedFallbackPool.map((p) => p.metadata),
-      {
-        profile,
-        config: room.autoplay,
-        currentTrack: room.playback.currentTrack,
-        queue: room.playback.queue,
-        history: room.history,
-        extraExcludedTracks: options?.extraExcludedTracks,
-        avoidArtistKeys: options?.avoidArtists,
-        relaxDurationAndLiveFilters: true,
-        jitterSeed: Date.now(),
-      }
-    );
+  // Fallback pass 2: relax duration/mix limits while STILL strictly respecting dislikes,
+  // duplicate songs, & blocked/avoided artists
+  const fullPool = Array.from(mergedById.values());
+  if (fullPool.length > 0) {
+    const relaxed = rankAutoplayCandidates(fullPool, {
+      profile,
+      config: room.autoplay,
+      currentTrack: room.playback.currentTrack,
+      queue: room.playback.queue,
+      history: room.history,
+      extraExcludedTracks: options?.extraExcludedTracks,
+      avoidArtistKeys: options?.avoidArtists,
+      relaxDurationAndLiveFilters: true,
+      jitterSeed: Date.now(),
+    });
     if (relaxed.length > 0) {
-      const winner = relaxed[0].candidate;
       return {
-        metadata: winner,
-        reason: reasonById.get(winner.youtubeId) || 'Autoplay pick',
+        metadata: toMetadata(relaxed[0].candidate),
+        reason: relaxed[0].candidate.reason || 'Autoplay pick',
       };
     }
   }

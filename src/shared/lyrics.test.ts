@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applyTranslatedLinesToPayload,
   buildLyricsSearchCandidates,
+  buildTranslationBatches,
+  detectLyricsScriptLanguage,
   findActiveLyricLineIndex,
+  getLyricsLanguageLabel,
   groupLinesIntoVerses,
+  parseLyricsLanguage,
   parsePlainLyrics,
   parseSyncedLrc,
   sanitizeChatLyricTag,
 } from './lyrics';
+import type { LyricsPayload } from './types';
 
 test('buildLyricsSearchCandidates cleans YouTube clutter and extracts Artist - Title pairs', () => {
   const fromOfficial = buildLyricsSearchCandidates(
@@ -101,4 +107,88 @@ test('sanitizeChatLyricTag bounds lines, strips control chars, and rejects inval
   assert.equal(valid.timestampSec, 74);
   assert.equal(valid.youtubeId, '4NRXx6U8ABQ');
   assert.equal(valid.verseLabel, 'Verse 2');
+});
+
+test('parseLyricsLanguage and detectLyricsScriptLanguage validate codes and identify non-Latin scripts', () => {
+  assert.equal(parseLyricsLanguage('hi'), 'hi');
+  assert.equal(parseLyricsLanguage('ES'), 'es');
+  assert.equal(parseLyricsLanguage('invalid-lang'), 'original');
+  assert.equal(parseLyricsLanguage(null), 'original');
+  assert.equal(getLyricsLanguageLabel('hi'), 'Hindi');
+
+  assert.equal(
+    detectLyricsScriptLanguage([{ timeSec: 1, text: 'मैं रोशनी से अंधा हो गया हूँ' }]),
+    'hi'
+  );
+  assert.equal(
+    detectLyricsScriptLanguage([{ timeSec: 1, text: '밤하늘의 별처럼 빛나고 있어' }]),
+    'ko'
+  );
+  assert.equal(
+    detectLyricsScriptLanguage([{ timeSec: 1, text: '君の声が聞こえる夜に' }]),
+    'ja'
+  );
+  assert.equal(
+    detectLyricsScriptLanguage([{ timeSec: 1, text: 'I said ooh I am blinded by the lights' }]),
+    null
+  );
+});
+
+test('buildTranslationBatches deduplicates repeated choruses and enforces batch character limits', () => {
+  const lines = [
+    { timeSec: 10, text: 'I said ooh I am blinded by the lights' },
+    { timeSec: 15, text: 'No I cannot sleep until I feel your touch' },
+    { timeSec: 45, text: 'I said ooh I am blinded by the lights' }, // duplicate chorus line
+    { timeSec: 50, text: 'I said ooh I am drowning in the night' },
+  ];
+
+  const batches = buildTranslationBatches(lines, 85);
+  assert.equal(batches.length, 2);
+  assert.deepEqual(batches[0], [
+    'I said ooh I am blinded by the lights',
+    'No I cannot sleep until I feel your touch',
+  ]);
+  assert.deepEqual(batches[1], ['I said ooh I am drowning in the night']);
+});
+
+test('applyTranslatedLinesToPayload preserves synced timestamps, verse grouping, and originalText', () => {
+  const syncedLines = parseSyncedLrc(
+    [
+      '[00:10.00] I am blinded by the lights',
+      '[00:14.50] Cannot sleep until I feel your touch',
+    ].join('\n')
+  );
+  const base: LyricsPayload = {
+    found: true,
+    synced: true,
+    instrumental: false,
+    trackName: 'Blinding Lights',
+    artistName: 'The Weeknd',
+    source: 'lrclib',
+    lines: syncedLines,
+    verses: groupLinesIntoVerses(syncedLines, true),
+  };
+
+  const translated = applyTranslatedLinesToPayload(
+    base,
+    new Map([
+      ['I am blinded by the lights', 'मैं रोशनी से अंधा हो गया हूँ'],
+      ['Cannot sleep until I feel your touch', 'जब तक तुम्हारा स्पर्श न महसूस करूँ सो नहीं सकता'],
+    ]),
+    'hi',
+    'en'
+  );
+
+  assert.equal(translated.translated, true);
+  assert.equal(translated.language, 'hi');
+  assert.equal(translated.detectedLanguage, 'en');
+  assert.equal(translated.verses[0].startSec, 10);
+  assert.equal(translated.verses[0].lines[0].timeSec, 10);
+  assert.equal(translated.verses[0].lines[0].text, 'मैं रोशनी से अंधा हो गया हूँ');
+  assert.equal(translated.verses[0].lines[0].originalText, 'I am blinded by the lights');
+  assert.equal(translated.verses[0].lines[1].timeSec, 14.5);
+  assert.equal(
+    translated.verses[0].text,
+    'मैं रोशनी से अंधा हो गया हूँ\nजब तक तुम्हारा स्पर्श न महसूस करूँ सो नहीं सकता'
+  );
 });

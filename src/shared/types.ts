@@ -77,9 +77,30 @@ export interface ChatLyricTag {
   verseLabel?: string | null;
 }
 
+export type LyricsLanguageCode =
+  | 'original'
+  | 'en'
+  | 'hi'
+  | 'es'
+  | 'fr'
+  | 'ko'
+  | 'ja'
+  | 'ar'
+  | 'pt'
+  | 'de'
+  | 'pa'
+  | 'ta'
+  | 'te'
+  | 'zh'
+  | 'ru'
+  | 'it'
+  | 'tr'
+  | 'id';
+
 export interface LyricLine {
   timeSec: number | null;
   text: string;
+  originalText?: string | null;
 }
 
 export interface LyricVerse {
@@ -100,6 +121,9 @@ export interface LyricsPayload {
   source: 'lrclib' | 'none';
   verses: LyricVerse[];
   lines: LyricLine[];
+  language?: LyricsLanguageCode;
+  detectedLanguage?: string | null;
+  translated?: boolean;
 }
 
 export interface ChatMessage {
@@ -109,6 +133,7 @@ export interface ChatMessage {
   username: string;
   body: string;
   createdAt: string;
+  editedAt?: string | null;
   replyTo?: ChatReplyReference | null;
   lyricTag?: ChatLyricTag | null;
 }
@@ -159,9 +184,12 @@ export interface RoomListener {
   online: boolean;
   tabActive: boolean;
   inChat: boolean;
+  audioJoined?: boolean;
   availability?: UserAvailability;
   customText?: string;
 }
+
+export type AutoPauseReason = 'no_audio_listeners' | 'room_empty';
 
 export interface RoomPlaybackState {
   currentTrack: Track | null;
@@ -172,6 +200,7 @@ export interface RoomPlaybackState {
   repeatMode: RepeatMode;
   shuffleEnabled: boolean;
   version: number;
+  autoPausedReason?: AutoPauseReason | null;
 }
 
 export interface TrackLikeRecord {

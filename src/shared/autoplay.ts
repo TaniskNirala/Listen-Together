@@ -64,7 +64,7 @@ const NON_MUSIC_CLUTTER_RE =
 const LIVESTREAM_RADIO_RE = /\b(24\/7|live\s*stream|livestream|radio|beats\s+to\s+(relax|study|chill|game|sleep))\b/i;
 
 const DERIVATIVE_UPLOAD_RE =
-  /\b(slowed|reverb|sped\s*up|speed\s*up|nightcore|8d\s*audio|8d\b|bass\s*boosted|karaoke|instrumental|chipmunk|ringtone|pitched\s*up|pitched\s*down)\b/i;
+  /\b(slowed|reverb|sped\s*up|speed\s*up|nightcore|8d\s*audio|8d\b|bass\s*boosted|karaoke|instrumental|chipmunk|ringtone|pitched\s*up|pitched\s*down|mash-?up|medley|parody|type\s+beat)\b/i;
 
 const VERSION_NOISE_PAREN_RE =
   /\b(official|video|audio|music|lyrics?|visuali[sz]er|hd|hq|uhd|4k|8k|m\/?v|remaster(?:ed)?|explicit|clean|radio\s*edit|single|album|full|song|track|from\b|ost\b|soundtrack|live|acoustic|unplugged|slowed|reverb|sped\s*up|speed\s*up|nightcore|8d|bass|instrumental|karaoke|cover|remix|version|ver\.?|extended|short|clip|teaser|premiere|sessions?|vevo|topic|ft\.?|feat\.?|featuring|prod\.?|with\s+lyrics|on\s+screen|eng\s*sub|sub(?:bed|titles)?|cc|19\d\d|20\d\d)\b/i;
@@ -91,6 +91,60 @@ const SONG_TITLE_STOP_WORDS = new Set([
   'from',
   'with',
 ]);
+
+const MOOD_LEXICON: Record<string, string[]> = {
+  chill: ['lofi', 'mellow', 'relax', 'ambient', 'downtempo', 'smooth', 'soft'],
+  lofi: ['chill', 'beats', 'study', 'relax', 'dreamy', 'aesthetic'],
+  upbeat: ['energetic', 'happy', 'dance', 'pop', 'feel good', 'groovy', 'funk'],
+  workout: ['gym', 'hype', 'pump', 'energetic', 'phonk', 'electronic', 'trap'],
+  gym: ['workout', 'hype', 'pump', 'energetic', 'motivation', 'bass'],
+  party: ['dance', 'club', 'edm', 'pop', 'house', 'remix', 'upbeat'],
+  'late night': ['midnight', 'chill', 'rnb', 'synthwave', 'drive', 'slow', 'moody'],
+  night: ['midnight', 'late night', 'dreamy', 'ambient', 'synth', 'drive'],
+  sad: ['heartbreak', 'emotional', 'melancholy', 'ballad', 'slow', 'acoustic'],
+  heartbreak: ['sad', 'emotional', 'ballad', 'slow', 'acoustic'],
+  romantic: ['love', 'rnb', 'soul', 'slow', 'ballad', 'soft', 'acoustic'],
+  love: ['romantic', 'rnb', 'soul', 'ballad', 'sweet'],
+  focus: ['study', 'instrumental', 'ambient', 'lofi', 'piano', 'calm'],
+  study: ['focus', 'lofi', 'chill', 'ambient', 'instrumental'],
+  acoustic: ['unplugged', 'guitar', 'folk', 'indie', 'soft', 'singer'],
+  electronic: ['edm', 'house', 'synth', 'techno', 'dance', 'electro', 'future'],
+  synthwave: ['retrowave', 'outrun', '80s', 'neon', 'cyberpunk', 'synth'],
+  indie: ['alternative', 'dream pop', 'bedroom pop', 'shoegaze', 'folk'],
+  dreamy: ['shoegaze', 'dream pop', 'ethereal', 'ambient', 'synth', 'indie'],
+  bollywood: ['hindi', 'indian', 'arijit', 'romantic', 'desi'],
+  hindi: ['bollywood', 'indian', 'desi', 'indie'],
+  punjabi: ['desi', 'bhangra', 'hip hop', 'indian'],
+  kpop: ['korean', 'pop', 'dance', 'idol'],
+  anime: ['jpop', 'japanese', 'ost', 'opening'],
+  retro: ['80s', '90s', 'vintage', 'classic', 'oldies', 'synthwave'],
+  '90s': ['retro', 'classic', 'throwback', 'old school'],
+  'hip hop': ['rap', 'trap', 'boom bap', 'beats', 'rnb'],
+  rap: ['hip hop', 'trap', 'bars', 'drill'],
+  rock: ['alternative', 'guitar', 'punk', 'metal', 'grunge', 'indie'],
+  jazz: ['smooth', 'sax', 'blues', 'soul', 'bossa', 'lounge'],
+};
+
+export function expandMoodKeywords(moodHint: string): string[] {
+  const normalized = moodHint.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return [];
+
+  const expanded = new Set<string>();
+  const baseTokens = extractMeaningfulTokens(normalized);
+  for (const tok of baseTokens) {
+    expanded.add(tok);
+  }
+
+  for (const [key, related] of Object.entries(MOOD_LEXICON)) {
+    if (normalized.includes(key)) {
+      for (const rel of related) {
+        expanded.add(rel);
+      }
+    }
+  }
+
+  return Array.from(expanded);
+}
 
 export function cloneDefaultAutoplayConfig(): AutoplayConfig {
   return {
@@ -200,7 +254,14 @@ export function extractSongIdentity(input: { title: string; artist: string }): S
     .map((part) => part.trim())
     .filter(Boolean);
 
-  const primaryRaw = pipeParts[0] || input.title || '';
+  const PIPE_PREFIX_NOISE_RE =
+    /^(?:free\s+copyright|no\s+copyright|copyright\s+free|royalty\s+free|ncs\b|promo\b|audio\b|lyrics?\b|music\b)/i;
+  const primaryRaw =
+    pipeParts.length >= 2 &&
+    (PIPE_PREFIX_NOISE_RE.test(pipeParts[0]) ||
+      (!/\s+[-–—]\s+/.test(pipeParts[0]) && /\s+[-–—]\s+/.test(pipeParts[1])))
+      ? pipeParts[1]
+      : pipeParts[0] || input.title || '';
   const cleanedPrimary = stripUploadClutter(primaryRaw);
 
   // Split "Artist - Title" / "Title - Artist" / "Song - Movie" on dash or colon separators
@@ -712,9 +773,10 @@ export function buildAutoplayTasteProfile(
     if (artistKey && blockedArtistKeys.has(artistKey)) continue;
 
     const dislikePenaltyCount = artistKey ? penalizedArtistCounts.get(artistKey) || 0 : 0;
-    // Recency decay: recent songs matter more; human-queued tracks outweigh autoplayed tracks
+    // Recency decay: recent songs matter more; human-queued tracks strongly outweigh autoplayed tracks
+    // so autoplayed picks don't lock the room into a single artist echo chamber.
     const recencyWeight = Math.max(0.25, 1.35 - i * 0.065);
-    const sourceMultiplier = track.autoplay ? 0.7 : 1.35;
+    const sourceMultiplier = track.autoplay ? 0.35 : 1.35;
     const penaltyMultiplier = dislikePenaltyCount > 0 ? Math.pow(0.45, dislikePenaltyCount) : 1;
     const weight = recencyWeight * sourceMultiplier * penaltyMultiplier;
 
@@ -777,13 +839,23 @@ export function buildAutoplayTasteProfile(
   };
 }
 
+export type AutoplayQuerySource =
+  | 'mood'
+  | 'related_artists'
+  | 'artist_blend'
+  | 'familiar_artist'
+  | 'starter';
+
 export interface AutoplaySearchQuery {
   query: string;
   reason: string;
+  sourceTag: AutoplayQuerySource;
 }
 
 /**
- * Generates targeted YouTube search queries from the room's taste profile + user customization.
+ * Generates targeted, artist-diverse YouTube search queries from the room's taste profile
+ * and user customization. When moodHint is set, mood-first queries take top priority so
+ * the mood selector decisively steers recommendations across different artists.
  */
 export function buildAutoplaySearchQueries(
   profile: AutoplayTasteProfile,
@@ -792,6 +864,11 @@ export function buildAutoplaySearchQueries(
 ): AutoplaySearchQuery[] {
   const queries: AutoplaySearchQuery[] = [];
   const mood = config.moodHint.trim();
+  const moodExpanded = mood ? expandMoodKeywords(mood) : [];
+  const baseMoodTokens = new Set(extractMeaningfulTokens(mood));
+  const extraMoodFlavors = moodExpanded.filter((term) => !baseMoodTokens.has(term));
+  const rotatedFlavor =
+    extraMoodFlavors.length > 0 ? extraMoodFlavors[rotationIndex % extraMoodFlavors.length] : '';
 
   const rankedArtists = Array.from(profile.likedArtistWeights.entries())
     .sort((a, b) => b[1] - a[1])
@@ -807,6 +884,79 @@ export function buildAutoplaySearchQueries(
   const secondaryArtist =
     rankedArtists.length > 1 ? rankedArtists[(rotationIndex + 1) % rankedArtists.length] : null;
 
+  const moodDirectVariants = mood
+    ? [
+        `${mood} songs official audio`,
+        `best ${mood} music tracks`,
+        rotatedFlavor ? `${mood} ${rotatedFlavor} songs audio` : `${mood} vibe hits audio`,
+        `${mood} aesthetic songs lyrics`,
+      ]
+    : [];
+
+  if (mood) {
+    const primaryMoodQuery = moodDirectVariants[rotationIndex % moodDirectVariants.length];
+    const secondaryMoodQuery =
+      moodDirectVariants[(rotationIndex + 1) % moodDirectVariants.length];
+
+    // Query 1 is ALWAYS mood-first (not locked to a single history artist)
+    queries.push({
+      query: primaryMoodQuery,
+      reason: `Mood · ${mood}`,
+      sourceTag: 'mood',
+    });
+
+    if (seed && primaryArtist) {
+      if (config.mode === 'familiar') {
+        queries.push({
+          query: `${primaryArtist.name} ${mood} official audio`,
+          reason: `${primaryArtist.name} · ${mood}`,
+          sourceTag: 'artist_blend',
+        });
+        queries.push({
+          query: secondaryArtist
+            ? `${secondaryArtist.name} ${mood} songs`
+            : secondaryMoodQuery,
+          reason: secondaryArtist ? `${secondaryArtist.name} · ${mood}` : `Mood · ${mood}`,
+          sourceTag: secondaryArtist ? 'artist_blend' : 'mood',
+        });
+      } else if (config.mode === 'discovery') {
+        queries.push({
+          query: `artists like ${primaryArtist.name} ${mood} songs`,
+          reason: `Discovering ${mood} via ${primaryArtist.name}`,
+          sourceTag: 'artist_blend',
+        });
+        queries.push({
+          query: secondaryMoodQuery,
+          reason: `Mood · ${mood}`,
+          sourceTag: 'mood',
+        });
+      } else {
+        // 'similar' balanced mode with mood
+        queries.push({
+          query: `artists similar to ${primaryArtist.name} ${mood} songs`,
+          reason: `Mood · ${mood} (${primaryArtist.name} vibe)`,
+          sourceTag: 'artist_blend',
+        });
+        queries.push({
+          query: secondaryArtist
+            ? `${secondaryArtist.name} ${mood} vibe songs`
+            : secondaryMoodQuery,
+          reason: `Mood · ${mood}`,
+          sourceTag: secondaryArtist ? 'artist_blend' : 'mood',
+        });
+      }
+    } else {
+      queries.push({
+        query: secondaryMoodQuery,
+        reason: `Mood · ${mood}`,
+        sourceTag: 'mood',
+      });
+    }
+
+    return queries;
+  }
+
+  // No mood hint: diversify artists cleanly using room history + member likes
   if (seed && primaryArtist) {
     const seedLikers = seed.likedBy;
     const primaryLikers = profile.artistLikerUsernames.get(primaryArtist.key) || [];
@@ -820,83 +970,89 @@ export function buildAutoplaySearchQueries(
 
     if (config.mode === 'familiar') {
       queries.push({
-        query: mood
-          ? `${primaryArtist.name} ${mood} official audio`
-          : `${primaryArtist.name} best songs official audio`,
+        query: `${primaryArtist.name} best songs official audio`,
         reason: memberTastePrefix
           ? `${memberTastePrefix} · ${primaryArtist.name}`
-          : mood
-          ? `${primaryArtist.name} · ${mood}`
           : `More from ${primaryArtist.name}`,
+        sourceTag: 'familiar_artist',
       });
       if (secondaryArtist) {
         queries.push({
           query: `${secondaryArtist.name} top songs official audio`,
           reason: `From room taste · ${secondaryArtist.name}`,
+          sourceTag: 'familiar_artist',
         });
       }
+      queries.push({
+        query: `artists similar to ${primaryArtist.name} songs`,
+        reason: `Similar to ${primaryArtist.name}`,
+        sourceTag: 'related_artists',
+      });
     } else if (config.mode === 'discovery') {
       queries.push({
-        query: mood
-          ? `songs like ${primaryArtist.name} ${mood} music`
-          : `artists similar to ${primaryArtist.name} songs`,
+        query: `artists similar to ${primaryArtist.name} songs`,
         reason: memberTastePrefix
           ? `${memberTastePrefix} · ${primaryArtist.name}`
-          : mood
-          ? `Discovering ${mood} via ${primaryArtist.name}`
           : `Discovery inspired by ${primaryArtist.name}`,
+        sourceTag: 'related_artists',
       });
       queries.push({
-        query: mood
-          ? `${mood} indie music audio`
-          : `if you like ${seed.cleanTitle} ${seed.artist} songs`,
+        query: `if you like ${seed.cleanTitle} ${seed.artist} songs`,
         reason: memberTastePrefix || `Fresh pick from your history`,
+        sourceTag: 'related_artists',
+      });
+      queries.push({
+        query: `underrated songs like ${primaryArtist.name} official audio`,
+        reason: `Discovery inspired by ${primaryArtist.name}`,
+        sourceTag: 'related_artists',
       });
     } else {
-      // 'similar' balanced mode
+      // 'similar' balanced mode — explicitly seek related/other artists so single-artist rooms stay diverse
       queries.push({
-        query: mood
-          ? `${seed.artist} ${mood} songs`
-          : `songs like ${seed.cleanTitle} ${seed.artist}`,
+        query: `artists similar to ${primaryArtist.name} songs`,
+        reason: memberTastePrefix
+          ? `${memberTastePrefix} · ${primaryArtist.name}`
+          : `Similar to ${primaryArtist.name}`,
+        sourceTag: 'related_artists',
+      });
+      queries.push({
+        query: `if you like ${seed.cleanTitle} ${seed.artist} songs`,
         reason: memberTastePrefix
           ? `${memberTastePrefix} · ${seed.artist}`
-          : mood
-          ? `Similar to ${seed.artist} · ${mood}`
-          : `Similar to ${seed.artist}`,
+          : `Similar to ${seed.cleanTitle}`,
+        sourceTag: 'related_artists',
       });
       queries.push({
         query: secondaryArtist
-          ? `${primaryArtist.name} ${secondaryArtist.name} vibe music`
-          : `${primaryArtist.name} songs official audio`,
+          ? `${secondaryArtist.name} similar artists songs official audio`
+          : `songs with ${primaryArtist.name} vibe other artists`,
         reason: secondaryArtist
           ? `Blended from ${primaryArtist.name} & ${secondaryArtist.name}`
-          : memberTastePrefix || `Based on ${primaryArtist.name}`,
-      });
-      queries.push({
-        query: mood
-          ? `artists similar to ${primaryArtist.name} ${mood} songs`
-          : `artists similar to ${primaryArtist.name} songs official audio`,
-        reason: memberTastePrefix || `Similar to ${primaryArtist.name}`,
+          : `Similar vibe to ${primaryArtist.name}`,
+        sourceTag: secondaryArtist ? 'artist_blend' : 'related_artists',
       });
     }
-  } else if (mood) {
-    queries.push({
-      query: `${mood} song official audio`,
-      reason: `Autoplay · ${mood}`,
-    });
-    queries.push({
-      query: `${mood} single track lyrics`,
-      reason: `Autoplay · ${mood}`,
-    });
   } else {
     // Brand-new room with no history and no mood hint yet
     const starterMixes = [
-      { query: 'chill indie electronic songs official audio', reason: 'Autoplay starter mix' },
-      { query: 'late night lo-fi synth pop songs', reason: 'Autoplay starter mix' },
-      { query: 'feel good alternative indie songs audio', reason: 'Autoplay starter mix' },
+      {
+        query: 'chill indie electronic songs official audio',
+        reason: 'Autoplay starter mix',
+        sourceTag: 'starter' as const,
+      },
+      {
+        query: 'late night lo-fi synth pop songs',
+        reason: 'Autoplay starter mix',
+        sourceTag: 'starter' as const,
+      },
+      {
+        query: 'feel good alternative indie songs audio',
+        reason: 'Autoplay starter mix',
+        sourceTag: 'starter' as const,
+      },
     ];
-    const picked = starterMixes[rotationIndex % starterMixes.length];
-    queries.push(picked);
+    queries.push(starterMixes[rotationIndex % starterMixes.length]);
+    queries.push(starterMixes[(rotationIndex + 1) % starterMixes.length]);
   }
 
   return queries;
@@ -907,6 +1063,7 @@ export interface AutoplayCandidateInput {
   title: string;
   artist: string;
   durationSec: number;
+  sourceTag?: AutoplayQuerySource;
 }
 
 export interface AutoplayRankingContext {
@@ -981,16 +1138,42 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
     }
   }
 
-  const lastPlayedTrack = currentTrack ?? history[0]?.track ?? null;
-  const lastArtistKey = lastPlayedTrack ? normalizeArtistKey(lastPlayedTrack.artist) : '';
+  const recentTracks: Track[] = [];
+  if (currentTrack) recentTracks.push(currentTrack);
+  for (let i = 0; i < Math.min(history.length, 5); i++) {
+    recentTracks.push(history[i].track);
+  }
+
+  const lastArtistKey = recentTracks[0] ? normalizeArtistKey(recentTracks[0].artist) : '';
+  const recentArtistFirstIdx = new Map<string, number>();
+  const recentArtistCounts = new Map<string, number>();
+  for (let i = 0; i < recentTracks.length; i++) {
+    const key = normalizeArtistKey(recentTracks[i].artist);
+    if (!key) continue;
+    if (!recentArtistFirstIdx.has(key)) {
+      recentArtistFirstIdx.set(key, i);
+    }
+    recentArtistCounts.set(key, (recentArtistCounts.get(key) || 0) + 1);
+  }
+
   const temporaryAvoidArtistKeys = new Set(
     (ctx.avoidArtistKeys || []).map((a) => normalizeArtistKey(a)).filter(Boolean)
   );
+  const hasMood = config.moodHint.trim().length > 0;
   const moodTokens = extractMeaningfulTokens(config.moodHint);
+  const moodTokenSet = new Set(moodTokens);
+  const moodExpandedTokens = hasMood
+    ? expandMoodKeywords(config.moodHint).filter((t) => !moodTokenSet.has(t))
+    : [];
   const moodWantsDerivative = DERIVATIVE_UPLOAD_RE.test(config.moodHint || '');
   const seenIds = new Set<string>();
 
-  const scored: Array<{ candidate: T; score: number; identity: SongIdentity }> = [];
+  const scored: Array<{
+    candidate: T;
+    score: number;
+    identity: SongIdentity;
+    artistKey: string;
+  }> = [];
 
   for (const candidate of candidates) {
     if (!candidate.youtubeId || seenIds.has(candidate.youtubeId)) continue;
@@ -1017,9 +1200,61 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       continue;
     }
 
-    const artistKey = normalizeArtistKey(candidate.artist);
-    if (artistKey && profile.blockedArtistKeys.has(artistKey)) continue;
-    if (artistKey && temporaryAvoidArtistKeys.has(artistKey)) continue;
+    const channelArtistKey = normalizeArtistKey(candidate.artist);
+    const candidateArtistKeys = new Set<string>();
+    if (channelArtistKey) candidateArtistKeys.add(channelArtistKey);
+    if (candidateIdentity.dashPair) {
+      const leftKey = normalizeArtistKey(candidateIdentity.dashPair[0]);
+      const rightKey = normalizeArtistKey(candidateIdentity.dashPair[1]);
+      if (leftKey) candidateArtistKeys.add(leftKey);
+      if (rightKey) candidateArtistKeys.add(rightKey);
+    }
+
+    const mentionsArtistInText = (targetKey: string): boolean => {
+      if (!targetKey || targetKey.length < 4) return false;
+      return ` ${candidateIdentity.allText} `.includes(` ${targetKey} `);
+    };
+
+    let isBlockedArtist = false;
+    let isTempAvoidArtist = false;
+    for (const k of candidateArtistKeys) {
+      if (profile.blockedArtistKeys.has(k)) isBlockedArtist = true;
+      if (temporaryAvoidArtistKeys.has(k)) isTempAvoidArtist = true;
+    }
+    if (!isBlockedArtist) {
+      for (const blockedKey of profile.blockedArtistKeys) {
+        if (mentionsArtistInText(blockedKey)) {
+          isBlockedArtist = true;
+          break;
+        }
+      }
+    }
+    if (!isTempAvoidArtist) {
+      for (const avoidKey of temporaryAvoidArtistKeys) {
+        if (mentionsArtistInText(avoidKey)) {
+          isTempAvoidArtist = true;
+          break;
+        }
+      }
+    }
+    if (isBlockedArtist || isTempAvoidArtist) continue;
+
+    // Resolve the most relevant artist key (catches 3rd-party lyrics uploads & mashups of a recently played artist)
+    let artistKey = channelArtistKey;
+    for (const k of candidateArtistKeys) {
+      if (recentArtistFirstIdx.has(k)) {
+        artistKey = k;
+        break;
+      }
+    }
+    if (!recentArtistFirstIdx.has(artistKey)) {
+      for (const [recentKey] of recentArtistFirstIdx) {
+        if (mentionsArtistInText(recentKey)) {
+          artistKey = recentKey;
+          break;
+        }
+      }
+    }
 
     // Skip 24/7 livestreams / endless radios unless in relaxed fallback
     if (
@@ -1052,37 +1287,64 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       score -= 30;
     }
 
-    // Prefer original tracks over slowed/reverb/nightcore/8D/karaoke re-uploads unless requested
+    // Prefer original tracks over slowed/reverb/nightcore/8D/karaoke/mashup re-uploads unless requested
     if (candidateIdentity.isDerivativeUpload && !moodWantsDerivative) {
-      score -= 14;
+      score -= 22;
     }
 
-    // 1. Artist affinity according to Autoplay mode + multi-member like consensus bonus
+    // 1. Artist affinity according to Autoplay mode + recent-artist diversity cooldown
     const artistAffinity = artistKey ? profile.likedArtistWeights.get(artistKey) || 0 : 0;
     const artistLikerCount = artistKey
       ? (profile.artistLikerUsernames.get(artistKey) || []).length
       : 0;
+    const recentIdx = artistKey ? recentArtistFirstIdx.get(artistKey) : undefined;
+    const recentCount = artistKey ? recentArtistCounts.get(artistKey) || 0 : 0;
+    const isRecentlyPlayedArtist = recentIdx !== undefined;
+
     if (config.mode === 'familiar') {
-      score += Math.min(35, artistAffinity * 14);
+      score += Math.min(32, artistAffinity * 12);
     } else if (config.mode === 'discovery') {
       if (artistAffinity === 0) {
-        score += 18; // Reward new artists
+        score += 24; // Reward fresh artists
       } else {
-        score -= Math.min(22, artistAffinity * 8);
+        score -= Math.min(28, artistAffinity * 10);
       }
     } else {
-      // 'similar' balanced
-      score += Math.min(24, artistAffinity * 7);
+      // 'similar' balanced: gently reward room taste ONLY when the artist isn't on cooldown
+      if (!isRecentlyPlayedArtist) {
+        score += hasMood
+          ? Math.min(10, artistAffinity * 3)
+          : Math.min(16, artistAffinity * 5);
+      }
     }
 
-    // Group consensus bonus when multiple members liked this artist
+    // Group consensus bonus when multiple members liked this artist (dampened if recently played)
     if (artistLikerCount >= 2 && config.mode !== 'discovery') {
-      score += Math.min(18, artistLikerCount * 6);
+      if (!isRecentlyPlayedArtist) {
+        score += Math.min(18, artistLikerCount * 6);
+      } else if (recentIdx >= 3) {
+        score += 6;
+      }
     }
 
-    // Avoid playing the exact same artist twice in a row unless familiar mode
-    if (artistKey && lastArtistKey && artistKey === lastArtistKey && config.mode !== 'familiar') {
-      score -= 18;
+    // Strong anti-monotony cooldown across recent tracks so Autoplay rotates artists cleanly
+    if (isRecentlyPlayedArtist) {
+      if (config.mode === 'familiar') {
+        if (recentIdx === 0) score -= 28;
+        else if (recentIdx === 1) score -= 12;
+        if (recentCount >= 2) score -= 12 * (recentCount - 1);
+      } else if (config.mode === 'discovery') {
+        if (recentIdx === 0) score -= 80;
+        else if (recentIdx === 1) score -= 45;
+        else score -= 24;
+        if (recentCount >= 2) score -= 24 * (recentCount - 1);
+      } else {
+        // 'similar' balanced
+        if (recentIdx === 0) score -= 65;
+        else if (recentIdx === 1) score -= 35;
+        else score -= 16;
+        if (recentCount >= 2) score -= 22 * (recentCount - 1);
+      }
     }
 
     // 2. Strong adaptive downranking from "Not interested" feedback
@@ -1094,10 +1356,11 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
     const candidateTokens = extractMeaningfulTokens(
       `${cleanTrackTitleForQuery(candidate.title)} ${candidate.artist}`
     );
+    const artistTokens = new Set(extractMeaningfulTokens(candidate.artist));
     for (const tok of candidateTokens) {
       const positiveTok = profile.likedTokens.get(tok) || 0;
-      if (positiveTok > 0) {
-        score += Math.min(8, positiveTok * 2.5);
+      if (positiveTok > 0 && !(isRecentlyPlayedArtist && artistTokens.has(tok))) {
+        score += Math.min(6, positiveTok * 2);
       }
       const dislikedTok = profile.penalizedTokens.get(tok) || 0;
       if (dislikedTok > 0) {
@@ -1105,14 +1368,31 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       }
     }
 
-    // 3. Mood / genre hint alignment
-    if (moodTokens.length > 0) {
-      const candidateText = `${candidate.title} ${candidate.artist}`.toLowerCase();
-      let matches = 0;
-      for (const tok of moodTokens) {
-        if (candidateText.includes(tok)) matches += 1;
+    // 3. Real Mood / genre steering (query provenance + literal & mood-lexicon matching)
+    if (hasMood) {
+      if (candidate.sourceTag === 'mood') {
+        score += 44;
+      } else if (candidate.sourceTag === 'artist_blend') {
+        score += 12;
+      } else if (
+        candidate.sourceTag === 'familiar_artist' ||
+        candidate.sourceTag === 'related_artists'
+      ) {
+        score -= 12;
       }
-      score += matches * 11;
+
+      const candidateText = `${candidate.title} ${candidate.artist}`.toLowerCase();
+      let literalMatches = 0;
+      for (const tok of moodTokens) {
+        if (candidateText.includes(tok)) literalMatches += 1;
+      }
+      score += literalMatches * 12;
+
+      let lexiconMatches = 0;
+      for (const rel of moodExpandedTokens) {
+        if (candidateText.includes(rel)) lexiconMatches += 1;
+      }
+      score += Math.min(16, lexiconMatches * 8);
     }
 
     // 4. Sweet-spot song duration preference (2m – 6m)
@@ -1128,21 +1408,55 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
     // 6. Gentle deterministic variety jitter (0–6 pts)
     score += deterministicJitter(candidate.youtubeId, jitterSeed) * 6;
 
-    scored.push({ candidate, score, identity: candidateIdentity });
+    scored.push({ candidate, score, identity: candidateIdentity, artistKey });
   }
 
-  scored.sort((a, b) => b.score - a.score);
-
-  // Collapse duplicate uploads of the same song within the candidate pool, keeping the highest-ranked version
-  const deduped: Array<{ candidate: T; score: number }> = [];
-  const keptIdentities: SongIdentity[] = [];
+  // Collapse duplicate uploads of the same song within the candidate pool,
+  // always preferring original uploads over slowed/reverb/nightcore derivatives (unless requested).
+  const songClusters: Array<Array<{
+    candidate: T;
+    score: number;
+    identity: SongIdentity;
+    artistKey: string;
+  }>> = [];
   for (const item of scored) {
-    if (keptIdentities.some((kept) => areSameSong(item.identity, kept))) {
-      continue;
+    const existingCluster = songClusters.find((cluster) =>
+      cluster.some((member) => areSameSong(item.identity, member.identity))
+    );
+    if (existingCluster) {
+      existingCluster.push(item);
+    } else {
+      songClusters.push([item]);
     }
-    keptIdentities.push(item.identity);
-    deduped.push({ candidate: item.candidate, score: item.score });
   }
 
-  return deduped;
+  const deduped: Array<{ candidate: T; score: number; artistKey: string }> = [];
+  for (const cluster of songClusters) {
+    cluster.sort((a, b) => {
+      if (!moodWantsDerivative && a.identity.isDerivativeUpload !== b.identity.isDerivativeUpload) {
+        return a.identity.isDerivativeUpload ? 1 : -1;
+      }
+      return b.score - a.score;
+    });
+    const best = cluster[0];
+    deduped.push({ candidate: best.candidate, score: best.score, artistKey: best.artistKey });
+  }
+
+  deduped.sort((a, b) => b.score - a.score);
+
+  // Hard diversity preference: outside 'familiar' mode, never repeat the exact same artist
+  // back-to-back when a viable non-penalized candidate from a different artist is available.
+  if (lastArtistKey && config.mode !== 'familiar') {
+    const differentArtists = deduped.filter(
+      (item) => item.artistKey !== lastArtistKey && item.score >= 10
+    );
+    if (differentArtists.length > 0) {
+      const rest = deduped.filter(
+        (item) => !(item.artistKey !== lastArtistKey && item.score >= 10)
+      );
+      return [...differentArtists, ...rest].map(({ candidate, score }) => ({ candidate, score }));
+    }
+  }
+
+  return deduped.map(({ candidate, score }) => ({ candidate, score }));
 }

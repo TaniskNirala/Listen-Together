@@ -1,12 +1,16 @@
-import { Crown, Disc3, Shield, UserMinus, UserPlus } from 'lucide-react';
-import type { ControlMode, RoomListener } from '../shared/types';
+import { Check, Crown, Disc3, DoorOpen, Shield, UserMinus, UserPlus, X } from 'lucide-react';
+import { getAvailabilityMeta } from '../shared/userStatus';
+import type { ControlMode, RoomJoinRequest, RoomListener } from '../shared/types';
 
 interface ListenersPanelProps {
   listeners: RoomListener[];
+  joinRequests: RoomJoinRequest[];
   currentUserId: number;
   controlMode: ControlMode;
   canManage: boolean;
   onOpenInviteModal: () => void;
+  onApproveJoinRequest: (request: RoomJoinRequest) => void;
+  onDeclineJoinRequest: (request: RoomJoinRequest) => void;
   onChangeControlMode: (mode: ControlMode) => void;
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
@@ -14,10 +18,13 @@ interface ListenersPanelProps {
 
 export function ListenersPanel({
   listeners,
+  joinRequests,
   currentUserId,
   controlMode,
   canManage,
   onOpenInviteModal,
+  onApproveJoinRequest,
+  onDeclineJoinRequest,
   onChangeControlMode,
   onChangeMemberRole,
   onKickMember,
@@ -65,6 +72,50 @@ export function ListenersPanel({
         )}
       </div>
 
+      {/* Pending Join Requests */}
+      {joinRequests.length > 0 && (
+        <div
+          data-testid="room-pending-join-requests"
+          className="border-b border-emerald-500/25 bg-emerald-500/5 px-4 py-3 dark:bg-emerald-500/10"
+        >
+          <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+            <DoorOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Join requests ({joinRequests.length})</span>
+          </div>
+          <ul className="space-y-2">
+            {joinRequests.map((req) => (
+              <li
+                key={req.id}
+                className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-[#242C3D] dark:bg-[#131822]"
+              >
+                <span className="truncate text-xs font-medium text-slate-900 dark:text-slate-100">
+                  {req.requesterUsername}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onApproveJoinRequest(req)}
+                    aria-label={`Approve ${req.requesterUsername} to join`}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
+                  >
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeclineJoinRequest(req)}
+                    aria-label={`Decline ${req.requesterUsername}`}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 text-slate-500 transition-colors hover:bg-slate-100 dark:border-[#242C3D] dark:text-slate-300 dark:hover:bg-[#1E2636]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Online Listeners List */}
       <div className="flex-1 overflow-y-auto px-4 py-3">
         <div className="mb-2 flex items-center justify-between gap-2">
@@ -87,26 +138,29 @@ export function ListenersPanel({
             const roleLabel =
               member.role === 'host' ? 'Host' : member.role === 'dj' ? 'DJ' : 'Listener';
             const canModerate = canManage && !isSelf && member.role !== 'host';
+            const availabilityMeta = getAvailabilityMeta(member.availability || 'online');
+            const dotClass =
+              member.availability && member.availability !== 'online'
+                ? availabilityMeta.dotClass
+                : member.inChat
+                ? 'bg-emerald-500'
+                : member.tabActive
+                ? 'bg-emerald-400/80'
+                : 'bg-slate-400 dark:bg-slate-600';
 
             return (
               <li key={member.userId} className="flex items-center justify-between gap-3 py-2.5">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        member.inChat
-                          ? 'bg-emerald-500'
-                          : member.tabActive
-                          ? 'bg-emerald-400/75'
-                          : 'bg-slate-400 dark:bg-slate-600'
-                      }`}
-                      title={
+                      className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`}
+                      title={`${availabilityMeta.label} · ${
                         member.inChat
                           ? 'Active in chat (tab open on screen)'
                           : member.tabActive
                           ? 'Tab open on screen'
                           : 'Tab in background'
-                      }
+                      }`}
                       aria-hidden="true"
                     />
                     <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -116,7 +170,7 @@ export function ListenersPanel({
                       <span className="text-xs text-slate-400 dark:text-slate-500">(you)</span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
                     {member.role === 'host' ? (
                       <Crown className="h-3 w-3 text-orange-500" aria-hidden="true" />
                     ) : member.role === 'dj' ? (
@@ -135,7 +189,18 @@ export function ListenersPanel({
                     >
                       {member.inChat ? 'In chat' : member.tabActive ? 'On screen' : 'Background'}
                     </span>
+                    {member.availability && member.availability !== 'online' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className={availabilityMeta.textClass}>{availabilityMeta.label}</span>
+                      </>
+                    )}
                   </div>
+                  {member.customText && (
+                    <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      {member.customText}
+                    </p>
+                  )}
                 </div>
 
                 {canModerate && (

@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Disc3, Headphones, Loader2 } from 'lucide-react';
+import {
+  shouldShowAudioArtworkStage,
+  shouldShowVideoSurface,
+  type PlayerViewMode,
+} from '../shared/playerViewMode';
 import { computeExpectedPositionSec, evaluateDriftCorrection } from '../shared/sync';
 import type { RoomPlaybackState } from '../shared/types';
 
@@ -77,6 +82,7 @@ function loadYouTubeIframeApi(): Promise<void> {
 
 interface YouTubeSyncPlayerProps {
   playback: RoomPlaybackState;
+  viewMode: PlayerViewMode;
   volume: number;
   muted: boolean;
   audioUnlocked: boolean;
@@ -89,6 +95,7 @@ interface YouTubeSyncPlayerProps {
 
 export function YouTubeSyncPlayer({
   playback,
+  viewMode,
   volume,
   muted,
   audioUnlocked,
@@ -113,6 +120,11 @@ export function YouTubeSyncPlayer({
 
   const [playerReady, setPlayerReady] = useState(false);
   const [buffering, setBuffering] = useState(false);
+  const [artworkFailed, setArtworkFailed] = useState(false);
+
+  useEffect(() => {
+    setArtworkFailed(false);
+  }, [playback.currentTrack?.thumbnailUrl]);
 
   playbackRef.current = playback;
   audioUnlockedRef.current = audioUnlocked;
@@ -401,23 +413,114 @@ export function YouTubeSyncPlayer({
     }
   };
 
-  const hasTrack = Boolean(playback.currentTrack);
+  const currentTrack = playback.currentTrack;
+  const hasTrack = Boolean(currentTrack);
+  const showVideoSurface = shouldShowVideoSurface(viewMode, hasTrack);
+  const showAudioStage = shouldShowAudioArtworkStage(viewMode, hasTrack);
+  const isActivelyPlaying = hasTrack && playback.isPlaying && audioUnlocked;
 
   return (
-    <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-[#0B0E14]">
-      {/* Official YouTube IFrame Player mount */}
+    <div
+      data-testid="player-stage"
+      data-player-mode={viewMode}
+      className={`relative w-full overflow-hidden rounded-xl bg-[#0B0E14] ${
+        viewMode === 'video' ? 'aspect-video' : 'h-[236px] sm:h-[268px]'
+      }`}
+    >
+      {/* Official YouTube IFrame Player mount — kept mounted across Audio/Video switches for zero-gap playback */}
       <div
         ref={containerRef}
-        className={`h-full w-full transition-opacity duration-300 ${
-          hasTrack ? 'opacity-100' : 'pointer-events-none opacity-0'
+        data-testid="youtube-iframe-host"
+        aria-hidden={!showVideoSurface}
+        className={`h-full w-full transition-opacity duration-200 ${
+          showVideoSurface ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
 
+      {/* Audio-only Album Artwork Stage (covers hidden YouTube iframe cleanly when Video is off) */}
+      {showAudioStage && currentTrack && (
+        <div
+          data-testid="audio-only-stage"
+          className="absolute inset-0 z-10 overflow-hidden bg-[#0D111A]"
+        >
+          {currentTrack.thumbnailUrl && !artworkFailed && (
+            <img
+              src={currentTrack.thumbnailUrl}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              onError={() => setArtworkFailed(true)}
+              className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-30 blur-2xl"
+            />
+          )}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-gradient-to-br from-[#0B0E14]/85 via-[#0F1522]/70 to-[#0B0E14]/90"
+          />
+
+          <div className="relative flex h-full w-full items-center gap-4 px-5 py-5 sm:gap-6 sm:px-7">
+            <div className="relative h-28 w-28 shrink-0 overflow-hidden rounded-xl bg-[#161D2B] shadow-2xl ring-1 ring-white/15 sm:h-36 sm:w-36">
+              {currentTrack.thumbnailUrl && !artworkFailed ? (
+                <img
+                  src={currentTrack.thumbnailUrl}
+                  alt={currentTrack.title}
+                  referrerPolicy="no-referrer"
+                  onError={() => setArtworkFailed(true)}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-[#1C2436] to-[#0E131E] text-slate-400">
+                  <Disc3 className="h-10 w-10 sm:h-12 sm:w-12" aria-hidden="true" />
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="mb-2 flex items-center gap-2 text-xs text-slate-300">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-3.5 items-end gap-[2.5px]"
+                >
+                  {[
+                    { delay: '0ms', idleHeight: 'scale-y-[0.35]' },
+                    { delay: '160ms', idleHeight: 'scale-y-[0.65]' },
+                    { delay: '320ms', idleHeight: 'scale-y-[0.45]' },
+                    { delay: '480ms', idleHeight: 'scale-y-[0.75]' },
+                  ].map((bar, idx) => (
+                    <span
+                      key={idx}
+                      style={isActivelyPlaying ? { animationDelay: bar.delay } : undefined}
+                      className={`h-full w-[2.5px] rounded-full bg-orange-400 transition-transform ${
+                        isActivelyPlaying ? 'animate-eq-bar' : bar.idleHeight
+                      }`}
+                    />
+                  ))}
+                </span>
+                <span className="font-medium text-slate-200">
+                  {isActivelyPlaying
+                    ? 'Playing audio'
+                    : playback.isPlaying
+                    ? 'Ready to listen'
+                    : 'Paused'}
+                </span>
+              </div>
+
+              <p className="line-clamp-2 font-display text-base font-semibold leading-snug text-white sm:text-xl">
+                {currentTrack.title}
+              </p>
+              <p className="mt-1 truncate text-xs text-slate-300 sm:text-sm">
+                {currentTrack.artist}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Empty Stage when queue has no active track */}
       {!hasTrack && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-[#131822] via-[#0F131C] to-[#0B0E14] p-6 text-center">
-          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#1A202E] text-slate-400">
-            <Disc3 className="h-7 w-7" aria-hidden="true" />
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-gradient-to-br from-[#131822] via-[#0F131C] to-[#0B0E14] p-6 text-center">
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#1A202E] text-slate-400 sm:h-14 sm:w-14">
+            <Disc3 className="h-6 w-6 sm:h-7 sm:w-7" aria-hidden="true" />
           </div>
           <p className="font-display text-base font-semibold text-slate-100">
             Nothing playing yet
@@ -430,12 +533,13 @@ export function YouTubeSyncPlayer({
 
       {/* One-time Autoplay Unlock Overlay ("Tap to join the music") */}
       {hasTrack && !audioUnlocked && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 p-6 text-center backdrop-blur-sm">
-          {playback.currentTrack?.thumbnailUrl && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 p-5 text-center backdrop-blur-sm">
+          {currentTrack?.thumbnailUrl && !artworkFailed && viewMode === 'video' && (
             <img
-              src={playback.currentTrack.thumbnailUrl}
-              alt={playback.currentTrack.title}
+              src={currentTrack.thumbnailUrl}
+              alt={currentTrack.title}
               referrerPolicy="no-referrer"
+              onError={() => setArtworkFailed(true)}
               className="mb-4 h-20 w-36 rounded-lg object-cover opacity-90 shadow-lg"
             />
           )}
@@ -455,7 +559,7 @@ export function YouTubeSyncPlayer({
 
       {/* Local buffering indicator (never pauses other listeners) */}
       {hasTrack && audioUnlocked && buffering && (
-        <div className="pointer-events-none absolute right-3 top-3 z-10 inline-flex items-center gap-1.5 rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 backdrop-blur-sm">
+        <div className="pointer-events-none absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 backdrop-blur-sm">
           <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-400" aria-hidden="true" />
           <span>Re-syncing buffer</span>
         </div>

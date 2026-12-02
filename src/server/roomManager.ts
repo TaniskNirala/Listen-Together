@@ -17,6 +17,11 @@ import {
   reorderArrayItem,
 } from '../shared/queueOrder';
 import { canInviteUserToRoom, toggleTrackLikeInList } from '../shared/likesAndInvites';
+import {
+  canApproveJoinRequest,
+  DEFAULT_USER_STATUS,
+  sanitizeUserStatusPreference,
+} from '../shared/userStatus';
 import { buildReplySnippet } from '../shared/validation';
 import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import type {
@@ -25,17 +30,21 @@ import type {
   ChatMessage,
   ChatReplyReference,
   ControlMode,
+  GlobalRole,
   HistoryItem,
   InvitableUser,
+  OnlineMemberPresence,
   RepeatMode,
   RoomFullState,
   RoomInvite,
+  RoomJoinRequest,
   RoomListener,
   RoomPlaybackState,
   RoomRole,
   RoomSummary,
   Track,
   TrackLikeRecord,
+  UserStatusPreference,
 } from '../shared/types';
 import type { ResolvedTrackMetadata } from './providers/types';
 
@@ -125,11 +134,17 @@ export interface RoomRuntime {
 interface GlobalSocketPresence {
   socketId: string;
   userId: number;
+  username: string;
+  role: GlobalRole;
   roomCode: string | null;
   roomName: string | null;
   tabActive: boolean;
   inChat: boolean;
 }
+
+const JOIN_REQUEST_TTL_MS = 10 * 60 * 1000;
+const JOIN_PASS_TTL_MS = 10 * 60 * 1000;
+const JOIN_DECLINE_COOLDOWN_MS = 10 * 1000;
 
 function parseJsonField<T>(value: T | string | null): T | null {
   if (value === null || value === undefined) return null;
@@ -156,6 +171,10 @@ function generateRoomCode(): string {
 class RoomManager {
   private roomsByCode = new Map<string, RoomRuntime>();
   private socketPresence = new Map<string, GlobalSocketPresence>();
+  private userStatusPrefs = new Map<number, UserStatusPreference>();
+  private pendingJoinRequests = new Map<string, RoomJoinRequest>();
+  private approvedJoinPasses = new Map<string, number>();
+  private joinRequestCooldowns = new Map<string, number>();
 
   /**
    * Preload persisted rooms into memory on server startup so restarts/sleep lose nothing.
@@ -168,15 +187,297 @@ class RoomManager {
     logger.info('rooms_loaded_from_db', { count: this.roomsByCode.size });
   }
 
-  registerSocket(socketId: string, userId: number): void {
+  registerSocket(socketId: string, user: AuthUser): void {
     this.socketPresence.set(socketId, {
       socketId,
-      userId,
+      userId: user.id,
+      username: user.username,
+      role: user.role,
       roomCode: null,
       roomName: null,
       tabActive: true,
       inChat: false,
     });
+  }
+
+  getUserStatusPreference(userId: number): UserStatusPreference {
+    const existing = this.userStatusPrefs.get(userId);
+    if (!existing) return { ...DEFAULT_USER_STATUS };
+    return { ...existing };
+  }
+
+  setUserStatusPreference(
+    userId: number,
+    patch: Partial<UserStatusPreference>
+  ): UserStatusPreference {
+    const prev = this.getUserStatusPreference(userId);
+    const next = sanitizeUserStatusPreference({
+      ...prev,
+      ...patch,
+    });
+    this.userStatusPrefs.set(userId, next);
+    return { ...next };
+  }
+
+  getOnlineMembersDirectory(): OnlineMemberPresence[] {
+    const byUser = new Map<
+      number,
+      {
+        userId: number;
+        username: string;
+        role: GlobalRole;
+        roomCode: string | null;
+      }
+    >();
+
+    for (const p of this.socketPresence.values()) {
+      const existing = byUser.get(p.userId);
+      if (!existing) {
+        byUser.set(p.userId, {
+          userId: p.userId,
+          username: p.username,
+          role: p.role,
+          roomCode: p.roomCode,
+        });
+      } else if (!existing.roomCode && p.roomCode) {
+        existing.roomCode = p.roomCode;
+      }
+    }
+
+    const members: OnlineMemberPresence[] = [];
+    for (const entry of byUser.values()) {
+      const pref = this.getUserStatusPreference(entry.userId);
+      if (pref.availability === 'invisible') {
+        continue;
+      }
+
+      let roomActivity: OnlineMemberPresence['room'] = null;
+      if (pref.showRoomActivity && entry.roomCode) {
+        const room = this.roomsByCode.get(entry.roomCode);
+        if (room && room.onlineSockets.has(entry.userId)) {
+          const track = room.playback.currentTrack;
+          roomActivity = {
+            code: room.code,
+            name: room.name,
+            hasPassword: room.hasPassword,
+            listenerCount: room.onlineSockets.size,
+            currentTrackTitle: track?.title ?? null,
+            currentTrackArtist: track?.artist ?? null,
+            isPlaying: Boolean(track && room.playback.isPlaying),
+          };
+        }
+      }
+
+      members.push({
+        userId: entry.userId,
+        username: entry.username,
+        role: entry.role,
+        availability: pref.availability,
+        customText: pref.customText,
+        room: roomActivity,
+      });
+    }
+
+    return members;
+  }
+
+  private pruneExpiredJoinState(): void {
+    const now = Date.now();
+    for (const [id, req] of this.pendingJoinRequests.entries()) {
+      const createdMs = Date.parse(req.createdAt);
+      if (!Number.isFinite(createdMs) || now - createdMs > JOIN_REQUEST_TTL_MS) {
+        this.pendingJoinRequests.delete(id);
+      }
+    }
+    for (const [key, expiresAt] of this.approvedJoinPasses.entries()) {
+      if (expiresAt <= now) {
+        this.approvedJoinPasses.delete(key);
+      }
+    }
+    for (const [key, until] of this.joinRequestCooldowns.entries()) {
+      if (until <= now) {
+        this.joinRequestCooldowns.delete(key);
+      }
+    }
+  }
+
+  getEligibleApproverUserIds(room: RoomRuntime): number[] {
+    const approvers: number[] = [];
+    for (const [userId, sockets] of room.onlineSockets.entries()) {
+      if (sockets.size === 0) continue;
+      const member = room.members.get(userId);
+      if (!member || member.kicked) continue;
+      let globalRole: GlobalRole = 'user';
+      for (const sid of sockets) {
+        const p = this.socketPresence.get(sid);
+        if (p) {
+          globalRole = p.role;
+          break;
+        }
+      }
+      if (
+        canApproveJoinRequest({
+          responderGlobalRole: globalRole,
+          responderRoomRole: member.role,
+          responderOnlineInRoom: true,
+          responderKicked: member.kicked,
+          roomHasPassword: room.hasPassword,
+        })
+      ) {
+        approvers.push(userId);
+      }
+    }
+    return approvers;
+  }
+
+  async createJoinRequest(params: {
+    roomCode: string;
+    requester: AuthUser;
+    targetUserId?: number | null;
+  }): Promise<{
+    request: RoomJoinRequest;
+    created: boolean;
+    approverUserIds: number[];
+  }> {
+    this.pruneExpiredJoinState();
+    const room = await this.getOrLoadRoom(params.roomCode);
+    if (!room) {
+      throw new Error('That room is no longer available.');
+    }
+
+    const existingMember = room.members.get(params.requester.id);
+    if (existingMember?.kicked && params.requester.role !== 'admin') {
+      throw new Error('You cannot request to join this room.');
+    }
+
+    if (room.onlineSockets.has(params.requester.id)) {
+      throw new Error('You are already in this room.');
+    }
+
+    if (room.onlineSockets.size >= config.maxUsersPerRoom) {
+      throw new Error(`Room is full (${config.maxUsersPerRoom} listeners max).`);
+    }
+
+    const approverUserIds = this.getEligibleApproverUserIds(room);
+    if (approverUserIds.length === 0) {
+      throw new Error(
+        room.hasPassword
+          ? 'No host or DJ is currently online in that room to approve your request.'
+          : 'No one is currently in that room to approve your request.'
+      );
+    }
+
+    for (const existing of this.pendingJoinRequests.values()) {
+      if (existing.roomCode === room.code && existing.requesterUserId === params.requester.id) {
+        return { request: existing, created: false, approverUserIds };
+      }
+    }
+
+    const cooldownKey = `${room.code}:${params.requester.id}`;
+    const cooldownUntil = this.joinRequestCooldowns.get(cooldownKey);
+    if (cooldownUntil && cooldownUntil > Date.now()) {
+      throw new Error('Please wait a few seconds before sending another join request.');
+    }
+
+    const request: RoomJoinRequest = {
+      id: crypto.randomUUID(),
+      roomId: room.id,
+      roomCode: room.code,
+      roomName: room.name,
+      hasPassword: room.hasPassword,
+      requesterUserId: params.requester.id,
+      requesterUsername: params.requester.username,
+      targetUserId:
+        typeof params.targetUserId === 'number' && params.targetUserId > 0
+          ? params.targetUserId
+          : null,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.pendingJoinRequests.set(request.id, request);
+    return { request, created: true, approverUserIds };
+  }
+
+  listPendingJoinRequestsForRoom(room: RoomRuntime, viewer: AuthUser): RoomJoinRequest[] {
+    this.pruneExpiredJoinState();
+    const member = room.members.get(viewer.id);
+    const allowed = canApproveJoinRequest({
+      responderGlobalRole: viewer.role,
+      responderRoomRole: member?.role ?? null,
+      responderOnlineInRoom: room.onlineSockets.has(viewer.id),
+      responderKicked: Boolean(member?.kicked),
+      roomHasPassword: room.hasPassword,
+    });
+    if (!allowed) return [];
+
+    const list: RoomJoinRequest[] = [];
+    for (const req of this.pendingJoinRequests.values()) {
+      if (req.roomCode === room.code) {
+        list.push(req);
+      }
+    }
+    list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return list;
+  }
+
+  listOutgoingJoinRequestRoomCodes(requesterUserId: number): string[] {
+    this.pruneExpiredJoinState();
+    const codes: string[] = [];
+    for (const req of this.pendingJoinRequests.values()) {
+      if (req.requesterUserId === requesterUserId) {
+        codes.push(req.roomCode);
+      }
+    }
+    return codes;
+  }
+
+  async respondToJoinRequest(params: {
+    requestId: string;
+    responder: AuthUser;
+    action: 'approve' | 'decline';
+  }): Promise<{
+    request: RoomJoinRequest;
+    action: 'approve' | 'decline';
+    approverUserIds: number[];
+  } | null> {
+    this.pruneExpiredJoinState();
+    const req = this.pendingJoinRequests.get(params.requestId);
+    if (!req) return null;
+
+    const room = await this.getOrLoadRoom(req.roomCode);
+    if (!room) {
+      this.pendingJoinRequests.delete(params.requestId);
+      return null;
+    }
+
+    const responderMember = room.members.get(params.responder.id);
+    const allowed = canApproveJoinRequest({
+      responderGlobalRole: params.responder.role,
+      responderRoomRole: responderMember?.role ?? null,
+      responderOnlineInRoom: room.onlineSockets.has(params.responder.id),
+      responderKicked: Boolean(responderMember?.kicked),
+      roomHasPassword: room.hasPassword,
+    });
+    if (!allowed) {
+      throw new Error('Only the host or DJs can approve join requests for this room.');
+    }
+
+    this.pendingJoinRequests.delete(params.requestId);
+
+    if (params.action === 'approve') {
+      this.approvedJoinPasses.set(`${room.id}:${req.requesterUserId}`, Date.now() + JOIN_PASS_TTL_MS);
+    } else {
+      this.joinRequestCooldowns.set(
+        `${room.code}:${req.requesterUserId}`,
+        Date.now() + JOIN_DECLINE_COOLDOWN_MS
+      );
+    }
+
+    return {
+      request: req,
+      action: params.action,
+      approverUserIds: this.getEligibleApproverUserIds(room),
+    };
   }
 
   updateSocketPresence(
@@ -372,8 +673,22 @@ class RoomManager {
 
   async deleteRoom(code: string): Promise<boolean> {
     const normalized = code.trim().toUpperCase();
+    const existingRoom = this.roomsByCode.get(normalized);
     const res = await db.query('DELETE FROM rooms WHERE code = $1 RETURNING id', [normalized]);
     this.roomsByCode.delete(normalized);
+    for (const [id, req] of this.pendingJoinRequests.entries()) {
+      if (req.roomCode === normalized) {
+        this.pendingJoinRequests.delete(id);
+      }
+    }
+    if (existingRoom) {
+      const prefix = `${existingRoom.id}:`;
+      for (const key of this.approvedJoinPasses.keys()) {
+        if (key.startsWith(prefix)) {
+          this.approvedJoinPasses.delete(key);
+        }
+      }
+    }
     for (const p of this.socketPresence.values()) {
       if (p.roomCode === normalized) {
         p.roomCode = null;
@@ -565,11 +880,17 @@ class RoomManager {
       }
     }
 
+    this.pruneExpiredJoinState();
+    const passKey = `${room.id}:${params.user.id}`;
+    const passExpiry = this.approvedJoinPasses.get(passKey);
+    const hasApprovedJoinPass = Boolean(passExpiry && passExpiry > Date.now());
+
     const alreadyMember = Boolean(existingMember && !existingMember.kicked);
     if (
       room.passwordHash &&
       !alreadyMember &&
       !hasValidInvite &&
+      !hasApprovedJoinPass &&
       params.user.id !== room.hostUserId &&
       params.user.role !== 'admin'
     ) {
@@ -578,6 +899,15 @@ class RoomManager {
         const err = new Error('Room password required or incorrect.') as Error & { code?: string };
         err.code = 'PASSWORD_REQUIRED';
         throw err;
+      }
+    }
+
+    if (hasApprovedJoinPass) {
+      this.approvedJoinPasses.delete(passKey);
+    }
+    for (const [reqId, req] of this.pendingJoinRequests.entries()) {
+      if (req.roomCode === room.code && req.requesterUserId === params.user.id) {
+        this.pendingJoinRequests.delete(reqId);
       }
     }
 
@@ -638,6 +968,8 @@ class RoomManager {
     this.socketPresence.set(params.socketId, {
       socketId: params.socketId,
       userId: params.user.id,
+      username: params.user.username,
+      role: params.user.role,
       roomCode: room.code,
       roomName: room.name,
       tabActive,
@@ -662,6 +994,7 @@ class RoomManager {
         };
       });
       const aggregated = aggregateUserPresence(socketSnapshots);
+      const statusPref = this.getUserStatusPreference(member.userId);
 
       list.push({
         userId: member.userId,
@@ -670,6 +1003,8 @@ class RoomManager {
         online: true,
         tabActive: aggregated.tabActive,
         inChat: aggregated.inChat,
+        availability: statusPref.availability === 'invisible' ? 'online' : statusPref.availability,
+        customText: statusPref.customText,
       });
     }
 
@@ -1527,6 +1862,17 @@ class RoomManager {
       chatChanged: boolean;
       likesChanged: boolean;
     }> = [];
+
+    for (const p of this.socketPresence.values()) {
+      if (p.userId === userId) {
+        p.username = newUsername;
+      }
+    }
+    for (const req of this.pendingJoinRequests.values()) {
+      if (req.requesterUserId === userId) {
+        req.requesterUsername = newUsername;
+      }
+    }
 
     for (const room of this.roomsByCode.values()) {
       let memberChanged = false;

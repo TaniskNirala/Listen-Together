@@ -50,6 +50,22 @@ const presenceSchema = z.object({
   inChat: z.boolean(),
 });
 
+const userStatusSchema = z.object({
+  availability: z.enum(['online', 'idle', 'dnd', 'invisible']).optional(),
+  customText: z.string().max(80).optional(),
+  showRoomActivity: z.boolean().optional(),
+});
+
+const joinRequestSchema = z.object({
+  roomCode: z.string().trim().min(3).max(16),
+  targetUserId: z.number().int().positive().optional(),
+});
+
+const joinRequestRespondSchema = z.object({
+  requestId: z.string().trim().min(1).max(80),
+  action: z.enum(['approve', 'decline']),
+});
+
 const seekSchema = z.object({
   positionSec: z.number().min(0).max(86_400),
   clientEventId: z.string().max(80).optional(),
@@ -141,12 +157,27 @@ function getRoomChannel(code: string): string {
   return `room:${code}`;
 }
 
+const lastRoomActivitySummary = new Map<string, string>();
+
+export function broadcastOnlineDirectory(): void {
+  if (!ioInstance) return;
+  ioInstance.emit('presence:directory', {
+    members: roomManager.getOnlineMembersDirectory(),
+  });
+}
+
 export function broadcastRoomPlayback(room: RoomRuntime): void {
   if (!ioInstance) return;
   ioInstance.to(getRoomChannel(room.code)).emit('room:playback', {
     playback: { ...room.playback, queue: [...room.playback.queue] },
     history: [...room.history],
   });
+
+  const summaryKey = `${room.playback.currentTrack?.id ?? ''}:${room.playback.isPlaying ? 1 : 0}`;
+  if (lastRoomActivitySummary.get(room.code) !== summaryKey) {
+    lastRoomActivitySummary.set(room.code, summaryKey);
+    broadcastOnlineDirectory();
+  }
 }
 
 export function broadcastRoomListeners(room: RoomRuntime): void {
@@ -293,6 +324,7 @@ export function syncUserRenameAcrossSockets(userId: number, updatedUser: AuthUse
       });
     }
   }
+  broadcastOnlineDirectory();
 }
 
 async function getAuthorizedRoomContext(socket: AuthedSocket): Promise<{
@@ -357,7 +389,17 @@ export function attachSocketServer(
   io.on('connection', (rawSocket) => {
     const socket = rawSocket as unknown as AuthedSocket;
     const user = socket.data.user;
-    roomManager.registerSocket(socket.id, user.id);
+    roomManager.registerSocket(socket.id, user);
+    socket.emit('presence:directory', {
+      members: roomManager.getOnlineMembersDirectory(),
+    });
+    socket.emit('presence:my_status', {
+      status: roomManager.getUserStatusPreference(user.id),
+    });
+    socket.emit('room:outgoing_join_requests', {
+      roomCodes: roomManager.listOutgoingJoinRequestRoomCodes(user.id),
+    });
+    broadcastOnlineDirectory();
 
     // NTP-style clock sync ping/pong
     socket.on('sync:ping', (payload: unknown, ack?: (resp: unknown) => void) => {
@@ -375,6 +417,139 @@ export function attachSocketServer(
         socket.emit('sync:pong', response);
       }
     });
+
+    socket.on('presence:get_directory', (ack?: (resp: unknown) => void) => {
+      if (typeof ack === 'function') {
+        ack({
+          ok: true,
+          members: roomManager.getOnlineMembersDirectory(),
+          outgoingRoomCodes: roomManager.listOutgoingJoinRequestRoomCodes(socket.data.user.id),
+          myStatus: roomManager.getUserStatusPreference(socket.data.user.id),
+        });
+      }
+    });
+
+    socket.on('presence:set_status', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const parsed = userStatusSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          ack?.({ ok: false, error: 'Invalid status settings.' });
+          return;
+        }
+
+        const updated = roomManager.setUserStatusPreference(socket.data.user.id, parsed.data);
+        const userSocketIds = roomManager.getSocketIdsForUser(socket.data.user.id);
+        for (const sid of userSocketIds) {
+          io.to(sid).emit('presence:my_status', { status: updated });
+        }
+
+        if (socket.data.roomCode) {
+          const room = await roomManager.getOrLoadRoom(socket.data.roomCode);
+          if (room) broadcastRoomListeners(room);
+        }
+
+        broadcastOnlineDirectory();
+        ack?.({ ok: true, status: updated });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not update status.',
+        });
+      }
+    });
+
+    socket.on('room:request_join', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const parsed = joinRequestSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          ack?.({ ok: false, error: 'Invalid room code.' });
+          return;
+        }
+
+        const result = await roomManager.createJoinRequest({
+          roomCode: parsed.data.roomCode,
+          requester: socket.data.user,
+          targetUserId: parsed.data.targetUserId,
+        });
+
+        // Notify all eligible approvers online inside that room
+        for (const approverId of result.approverUserIds) {
+          const approverSids = roomManager.getSocketIdsForUser(approverId);
+          for (const sid of approverSids) {
+            io.to(sid).emit('room:join_request_received', { request: result.request });
+          }
+        }
+
+        // Keep requester's other tabs in sync on pending outgoing requests
+        const requesterSids = roomManager.getSocketIdsForUser(socket.data.user.id);
+        const outgoingRoomCodes = roomManager.listOutgoingJoinRequestRoomCodes(socket.data.user.id);
+        for (const sid of requesterSids) {
+          io.to(sid).emit('room:outgoing_join_requests', { roomCodes: outgoingRoomCodes });
+        }
+
+        ack?.({ ok: true, request: result.request, alreadyPending: !result.created });
+      } catch (err) {
+        ack?.({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Could not send join request.',
+        });
+      }
+    });
+
+    socket.on(
+      'room:join_request_respond',
+      async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+        try {
+          const parsed = joinRequestRespondSchema.safeParse(rawPayload);
+          if (!parsed.success) {
+            ack?.({ ok: false, error: 'Invalid join request response.' });
+            return;
+          }
+
+          const result = await roomManager.respondToJoinRequest({
+            requestId: parsed.data.requestId,
+            responder: socket.data.user,
+            action: parsed.data.action,
+          });
+
+          if (!result) {
+            ack?.({ ok: false, error: 'Join request was already handled or expired.' });
+            return;
+          }
+
+          // Clear the pending request across all approver tabs in that room
+          io.to(getRoomChannel(result.request.roomCode)).emit('room:join_request_resolved', {
+            requestId: result.request.id,
+            roomCode: result.request.roomCode,
+            action: result.action,
+            responderUsername: socket.data.user.username,
+          });
+
+          // Deliver live decision to the requester's tabs
+          const requesterSids = roomManager.getSocketIdsForUser(result.request.requesterUserId);
+          const outgoingRoomCodes = roomManager.listOutgoingJoinRequestRoomCodes(
+            result.request.requesterUserId
+          );
+          for (const sid of requesterSids) {
+            io.to(sid).emit('room:outgoing_join_requests', { roomCodes: outgoingRoomCodes });
+            io.to(sid).emit('room:join_request_result', {
+              requestId: result.request.id,
+              roomCode: result.request.roomCode,
+              roomName: result.request.roomName,
+              action: result.action,
+              responderUsername: socket.data.user.username,
+            });
+          }
+
+          ack?.({ ok: true, action: result.action, request: result.request });
+        } catch (err) {
+          ack?.({
+            ok: false,
+            error: err instanceof Error ? err.message : 'Could not respond to join request.',
+          });
+        }
+      }
+    );
 
     socket.on('room:join', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
       try {
@@ -405,6 +580,20 @@ export function attachSocketServer(
         await socket.join(getRoomChannel(room.code));
 
         broadcastRoomListeners(room);
+        broadcastOnlineDirectory();
+
+        // Sync any pending join requests for this room if the joining user can approve them
+        const pendingRequests = roomManager.listPendingJoinRequestsForRoom(room, socket.data.user);
+        socket.emit('room:join_requests_sync', {
+          roomCode: room.code,
+          requests: pendingRequests,
+        });
+
+        // Clear outgoing request state for this room if the user just joined it
+        socket.emit('room:outgoing_join_requests', {
+          roomCodes: roomManager.listOutgoingJoinRequestRoomCodes(socket.data.user.id),
+        });
+
         const fullState = roomManager.buildFullState(room, role);
         ack?.({ ok: true, state: fullState });
       } catch (err) {
@@ -423,9 +612,11 @@ export function attachSocketServer(
       socket.leave(getRoomChannel(prevCode));
       socket.data.roomCode = null;
       roomManager.unregisterSocket(socket.id);
-      roomManager.registerSocket(socket.id, user.id);
+      roomManager.registerSocket(socket.id, socket.data.user);
       const prevRoom = await roomManager.getOrLoadRoom(prevCode);
       if (prevRoom) broadcastRoomListeners(prevRoom);
+      socket.emit('room:join_requests_sync', { roomCode: null, requests: [] });
+      broadcastOnlineDirectory();
     });
 
     socket.on('presence:update', async (rawPayload: unknown) => {
@@ -1114,6 +1305,7 @@ export function attachSocketServer(
           }
         }
         broadcastRoomListeners(ctx.room);
+        broadcastOnlineDirectory();
         broadcastRoomToast(ctx.room.code, `${target.username} was removed from the room.`, 'warning');
         ack?.({ ok: true });
       } catch (err) {
@@ -1197,6 +1389,7 @@ export function attachSocketServer(
         const room = await roomManager.getOrLoadRoom(leftRoomCode);
         if (room) broadcastRoomListeners(room);
       }
+      broadcastOnlineDirectory();
     });
   });
 

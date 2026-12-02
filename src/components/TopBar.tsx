@@ -1,27 +1,32 @@
-import { LogOut, Moon, Sun, UserPen } from 'lucide-react';
-import type { AuthUser } from '../shared/types';
+import { LogOut, Moon, Sun } from 'lucide-react';
+import type { AuthUser, UserStatusPreference } from '../shared/types';
 import type { Theme } from '../hooks/useTheme';
+import { UserStatusPopover } from './UserStatusPopover';
 
 export type AppView = 'lobby' | 'room' | 'stats' | 'admin';
 
 interface TopBarProps {
   user: AuthUser | null;
+  myStatus: UserStatusPreference;
   activeView: AppView;
   activeRoomCode: string | null;
   theme: Theme;
   onToggleTheme: () => void;
   onNavigate: (view: AppView) => void;
+  onUpdateStatus: (patch: Partial<UserStatusPreference>) => void;
   onOpenRename: () => void;
   onSignOut: () => void;
 }
 
 export function TopBar({
   user,
+  myStatus,
   activeView,
   activeRoomCode,
   theme,
   onToggleTheme,
   onNavigate,
+  onUpdateStatus,
   onOpenRename,
   onSignOut,
 }: TopBarProps) {
@@ -97,7 +102,7 @@ export function TopBar({
           <div />
         )}
 
-        {/* Zone 3: Theme switch + username edit + sign out */}
+        {/* Zone 3: Theme switch + Discord-style account/status menu + sign out */}
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
@@ -111,16 +116,12 @@ export function TopBar({
 
           {user && (
             <>
-              <button
-                type="button"
-                onClick={onOpenRename}
-                aria-label={`Change username (${user.username})`}
-                title={`Change username (${user.username})`}
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 sm:h-10 sm:w-auto sm:px-3 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1A202E]"
-              >
-                <span className="hidden max-w-[120px] truncate sm:inline">{user.username}</span>
-                <UserPen className="h-4 w-4 shrink-0 sm:h-3.5 sm:w-3.5 sm:opacity-75" aria-hidden="true" />
-              </button>
+              <UserStatusPopover
+                user={user}
+                status={myStatus}
+                onUpdateStatus={onUpdateStatus}
+                onOpenRename={onOpenRename}
+              />
 
               <button
                 type="button"

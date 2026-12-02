@@ -10,6 +10,7 @@ import { sanitizeThumbnailUrl } from '../providers/youtubeSearchParsers';
 import type { ResolvedTrackMetadata } from '../providers/types';
 import { roomManager } from '../roomManager';
 import {
+  broadcastOnlineDirectory,
   broadcastRoomPlayback,
   broadcastRoomToast,
   emitImportProgressToUser,
@@ -122,6 +123,7 @@ router.delete('/:code', async (req: AuthedRequest, res) => {
 
     await roomManager.deleteRoom(room.code);
     broadcastRoomToast(room.code, 'Room was closed by the host.', 'info');
+    broadcastOnlineDirectory();
     res.json({ ok: true });
   } catch (err) {
     logger.error('delete_room_error', {

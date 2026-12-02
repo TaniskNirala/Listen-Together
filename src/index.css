@@ -98,8 +98,28 @@
   animation: chat-highlight 1.6s ease-out;
 }
 
+@keyframes eq-bar {
+  0%, 100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-eq-bar {
+  transform-origin: bottom;
+  will-change: transform;
+  animation: eq-bar 0.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-reaction-float {
     animation: reaction-fade 1.8s ease-out forwards;
+  }
+
+  .animate-eq-bar {
+    animation: none;
+    transform: scaleY(0.65);
   }
 }

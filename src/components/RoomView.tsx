@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Headphones,
   Heart,
   ListMusic,
   Loader2,
@@ -18,10 +19,18 @@ import {
   ThumbsDown,
   UserPlus,
   Users,
+  Video,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
+import {
+  getPlayerViewModeSummary,
+  parsePlayerViewMode,
+  PLAYER_VIEW_MODE_STORAGE_KEY,
+  togglePlayerViewMode,
+  type PlayerViewMode,
+} from '../shared/playerViewMode';
 import { resolveClientPresence, type PresenceSnapshot } from '../shared/presence';
 import { computeExpectedPositionSec, formatDuration } from '../shared/sync';
 import type {
@@ -32,6 +41,7 @@ import type {
   ReactionEvent,
   RepeatMode,
   RoomFullState,
+  RoomJoinRequest,
   Track,
 } from '../shared/types';
 import { AddMusicModal } from './AddMusicModal';
@@ -98,6 +108,9 @@ interface RoomViewProps {
   onUpdateAutoplay: (patch: Partial<AutoplayConfig>) => void;
   onDislikeTrack: (trackId: string, blockArtist?: boolean) => void;
   onToggleLikeTrack: (track: Pick<Track, 'youtubeId' | 'title' | 'artist' | 'durationSec'>) => void;
+  joinRequests: RoomJoinRequest[];
+  onApproveJoinRequest: (request: RoomJoinRequest) => void;
+  onDeclineJoinRequest: (request: RoomJoinRequest) => void;
   notificationSoundEnabled: boolean;
   onToggleNotificationSound: () => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
@@ -139,6 +152,9 @@ export function RoomView({
   onUpdateAutoplay,
   onDislikeTrack,
   onToggleLikeTrack,
+  joinRequests,
+  onApproveJoinRequest,
+  onDeclineJoinRequest,
   notificationSoundEnabled,
   onToggleNotificationSound,
   onNotify,
@@ -155,11 +171,18 @@ export function RoomView({
   const onPresenceChangeRef = useRef(onPresenceChange);
   onPresenceChangeRef.current = onPresenceChange;
 
-  // Per-user local volume & autoplay unlock
+  // Per-user local volume, player display mode (audio-only vs video), & autoplay unlock
   const [volume, setVolume] = useState<number>(() => {
     const saved = window.localStorage.getItem('pulseroom-volume');
     const parsed = saved ? Number.parseInt(saved, 10) : 80;
     return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100 ? parsed : 80;
+  });
+  const [playerViewMode, setPlayerViewMode] = useState<PlayerViewMode>(() => {
+    try {
+      return parsePlayerViewMode(window.localStorage.getItem(PLAYER_VIEW_MODE_STORAGE_KEY));
+    } catch {
+      return 'audio';
+    }
   });
   const [muted, setMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
@@ -183,6 +206,14 @@ export function RoomView({
       // ignore
     }
   }, [volume]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PLAYER_VIEW_MODE_STORAGE_KEY, playerViewMode);
+    } catch {
+      // ignore
+    }
+  }, [playerViewMode]);
 
   // Track responsive breakpoint so we know accurately whether Chat is visible on screen
   useEffect(() => {
@@ -251,7 +282,7 @@ export function RoomView({
     return () => window.clearInterval(timer);
   }, [room.playback, getEstimatedServerNowMs]);
 
-  // Keyboard shortcuts: Space = Play/Pause, N = Next track
+  // Keyboard shortcuts: Space = Play/Pause, N = Next track, V = Toggle Audio/Video
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -264,7 +295,15 @@ export function RoomView({
       ) {
         return;
       }
-      if (!canControl || showAddModal || showInviteModal || showAutoplayModal) return;
+      if (showAddModal || showInviteModal || showAutoplayModal) return;
+
+      if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setPlayerViewMode((prev) => togglePlayerViewMode(prev));
+        return;
+      }
+
+      if (!canControl) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -380,10 +419,73 @@ export function RoomView({
           className={`min-w-0 lg:col-span-7 ${mobileTab === 'player' ? 'block' : 'hidden lg:block'}`}
         >
           <div className="h-full rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-[#242C3D] dark:bg-[#131822]">
-            {/* Video Stage + Floating Emoji Reactions */}
+            {/* Player Display Mode Toolbar (Audio-only vs Video on demand) */}
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="truncate font-medium text-slate-700 dark:text-slate-200">
+                  {getPlayerViewModeSummary(playerViewMode).label}
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">
+                  ·
+                </span>
+                <span className="hidden truncate sm:inline">
+                  {getPlayerViewModeSummary(playerViewMode).helper}
+                </span>
+              </div>
+
+              <div
+                role="group"
+                aria-label="Player display mode"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-slate-200/80 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#0B0E14]"
+              >
+                <button
+                  type="button"
+                  data-testid="player-mode-audio"
+                  aria-pressed={playerViewMode === 'audio'}
+                  onClick={() => setPlayerViewMode('audio')}
+                  title="Play audio without showing video (V)"
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors sm:h-8 ${
+                    playerViewMode === 'audio'
+                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Headphones
+                    className={`h-3.5 w-3.5 ${
+                      playerViewMode === 'audio' ? 'text-orange-600 dark:text-orange-400' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  Audio
+                </button>
+                <button
+                  type="button"
+                  data-testid="player-mode-video"
+                  aria-pressed={playerViewMode === 'video'}
+                  onClick={() => setPlayerViewMode('video')}
+                  title="Show YouTube video (V)"
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors sm:h-8 ${
+                    playerViewMode === 'video'
+                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Video
+                    className={`h-3.5 w-3.5 ${
+                      playerViewMode === 'video' ? 'text-orange-600 dark:text-orange-400' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  Video
+                </button>
+              </div>
+            </div>
+
+            {/* Video / Audio Stage + Floating Emoji Reactions */}
             <div className="relative">
               <YouTubeSyncPlayer
                 playback={room.playback}
+                viewMode={playerViewMode}
                 volume={volume}
                 muted={muted}
                 audioUnlocked={audioUnlocked}
@@ -741,11 +843,9 @@ export function RoomView({
                 <ReactionPicker onSendReaction={onSendReaction} align="left" />
               </div>
 
-              {canControl && (
-                <p className="hidden text-[11px] text-slate-400 lg:block dark:text-slate-500">
-                  Space: play/pause · N: skip
-                </p>
-              )}
+              <p className="hidden text-[11px] text-slate-400 lg:block dark:text-slate-500">
+                {canControl ? 'Space: play/pause · N: skip · V: video' : 'V: toggle video'}
+              </p>
             </div>
           </div>
         </section>
@@ -853,10 +953,13 @@ export function RoomView({
             {(mobileTab === 'listeners' || (mobileTab === 'player' && sideTab === 'listeners')) && (
               <ListenersPanel
                 listeners={room.listeners}
+                joinRequests={joinRequests}
                 currentUserId={user.id}
                 controlMode={room.controlMode}
                 canManage={canManage}
                 onOpenInviteModal={() => setShowInviteModal(true)}
+                onApproveJoinRequest={onApproveJoinRequest}
+                onDeclineJoinRequest={onDeclineJoinRequest}
                 onChangeControlMode={onChangeControlMode}
                 onChangeMemberRole={onChangeMemberRole}
                 onKickMember={onKickMember}

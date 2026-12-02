@@ -1,22 +1,42 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, Lock, Music2, Plus, RefreshCw, Trash2, UserPlus, Users } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
-import type { AuthUser, ControlMode, RoomInvite, RoomSummary } from '../shared/types';
+import type {
+  AuthUser,
+  ControlMode,
+  OnlineMemberPresence,
+  RoomInvite,
+  RoomSummary,
+  UserStatusPreference,
+} from '../shared/types';
+import { OnlineMembersPanel } from './OnlineMembersPanel';
 
 interface LobbyViewProps {
   user: AuthUser;
+  activeRoomCode: string | null;
+  myStatus: UserStatusPreference;
+  onlineMembers: OnlineMemberPresence[];
+  outgoingJoinRequestCodes: string[];
   invites: RoomInvite[];
   onAcceptInvite: (invite: RoomInvite) => void;
   onDeclineInvite: (invite: RoomInvite) => void;
+  onRequestJoinRoom: (roomCode: string, targetUserId: number) => void;
+  onUpdateStatus: (patch: Partial<UserStatusPreference>) => void;
   onEnterRoom: (code: string, password?: string) => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 export function LobbyView({
   user,
+  activeRoomCode,
+  myStatus,
+  onlineMembers,
+  outgoingJoinRequestCodes,
   invites,
   onAcceptInvite,
   onDeclineInvite,
+  onRequestJoinRoom,
+  onUpdateStatus,
   onEnterRoom,
   onNotify,
 }: LobbyViewProps) {
@@ -188,7 +208,7 @@ export function LobbyView({
 
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Left column: Join by code + Create Room */}
-        <div className="space-y-6 lg:col-span-5">
+        <div className="min-w-0 space-y-6 lg:col-span-5">
           <section
             aria-labelledby="join-code-heading"
             className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-[#242C3D] dark:bg-[#131822]"
@@ -335,11 +355,23 @@ export function LobbyView({
           </section>
         </div>
 
-        {/* Right column: Active Rooms Directory */}
-        <section
-          aria-labelledby="active-rooms-heading"
-          className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 lg:col-span-7 dark:border-[#242C3D] dark:bg-[#131822]"
-        >
+        {/* Right column: Live Online Members + Active Rooms Directory */}
+        <div className="min-w-0 space-y-6 lg:col-span-7">
+          <OnlineMembersPanel
+            members={onlineMembers}
+            currentUserId={user.id}
+            activeRoomCode={activeRoomCode}
+            myStatus={myStatus}
+            outgoingJoinRequestCodes={outgoingJoinRequestCodes}
+            onRequestJoinRoom={onRequestJoinRoom}
+            onEnterRoom={(code) => onEnterRoom(code)}
+            onGoOnline={() => onUpdateStatus({ availability: 'online' })}
+          />
+
+          <section
+            aria-labelledby="active-rooms-heading"
+            className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-[#242C3D] dark:bg-[#131822]"
+          >
           <div className="mb-4 flex items-center justify-between">
             <h2
               id="active-rooms-heading"
@@ -443,7 +475,8 @@ export function LobbyView({
               })}
             </ul>
           )}
-        </section>
+          </section>
+        </div>
       </div>
     </main>
   );

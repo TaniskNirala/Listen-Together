@@ -12,6 +12,11 @@ import {
   resolveChatNotificationTone,
   shouldPlayNotificationSound,
 } from './shared/notificationSound';
+import {
+  DEFAULT_USER_STATUS,
+  sanitizeUserStatusPreference,
+  USER_STATUS_STORAGE_KEY,
+} from './shared/userStatus';
 import { useTheme } from './hooks/useTheme';
 import { useClockSync } from './hooks/useClockSync';
 import { TopBar, type AppView } from './components/TopBar';
@@ -22,6 +27,7 @@ import { RoomView } from './components/RoomView';
 import { StatsView } from './components/StatsView';
 import { ChangeUsernameModal } from './components/ChangeUsernameModal';
 import { InviteNotificationBanner } from './components/InviteNotificationBanner';
+import { JoinRequestNotificationBanner } from './components/JoinRequestNotificationBanner';
 import { ReconnectingOverlay } from './components/ReconnectingOverlay';
 import { ToastContainer, type ToastItem } from './components/ToastContainer';
 import type {
@@ -30,16 +36,19 @@ import type {
   ChatMessage,
   ControlMode,
   HistoryItem,
+  OnlineMemberPresence,
   PlaylistImportProgress,
   ReactionEvent,
   RepeatMode,
   RoomFullState,
   RoomInvite,
+  RoomJoinRequest,
   RoomListener,
   RoomPlaybackState,
   RoomRole,
   Track,
   TrackLikeRecord,
+  UserStatusPreference,
 } from './shared/types';
 
 function readRoomCodeFromUrl(): string | null {
@@ -71,6 +80,18 @@ export default function App() {
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
   const [pendingInvites, setPendingInvites] = useState<RoomInvite[]>([]);
+  const [onlineMembers, setOnlineMembers] = useState<OnlineMemberPresence[]>([]);
+  const [outgoingJoinRequestCodes, setOutgoingJoinRequestCodes] = useState<string[]>([]);
+  const [incomingJoinRequests, setIncomingJoinRequests] = useState<RoomJoinRequest[]>([]);
+  const [myStatus, setMyStatus] = useState<UserStatusPreference>(() => {
+    try {
+      const saved = window.localStorage.getItem(USER_STATUS_STORAGE_KEY);
+      if (saved) return sanitizeUserStatusPreference(JSON.parse(saved));
+    } catch {
+      // ignore storage errors
+    }
+    return { ...DEFAULT_USER_STATUS };
+  });
   const [notificationSoundEnabled, setNotificationSoundEnabled] = useState<boolean>(() =>
     readNotificationSoundPreference()
   );
@@ -82,6 +103,7 @@ export default function App() {
     inChat: false,
   });
   const currentUserRef = useRef<AuthUser | null>(null);
+  const myStatusRef = useRef<UserStatusPreference>(myStatus);
   const notificationSoundEnabledRef = useRef<boolean>(notificationSoundEnabled);
   const lastSoundAtRef = useRef<number | null>(null);
   const seenChatIdsRef = useRef<Set<string>>(new Set());
@@ -89,6 +111,7 @@ export default function App() {
   const reactionComboRef = useRef<Map<string, { count: number; lastAt: number }>>(new Map());
   activeRoomCodeRef.current = activeRoom?.code ?? null;
   currentUserRef.current = user;
+  myStatusRef.current = myStatus;
   notificationSoundEnabledRef.current = notificationSoundEnabled;
   const userId = user?.id ?? null;
 
@@ -250,6 +273,24 @@ export default function App() {
       setNextRetrySec(0);
       if (countdownTimer) window.clearInterval(countdownTimer);
 
+      // Push persisted Discord-style status preference to server on connect & refresh directory
+      s.emit('presence:set_status', myStatusRef.current);
+      s.emit(
+        'presence:get_directory',
+        (resp?: {
+          ok: boolean;
+          members?: OnlineMemberPresence[];
+          outgoingRoomCodes?: string[];
+        }) => {
+          if (resp?.ok) {
+            if (Array.isArray(resp.members)) setOnlineMembers(resp.members);
+            if (Array.isArray(resp.outgoingRoomCodes)) {
+              setOutgoingJoinRequestCodes(resp.outgoingRoomCodes);
+            }
+          }
+        }
+      );
+
       // Automatically rejoin room & resync full state after reconnect / server cold-start
       const codeToJoin = activeRoomCodeRef.current || pendingRoomCode;
       if (codeToJoin) {
@@ -338,6 +379,7 @@ export default function App() {
           me !== null &&
           (msg.userId === me.id || msg.username.toLowerCase() === me.username.toLowerCase());
         if (
+          myStatusRef.current.availability !== 'dnd' &&
           shouldPlayNotificationSound({
             enabled: notificationSoundEnabledRef.current,
             isOwnEvent,
@@ -411,6 +453,7 @@ export default function App() {
       notify(payload.message, payload.tone || 'info');
       const now = Date.now();
       if (
+        myStatusRef.current.availability !== 'dnd' &&
         shouldPlayNotificationSound({
           enabled: notificationSoundEnabledRef.current,
           isOwnEvent: false,
@@ -451,6 +494,7 @@ export default function App() {
       ]);
       const now = Date.now();
       if (
+        myStatusRef.current.availability !== 'dnd' &&
         shouldPlayNotificationSound({
           enabled: notificationSoundEnabledRef.current,
           isOwnEvent: false,
@@ -464,6 +508,90 @@ export default function App() {
       }
     };
 
+    const onPresenceDirectory = (payload: { members?: OnlineMemberPresence[] }) => {
+      if (Array.isArray(payload?.members)) {
+        setOnlineMembers(payload.members);
+      }
+    };
+
+    const onMyStatusSync = (payload: { status?: UserStatusPreference }) => {
+      if (payload?.status) {
+        const sanitized = sanitizeUserStatusPreference(payload.status);
+        setMyStatus(sanitized);
+        try {
+          window.localStorage.setItem(USER_STATUS_STORAGE_KEY, JSON.stringify(sanitized));
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const onOutgoingJoinRequests = (payload: { roomCodes?: string[] }) => {
+      if (Array.isArray(payload?.roomCodes)) {
+        setOutgoingJoinRequestCodes(payload.roomCodes);
+      }
+    };
+
+    const onJoinRequestsSync = (payload: { requests?: RoomJoinRequest[] }) => {
+      if (Array.isArray(payload?.requests)) {
+        setIncomingJoinRequests(payload.requests);
+      }
+    };
+
+    const onJoinRequestReceived = (payload: { request?: RoomJoinRequest }) => {
+      const req = payload?.request;
+      if (!req) return;
+      setIncomingJoinRequests((prev) => [
+        ...prev.filter((item) => item.id !== req.id),
+        req,
+      ]);
+      const now = Date.now();
+      if (
+        myStatusRef.current.availability !== 'dnd' &&
+        shouldPlayNotificationSound({
+          enabled: notificationSoundEnabledRef.current,
+          isOwnEvent: false,
+          nowMs: now,
+          lastPlayedAtMs: lastSoundAtRef.current,
+        })
+      ) {
+        if (playSubtleNotificationSound('room')) {
+          lastSoundAtRef.current = now;
+        }
+      }
+    };
+
+    const onJoinRequestResolved = (payload: { requestId?: string }) => {
+      if (!payload?.requestId) return;
+      setIncomingJoinRequests((prev) => prev.filter((item) => item.id !== payload.requestId));
+    };
+
+    const onJoinRequestResult = (payload: {
+      roomCode?: string;
+      roomName?: string;
+      action?: 'approve' | 'decline';
+      responderUsername?: string;
+    }) => {
+      if (!payload?.roomCode || !payload.action) return;
+      setOutgoingJoinRequestCodes((prev) =>
+        prev.filter((code) => code.toUpperCase() !== payload.roomCode!.toUpperCase())
+      );
+      if (payload.action === 'approve') {
+        notify(
+          `${payload.responderUsername || 'Host'} approved your request — joining ${
+            payload.roomName || payload.roomCode
+          }...`,
+          'success'
+        );
+        joinRoomViaSocket(payload.roomCode);
+      } else {
+        notify(
+          `Your request to join ${payload.roomName || payload.roomCode} was declined.`,
+          'info'
+        );
+      }
+    };
+
     const onImportProgress = (progress: PlaylistImportProgress) => {
       setImportProgress(progress);
       if (progress.stage === 'done' || progress.stage === 'error') {
@@ -474,6 +602,13 @@ export default function App() {
     s.on('connect', onConnect);
     s.on('disconnect', onDisconnect);
     s.on('connect_error', onConnectError);
+    s.on('presence:directory', onPresenceDirectory);
+    s.on('presence:my_status', onMyStatusSync);
+    s.on('room:outgoing_join_requests', onOutgoingJoinRequests);
+    s.on('room:join_requests_sync', onJoinRequestsSync);
+    s.on('room:join_request_received', onJoinRequestReceived);
+    s.on('room:join_request_resolved', onJoinRequestResolved);
+    s.on('room:join_request_result', onJoinRequestResult);
     s.on('room:playback', onPlaybackUpdate);
     s.on('room:listeners', onListenersUpdate);
     s.on('room:autoplay', onAutoplayUpdate);
@@ -505,6 +640,13 @@ export default function App() {
       s.off('connect', onConnect);
       s.off('disconnect', onDisconnect);
       s.off('connect_error', onConnectError);
+      s.off('presence:directory', onPresenceDirectory);
+      s.off('presence:my_status', onMyStatusSync);
+      s.off('room:outgoing_join_requests', onOutgoingJoinRequests);
+      s.off('room:join_requests_sync', onJoinRequestsSync);
+      s.off('room:join_request_received', onJoinRequestReceived);
+      s.off('room:join_request_resolved', onJoinRequestResolved);
+      s.off('room:join_request_result', onJoinRequestResult);
       s.off('room:playback', onPlaybackUpdate);
       s.off('room:listeners', onListenersUpdate);
       s.off('room:autoplay', onAutoplayUpdate);
@@ -561,10 +703,97 @@ export default function App() {
     }
   }, []);
 
+  const handleUpdateMyStatus = useCallback(
+    (patch: Partial<UserStatusPreference>) => {
+      const next = sanitizeUserStatusPreference({
+        ...myStatusRef.current,
+        ...patch,
+      });
+      myStatusRef.current = next;
+      setMyStatus(next);
+      try {
+        window.localStorage.setItem(USER_STATUS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      const s = getSocket();
+      if (s.connected) {
+        s.emit('presence:set_status', next, (resp?: { ok: boolean; error?: string }) => {
+          if (resp && !resp.ok && resp.error) {
+            notify(resp.error, 'error');
+          }
+        });
+      }
+    },
+    [notify]
+  );
+
+  const handleRequestJoinRoom = useCallback(
+    (roomCode: string, targetUserId: number) => {
+      const s = getSocket();
+      if (!s.connected) {
+        notify('Reconnecting to server. Please wait a moment...', 'warning');
+        return;
+      }
+      const normalized = roomCode.trim().toUpperCase();
+      s.emit(
+        'room:request_join',
+        { roomCode: normalized, targetUserId },
+        (resp?: {
+          ok: boolean;
+          error?: string;
+          alreadyPending?: boolean;
+          request?: RoomJoinRequest;
+        }) => {
+          if (!resp || !resp.ok) {
+            notify(resp?.error || 'Could not send join request.', 'error');
+            return;
+          }
+          setOutgoingJoinRequestCodes((prev) =>
+            prev.includes(normalized) ? prev : [...prev, normalized]
+          );
+          notify(
+            resp.alreadyPending
+              ? `Join request for "${resp.request?.roomName || normalized}" is already pending.`
+              : `Join request sent to "${resp.request?.roomName || normalized}".`,
+            'success'
+          );
+        }
+      );
+    },
+    [notify]
+  );
+
+  const handleRespondJoinRequest = useCallback(
+    (request: RoomJoinRequest, action: 'approve' | 'decline') => {
+      const s = getSocket();
+      if (!s.connected) {
+        notify('Reconnecting to server...', 'warning');
+        return;
+      }
+      setIncomingJoinRequests((prev) => prev.filter((item) => item.id !== request.id));
+      s.emit(
+        'room:join_request_respond',
+        { requestId: request.id, action },
+        (resp?: { ok: boolean; error?: string }) => {
+          if (resp && !resp.ok) {
+            notify(resp.error || 'Could not handle join request.', 'error');
+            return;
+          }
+          if (action === 'approve') {
+            notify(`Approved ${request.requesterUsername} to join ${request.roomName}.`, 'success');
+          }
+        }
+      );
+    },
+    [notify]
+  );
+
   const handleLeaveRoom = () => {
     const s = getSocket();
     if (s.connected) s.emit('room:leave');
     setActiveRoom(null);
+    setIncomingJoinRequests([]);
     setAutoplayLoading(false);
     setReactions([]);
     activeRoomPasswordRef.current = undefined;
@@ -672,6 +901,9 @@ export default function App() {
     setUser(null);
     setActiveRoom(null);
     setPendingInvites([]);
+    setOnlineMembers([]);
+    setOutgoingJoinRequestCodes([]);
+    setIncomingJoinRequests([]);
     setReactions([]);
     setShowRenameModal(false);
     setActiveView('lobby');
@@ -699,6 +931,7 @@ export default function App() {
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0E14] dark:text-[#F1F5F9]">
       <TopBar
         user={user}
+        myStatus={myStatus}
         activeView={activeView}
         activeRoomCode={activeRoom?.code ?? null}
         theme={theme}
@@ -710,6 +943,7 @@ export default function App() {
           }
           setActiveView(view);
         }}
+        onUpdateStatus={handleUpdateMyStatus}
         onOpenRename={() => setShowRenameModal(true)}
         onSignOut={() => void handleSignOut()}
       />
@@ -794,6 +1028,9 @@ export default function App() {
             emitWithAck('autoplay:dislike', { trackId, blockArtist })
           }
           onToggleLikeTrack={handleToggleLikeTrack}
+          joinRequests={incomingJoinRequests}
+          onApproveJoinRequest={(req) => handleRespondJoinRequest(req, 'approve')}
+          onDeclineJoinRequest={(req) => handleRespondJoinRequest(req, 'decline')}
           notificationSoundEnabled={notificationSoundEnabled}
           onToggleNotificationSound={handleToggleNotificationSound}
           onNotify={notify}
@@ -801,9 +1038,15 @@ export default function App() {
       ) : (
         <LobbyView
           user={user}
+          activeRoomCode={activeRoom?.code ?? null}
+          myStatus={myStatus}
+          onlineMembers={onlineMembers}
+          outgoingJoinRequestCodes={outgoingJoinRequestCodes}
           invites={pendingInvites}
           onAcceptInvite={(invite) => void handleAcceptInvite(invite)}
           onDeclineInvite={(invite) => void handleDeclineInvite(invite)}
+          onRequestJoinRoom={handleRequestJoinRoom}
+          onUpdateStatus={handleUpdateMyStatus}
           onEnterRoom={(code, password) => joinRoomViaSocket(code, password)}
           onNotify={notify}
         />
@@ -891,6 +1134,14 @@ export default function App() {
           activeRoomCode={activeRoom?.code ?? null}
           onAccept={(invite) => void handleAcceptInvite(invite)}
           onDecline={(invite) => void handleDeclineInvite(invite)}
+        />
+      )}
+
+      {user && incomingJoinRequests.length > 0 && (
+        <JoinRequestNotificationBanner
+          requests={incomingJoinRequests}
+          onApprove={(req) => handleRespondJoinRequest(req, 'approve')}
+          onDecline={(req) => handleRespondJoinRequest(req, 'decline')}
         />
       )}
 

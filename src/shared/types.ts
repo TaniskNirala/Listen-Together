@@ -78,6 +78,45 @@ export interface ChatMessage {
   replyTo?: ChatReplyReference | null;
 }
 
+export type UserAvailability = 'online' | 'idle' | 'dnd' | 'invisible';
+
+export interface UserStatusPreference {
+  availability: UserAvailability;
+  customText: string;
+  showRoomActivity: boolean;
+}
+
+export interface OnlineMemberRoomActivity {
+  code: string;
+  name: string;
+  hasPassword: boolean;
+  listenerCount: number;
+  currentTrackTitle: string | null;
+  currentTrackArtist: string | null;
+  isPlaying: boolean;
+}
+
+export interface OnlineMemberPresence {
+  userId: number;
+  username: string;
+  role: GlobalRole;
+  availability: Exclude<UserAvailability, 'invisible'>;
+  customText: string;
+  room: OnlineMemberRoomActivity | null;
+}
+
+export interface RoomJoinRequest {
+  id: string;
+  roomId: number;
+  roomCode: string;
+  roomName: string;
+  hasPassword: boolean;
+  requesterUserId: number;
+  requesterUsername: string;
+  targetUserId: number | null;
+  createdAt: string;
+}
+
 export interface RoomListener {
   userId: number;
   username: string;
@@ -85,6 +124,8 @@ export interface RoomListener {
   online: boolean;
   tabActive: boolean;
   inChat: boolean;
+  availability?: UserAvailability;
+  customText?: string;
 }
 
 export interface RoomPlaybackState {

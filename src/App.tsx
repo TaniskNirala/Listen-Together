@@ -1013,10 +1013,11 @@ export default function App() {
             emitWithAck('member:role', { targetUserId, role })
           }
           onKickMember={(targetUserId) => emitWithAck('member:kick', { targetUserId })}
-          onSendChat={(body, replyToId) =>
+          onSendChat={(body, replyToId, lyricTag) =>
             emitWithAck('chat:send', {
               body,
               replyToId,
+              lyricTag: lyricTag ?? undefined,
               clientMessageId: crypto.randomUUID(),
             })
           }

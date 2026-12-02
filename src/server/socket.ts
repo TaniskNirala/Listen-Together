@@ -115,11 +115,30 @@ const kickSchema = z.object({
   targetUserId: z.number().int().positive(),
 });
 
-const chatSchema = z.object({
-  body: z.string().trim().min(1).max(500),
-  clientMessageId: z.string().max(80).optional(),
-  replyToId: z.string().trim().min(1).max(80).optional(),
+const lyricTagSchema = z.object({
+  verseText: z.string().trim().min(1).max(360),
+  trackTitle: z.string().trim().min(1).max(160),
+  trackArtist: z.string().trim().max(120).optional().default('Unknown artist'),
+  youtubeId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9_-]{11}$/)
+    .nullable()
+    .optional(),
+  timestampSec: z.number().min(0).max(86_400).nullable().optional(),
+  verseLabel: z.string().trim().max(40).nullable().optional(),
 });
+
+const chatSchema = z
+  .object({
+    body: z.string().trim().max(500).default(''),
+    clientMessageId: z.string().max(80).optional(),
+    replyToId: z.string().trim().min(1).max(80).optional(),
+    lyricTag: lyricTagSchema.nullable().optional(),
+  })
+  .refine((data) => data.body.length > 0 || Boolean(data.lyricTag), {
+    message: 'Enter a message or tag a lyric verse.',
+  });
 
 const reactionSchema = z.object({
   emoji: z.string().min(1).max(16),
@@ -1345,7 +1364,9 @@ export function attachSocketServer(
         }
 
         const parsed = chatSchema.safeParse(rawPayload);
-        if (!parsed.success) return ack?.({ ok: false, error: 'Message must be 1–500 characters.' });
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Message must be 1–500 characters or include a tagged verse.' });
+        }
 
         socket.data.lastChatAt = now;
         const msg = await roomManager.addChatMessage(
@@ -1353,7 +1374,8 @@ export function attachSocketServer(
           socket.data.user,
           parsed.data.body,
           parsed.data.clientMessageId,
-          parsed.data.replyToId
+          parsed.data.replyToId,
+          parsed.data.lyricTag ?? null
         );
         if (msg) {
           io.to(getRoomChannel(ctx.room.code)).emit('chat:message', msg);

@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { Disc3, Headphones, Loader2 } from 'lucide-react';
 import {
   shouldShowAudioArtworkStage,
+  shouldShowLyricsStage,
   shouldShowVideoSurface,
   type PlayerViewMode,
 } from '../shared/playerViewMode';
 import { computeExpectedPositionSec, evaluateDriftCorrection } from '../shared/sync';
-import type { RoomPlaybackState } from '../shared/types';
+import type { ChatLyricTag, RoomPlaybackState } from '../shared/types';
+import { LyricsStage } from './LyricsStage';
 
 declare global {
   interface Window {
@@ -83,6 +85,8 @@ function loadYouTubeIframeApi(): Promise<void> {
 interface YouTubeSyncPlayerProps {
   playback: RoomPlaybackState;
   viewMode: PlayerViewMode;
+  displayPosSec: number;
+  canSeek: boolean;
   volume: number;
   muted: boolean;
   audioUnlocked: boolean;
@@ -91,11 +95,15 @@ interface YouTubeSyncPlayerProps {
   onTrackEnded: (trackId: string) => void;
   onEmbedError: (trackId: string) => void;
   onDurationDiscovered: (trackId: string, durationSec: number) => void;
+  onSeekToTimestamp: (positionSec: number) => void;
+  onTagVerse: (tag: ChatLyricTag) => void;
 }
 
 export function YouTubeSyncPlayer({
   playback,
   viewMode,
+  displayPosSec,
+  canSeek,
   volume,
   muted,
   audioUnlocked,
@@ -104,6 +112,8 @@ export function YouTubeSyncPlayer({
   onTrackEnded,
   onEmbedError,
   onDurationDiscovered,
+  onSeekToTimestamp,
+  onTagVerse,
 }: YouTubeSyncPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
@@ -417,6 +427,7 @@ export function YouTubeSyncPlayer({
   const hasTrack = Boolean(currentTrack);
   const showVideoSurface = shouldShowVideoSurface(viewMode, hasTrack);
   const showAudioStage = shouldShowAudioArtworkStage(viewMode, hasTrack);
+  const showLyricsStage = shouldShowLyricsStage(viewMode, hasTrack);
   const isActivelyPlaying = hasTrack && playback.isPlaying && audioUnlocked;
 
   return (
@@ -424,10 +435,14 @@ export function YouTubeSyncPlayer({
       data-testid="player-stage"
       data-player-mode={viewMode}
       className={`relative w-full overflow-hidden rounded-xl bg-[#0B0E14] ${
-        viewMode === 'video' ? 'aspect-video' : 'h-[236px] sm:h-[268px]'
+        viewMode === 'video'
+          ? 'aspect-video'
+          : viewMode === 'lyrics'
+          ? 'h-[320px] sm:h-[368px]'
+          : 'h-[236px] sm:h-[268px]'
       }`}
     >
-      {/* Official YouTube IFrame Player mount — kept mounted across Audio/Video switches for zero-gap playback */}
+      {/* Official YouTube IFrame Player mount — kept mounted across Audio/Video/Lyrics switches for zero-gap playback */}
       <div
         ref={containerRef}
         data-testid="youtube-iframe-host"
@@ -436,6 +451,17 @@ export function YouTubeSyncPlayer({
           showVideoSurface ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
+
+      {/* Lyrics Stage (covers hidden YouTube iframe cleanly while audio continues playing) */}
+      {showLyricsStage && currentTrack && (
+        <LyricsStage
+          track={currentTrack}
+          displayPosSec={displayPosSec}
+          canSeek={canSeek}
+          onSeekToTimestamp={onSeekToTimestamp}
+          onTagVerse={onTagVerse}
+        />
+      )}
 
       {/* Audio-only Album Artwork Stage (covers hidden YouTube iframe cleanly when Video is off) */}
       {showAudioStage && currentTrack && (
@@ -532,7 +558,7 @@ export function YouTubeSyncPlayer({
       )}
 
       {/* One-time Autoplay Unlock Overlay ("Tap to join the music") */}
-      {hasTrack && !audioUnlocked && (
+      {hasTrack && !audioUnlocked && !showLyricsStage && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 p-5 text-center backdrop-blur-sm">
           {currentTrack?.thumbnailUrl && !artworkFailed && viewMode === 'video' && (
             <img
@@ -554,6 +580,21 @@ export function YouTubeSyncPlayer({
           <p className="mt-2.5 text-xs text-slate-300">
             Unlocks browser audio and syncs straight to the room’s live position.
           </p>
+        </div>
+      )}
+
+      {/* Non-blocking compact audio unlock prompt in Lyrics mode so verses remain readable & taggable */}
+      {hasTrack && !audioUnlocked && showLyricsStage && (
+        <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
+          <button
+            type="button"
+            data-testid="lyrics-unlock-audio-btn"
+            onClick={handleTapJoin}
+            className="pointer-events-auto inline-flex h-9 items-center gap-2 rounded-xl border border-orange-400/40 bg-orange-600/95 px-4 text-xs font-semibold text-white shadow-lg shadow-slate-950/60 backdrop-blur-md transition-colors hover:bg-orange-500"
+          >
+            <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
+            Tap to unlock audio & sync
+          </button>
         </div>
       )}
 

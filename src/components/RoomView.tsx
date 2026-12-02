@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignLeft,
   ArrowLeft,
   Headphones,
   Heart,
@@ -28,6 +29,7 @@ import {
   getPlayerViewModeSummary,
   parsePlayerViewMode,
   PLAYER_VIEW_MODE_STORAGE_KEY,
+  toggleLyricsViewMode,
   togglePlayerViewMode,
   type PlayerViewMode,
 } from '../shared/playerViewMode';
@@ -36,6 +38,7 @@ import { computeExpectedPositionSec, formatDuration } from '../shared/sync';
 import type {
   AuthUser,
   AutoplayConfig,
+  ChatLyricTag,
   ControlMode,
   PlaylistImportProgress,
   ReactionEvent,
@@ -101,7 +104,7 @@ interface RoomViewProps {
   onChangeControlMode: (mode: ControlMode) => void;
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
-  onSendChat: (body: string, replyToId?: string) => void;
+  onSendChat: (body: string, replyToId?: string, lyricTag?: ChatLyricTag | null) => void;
   onSendReaction: (emoji: string) => void;
   onPresenceChange: (presence: PresenceSnapshot) => void;
   autoplayLoading: boolean;
@@ -167,6 +170,7 @@ export function RoomView({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAutoplayModal, setShowAutoplayModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [pendingLyricTag, setPendingLyricTag] = useState<ChatLyricTag | null>(null);
   const lastSentPresenceRef = useRef<string | null>(null);
   const onPresenceChangeRef = useRef(onPresenceChange);
   onPresenceChangeRef.current = onPresenceChange;
@@ -303,6 +307,12 @@ export function RoomView({
         return;
       }
 
+      if ((e.key === 'l' || e.key === 'L') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setPlayerViewMode((prev) => toggleLyricsViewMode(prev));
+        return;
+      }
+
       if (!canControl) return;
 
       if (e.code === 'Space') {
@@ -419,8 +429,8 @@ export function RoomView({
           className={`min-w-0 lg:col-span-7 ${mobileTab === 'player' ? 'block' : 'hidden lg:block'}`}
         >
           <div className="h-full rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-[#242C3D] dark:bg-[#131822]">
-            {/* Player Display Mode Toolbar (Audio-only vs Video on demand) */}
-            <div className="mb-3 flex items-center justify-between gap-3">
+            {/* Player Display Mode Toolbar (Audio / Video / Lyrics) */}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span className="truncate font-medium text-slate-700 dark:text-slate-200">
                   {getPlayerViewModeSummary(playerViewMode).label}
@@ -444,7 +454,7 @@ export function RoomView({
                   aria-pressed={playerViewMode === 'audio'}
                   onClick={() => setPlayerViewMode('audio')}
                   title="Play audio without showing video (V)"
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors sm:h-8 ${
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
                     playerViewMode === 'audio'
                       ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -464,7 +474,7 @@ export function RoomView({
                   aria-pressed={playerViewMode === 'video'}
                   onClick={() => setPlayerViewMode('video')}
                   title="Show YouTube video (V)"
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors sm:h-8 ${
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
                     playerViewMode === 'video'
                       ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
                       : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -478,14 +488,36 @@ export function RoomView({
                   />
                   Video
                 </button>
+                <button
+                  type="button"
+                  data-testid="player-mode-lyrics"
+                  aria-pressed={playerViewMode === 'lyrics'}
+                  onClick={() => setPlayerViewMode('lyrics')}
+                  title="Show song lyrics and tag verses in chat (L)"
+                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
+                    playerViewMode === 'lyrics'
+                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <AlignLeft
+                    className={`h-3.5 w-3.5 ${
+                      playerViewMode === 'lyrics' ? 'text-orange-600 dark:text-orange-400' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  Lyrics
+                </button>
               </div>
             </div>
 
-            {/* Video / Audio Stage + Floating Emoji Reactions */}
+            {/* Video / Audio / Lyrics Stage + Floating Emoji Reactions */}
             <div className="relative">
               <YouTubeSyncPlayer
                 playback={room.playback}
                 viewMode={playerViewMode}
+                displayPosSec={effectiveSeekVal}
+                canSeek={canControl}
                 volume={volume}
                 muted={muted}
                 audioUnlocked={audioUnlocked}
@@ -494,6 +526,12 @@ export function RoomView({
                 onTrackEnded={onTrackEnded}
                 onEmbedError={onEmbedError}
                 onDurationDiscovered={onDurationDiscovered}
+                onSeekToTimestamp={onSeek}
+                onTagVerse={(tag) => {
+                  setPendingLyricTag(tag);
+                  setSideTab('chat');
+                  setMobileTab('chat');
+                }}
               />
 
               {/* Floating Reaction Bursts (Desktop: staggered lanes across full 16:9 stage) */}
@@ -844,7 +882,9 @@ export function RoomView({
               </div>
 
               <p className="hidden text-[11px] text-slate-400 lg:block dark:text-slate-500">
-                {canControl ? 'Space: play/pause · N: skip · V: video' : 'V: toggle video'}
+                {canControl
+                  ? 'Space: play/pause · N: skip · V: video · L: lyrics'
+                  : 'V: video · L: lyrics'}
               </p>
             </div>
           </div>
@@ -944,6 +984,11 @@ export function RoomView({
                 messages={room.chat}
                 listeners={room.listeners}
                 currentUsername={user.username}
+                currentTrackYoutubeId={currentTrack?.youtubeId ?? null}
+                canSeek={canControl}
+                onSeekToTimestamp={onSeek}
+                pendingLyricTag={pendingLyricTag}
+                onClearLyricTag={() => setPendingLyricTag(null)}
                 soundEnabled={notificationSoundEnabled}
                 onToggleSound={onToggleNotificationSound}
                 onSendMessage={onSendChat}

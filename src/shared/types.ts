@@ -68,6 +68,40 @@ export interface ChatReplyReference {
   body: string;
 }
 
+export interface ChatLyricTag {
+  verseText: string;
+  trackTitle: string;
+  trackArtist: string;
+  youtubeId?: string | null;
+  timestampSec?: number | null;
+  verseLabel?: string | null;
+}
+
+export interface LyricLine {
+  timeSec: number | null;
+  text: string;
+}
+
+export interface LyricVerse {
+  id: string;
+  index: number;
+  label: string;
+  startSec: number | null;
+  lines: LyricLine[];
+  text: string;
+}
+
+export interface LyricsPayload {
+  found: boolean;
+  synced: boolean;
+  instrumental: boolean;
+  trackName: string;
+  artistName: string;
+  source: 'lrclib' | 'none';
+  verses: LyricVerse[];
+  lines: LyricLine[];
+}
+
 export interface ChatMessage {
   id: string;
   roomId: number;
@@ -76,6 +110,7 @@ export interface ChatMessage {
   body: string;
   createdAt: string;
   replyTo?: ChatReplyReference | null;
+  lyricTag?: ChatLyricTag | null;
 }
 
 export type UserAvailability = 'online' | 'idle' | 'dnd' | 'invisible';

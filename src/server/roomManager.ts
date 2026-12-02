@@ -22,11 +22,13 @@ import {
   DEFAULT_USER_STATUS,
   sanitizeUserStatusPreference,
 } from '../shared/userStatus';
+import { sanitizeChatLyricTag } from '../shared/lyrics';
 import { buildReplySnippet } from '../shared/validation';
 import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import type {
   AuthUser,
   AutoplayConfig,
+  ChatLyricTag,
   ChatMessage,
   ChatReplyReference,
   ControlMode,
@@ -99,6 +101,7 @@ interface ChatRow {
   reply_to_id: string | null;
   reply_to_username: string | null;
   reply_to_body: string | null;
+  lyric_tag_json?: ChatLyricTag | string | null;
   created_at: string;
 }
 
@@ -732,7 +735,7 @@ class RoomManager {
       ),
       db.query<ChatRow>(
         `SELECT id, room_id, user_id, username, body,
-                reply_to_id, reply_to_username, reply_to_body, created_at
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at
          FROM chat_messages
          WHERE room_id = $1
          ORDER BY created_at DESC
@@ -793,6 +796,7 @@ class RoomManager {
                 body: c.reply_to_body,
               }
             : null,
+        lyricTag: sanitizeChatLyricTag(parseJsonField<ChatLyricTag>(c.lyric_tag_json ?? null)),
       }))
       .reverse();
 
@@ -1479,25 +1483,34 @@ class RoomManager {
     user: AuthUser,
     body: string,
     clientMessageId?: string,
-    replyToId?: string
+    replyToId?: string,
+    rawLyricTag?: ChatLyricTag | null
   ): Promise<ChatMessage | null> {
     const id = clientMessageId || crypto.randomUUID();
     if (room.chat.some((m) => m.id === id)) {
       return null; // Idempotent guard
     }
 
+    const lyricTag = sanitizeChatLyricTag(rawLyricTag);
+
     let replyTo: ChatReplyReference | null = null;
     if (replyToId) {
       const inMem = room.chat.find((m) => m.id === replyToId);
       if (inMem) {
+        const snippetSource = inMem.body || (inMem.lyricTag ? `♪ ${inMem.lyricTag.verseText}` : '');
         replyTo = {
           id: inMem.id,
           username: inMem.username,
-          body: buildReplySnippet(inMem.body),
+          body: buildReplySnippet(snippetSource),
         };
       } else {
-        const refRes = await db.query<{ id: string; username: string; body: string }>(
-          `SELECT id, username, body
+        const refRes = await db.query<{
+          id: string;
+          username: string;
+          body: string;
+          lyric_tag_json: ChatLyricTag | string | null;
+        }>(
+          `SELECT id, username, body, lyric_tag_json
            FROM chat_messages
            WHERE room_id = $1 AND id = $2
            LIMIT 1`,
@@ -1505,10 +1518,12 @@ class RoomManager {
         );
         const refRow = refRes.rows[0];
         if (refRow) {
+          const refTag = sanitizeChatLyricTag(parseJsonField<ChatLyricTag>(refRow.lyric_tag_json));
+          const snippetSource = refRow.body || (refTag ? `♪ ${refTag.verseText}` : '');
           replyTo = {
             id: refRow.id,
             username: refRow.username,
-            body: buildReplySnippet(refRow.body),
+            body: buildReplySnippet(snippetSource),
           };
         }
       }
@@ -1517,9 +1532,9 @@ class RoomManager {
     const res = await db.query<{ created_at: string }>(
       `INSERT INTO chat_messages (
          id, room_id, user_id, username, body,
-         reply_to_id, reply_to_username, reply_to_body
+         reply_to_id, reply_to_username, reply_to_body, lyric_tag_json
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        ON CONFLICT (id) DO NOTHING
        RETURNING created_at`,
       [
@@ -1531,6 +1546,7 @@ class RoomManager {
         replyTo?.id ?? null,
         replyTo?.username ?? null,
         replyTo?.body ?? null,
+        lyricTag ? JSON.stringify(lyricTag) : null,
       ]
     );
     if (res.rows.length === 0) return null;
@@ -1543,6 +1559,7 @@ class RoomManager {
       body,
       createdAt: res.rows[0].created_at,
       replyTo,
+      lyricTag,
     };
 
     room.chat.push(msg);

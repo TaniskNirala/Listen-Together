@@ -1,16 +1,22 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { Bell, BellOff, CornerDownRight, Reply, Send, X } from 'lucide-react';
+import { Bell, BellOff, CornerDownRight, MessageSquareQuote, Reply, Send, X } from 'lucide-react';
+import { formatDuration } from '../shared/sync';
 import { buildReplySnippet } from '../shared/validation';
-import type { ChatMessage, RoomListener } from '../shared/types';
+import type { ChatLyricTag, ChatMessage, RoomListener } from '../shared/types';
 import { ReactionPicker } from './ReactionPicker';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
   listeners: RoomListener[];
   currentUsername: string;
+  currentTrackYoutubeId?: string | null;
+  canSeek?: boolean;
+  onSeekToTimestamp?: (sec: number) => void;
+  pendingLyricTag: ChatLyricTag | null;
+  onClearLyricTag: () => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
-  onSendMessage: (body: string, replyToId?: string) => void;
+  onSendMessage: (body: string, replyToId?: string, lyricTag?: ChatLyricTag | null) => void;
   onSendReaction: (emoji: string) => void;
 }
 
@@ -18,6 +24,11 @@ export function ChatPanel({
   messages,
   listeners,
   currentUsername,
+  currentTrackYoutubeId = null,
+  canSeek = false,
+  onSeekToTimestamp,
+  pendingLyricTag,
+  onClearLyricTag,
   soundEnabled,
   onToggleSound,
   onSendMessage,
@@ -70,6 +81,12 @@ export function ChatPanel({
   }, [messages.length]);
 
   useEffect(() => {
+    if (pendingLyricTag) {
+      inputRef.current?.focus();
+    }
+  }, [pendingLyricTag]);
+
+  useEffect(() => {
     return () => {
       if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
     };
@@ -92,16 +109,24 @@ export function ChatPanel({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = draft.trim();
-    if (!cleaned) return;
-    onSendMessage(cleaned, replyingTo?.id);
+    if (!cleaned && !pendingLyricTag) return;
+    onSendMessage(cleaned, replyingTo?.id, pendingLyricTag);
     setDraft('');
     setReplyingTo(null);
+    if (pendingLyricTag) {
+      onClearLyricTag();
+    }
   };
 
   const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Escape' && replyingTo) {
-      e.preventDefault();
-      setReplyingTo(null);
+    if (e.key === 'Escape') {
+      if (replyingTo) {
+        e.preventDefault();
+        setReplyingTo(null);
+      } else if (pendingLyricTag) {
+        e.preventDefault();
+        onClearLyricTag();
+      }
     }
   };
 
@@ -287,9 +312,58 @@ export function ChatPanel({
                   </button>
                 </div>
 
-                <p className="mt-0.5 break-words text-sm leading-snug text-slate-700 dark:text-slate-300">
-                  {msg.body}
-                </p>
+                {msg.lyricTag && (() => {
+                  const tag = msg.lyricTag;
+                  const tagTimestamp =
+                    typeof tag.timestampSec === 'number' ? tag.timestampSec : null;
+                  const canJumpToTimestamp =
+                    canSeek &&
+                    Boolean(onSeekToTimestamp) &&
+                    tagTimestamp !== null &&
+                    (!tag.youtubeId || tag.youtubeId === currentTrackYoutubeId);
+                  return (
+                    <div
+                      data-testid="chat-message-lyric-tag"
+                      className="mt-1.5 rounded-xl border border-slate-200/80 border-l-2 border-l-orange-500 bg-slate-100/85 px-3 py-2 dark:border-[#242C3D] dark:border-l-orange-500 dark:bg-[#0B0E14]/90"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                        <span className="inline-flex min-w-0 items-center gap-1 font-semibold text-orange-600 dark:text-orange-400">
+                          <MessageSquareQuote className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{tag.verseLabel || 'Lyrics'}</span>
+                        </span>
+                        {tagTimestamp !== null &&
+                          (canJumpToTimestamp ? (
+                            <button
+                              type="button"
+                              data-testid="chat-lyric-timestamp-btn"
+                              onClick={() => onSeekToTimestamp!(tagTimestamp)}
+                              title={`Jump to ${formatDuration(tagTimestamp)}`}
+                              className="shrink-0 rounded-md bg-orange-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-orange-700 tabular-nums transition-colors hover:bg-orange-500/25 dark:text-orange-300"
+                            >
+                              {formatDuration(tagTimestamp)}
+                            </button>
+                          ) : (
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums dark:text-slate-500">
+                              {formatDuration(tagTimestamp)}
+                            </span>
+                          ))}
+                      </div>
+                      <p className="whitespace-pre-line break-words text-xs font-medium leading-relaxed text-slate-800 dark:text-slate-100">
+                        {tag.verseText}
+                      </p>
+                      <p className="mt-1.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        {tag.trackTitle}
+                        {tag.trackArtist ? ` · ${tag.trackArtist}` : ''}
+                      </p>
+                    </div>
+                  );
+                })()}
+
+                {msg.body && (
+                  <p className="mt-1 break-words text-sm leading-snug text-slate-700 dark:text-slate-300">
+                    {msg.body}
+                  </p>
+                )}
               </div>
             );
           })
@@ -318,13 +392,53 @@ export function ChatPanel({
               <span className="truncate">Replying to {replyingTo.username}</span>
             </div>
             <p className="truncate text-[11px] text-slate-600 dark:text-slate-300">
-              {buildReplySnippet(replyingTo.body, 90)}
+              {buildReplySnippet(
+                replyingTo.body ||
+                  (replyingTo.lyricTag ? `♪ ${replyingTo.lyricTag.verseText}` : ''),
+                90
+              )}
             </p>
           </div>
           <button
             type="button"
             onClick={() => setReplyingTo(null)}
             aria-label="Cancel reply"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-[#1E2636]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Active Tagged Verse Banner */}
+      {pendingLyricTag && (
+        <div
+          data-testid="chat-tagged-verse-draft"
+          role="status"
+          aria-live="polite"
+          className="flex items-start justify-between gap-2 border-t border-orange-500/30 bg-orange-500/10 px-3 py-2 text-xs dark:bg-orange-500/10"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 font-semibold text-orange-700 dark:text-orange-300">
+              <MessageSquareQuote className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {pendingLyricTag.verseLabel || 'Tagged verse'} · {pendingLyricTag.trackTitle}
+              </span>
+              {typeof pendingLyricTag.timestampSec === 'number' && (
+                <span className="shrink-0 font-mono text-[10px] font-medium opacity-80 tabular-nums">
+                  {formatDuration(pendingLyricTag.timestampSec)}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 line-clamp-2 whitespace-pre-line text-[11px] leading-snug text-slate-700 dark:text-slate-200">
+              {pendingLyricTag.verseText}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="clear-tagged-verse-btn"
+            onClick={onClearLyricTag}
+            aria-label="Remove tagged verse"
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-[#1E2636]"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -348,11 +462,18 @@ export function ChatPanel({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={handleInputKeyDown}
-          placeholder={replyingTo ? `Reply to ${replyingTo.username}...` : 'Message the room...'}
+          placeholder={
+            pendingLyricTag
+              ? 'Add a comment about this verse (optional)...'
+              : replyingTo
+              ? `Reply to ${replyingTo.username}...`
+              : 'Message the room...'
+          }
           className="h-10 flex-1 rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
         />
         <button
           type="submit"
+          data-testid="chat-send-btn"
           aria-label="Send message"
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-600 text-white transition-colors hover:bg-orange-500"
         >

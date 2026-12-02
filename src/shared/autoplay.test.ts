@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyDislikeToAutoplayConfig,
+  areSameSong,
   buildAutoplaySearchQueries,
   buildAutoplayTasteProfile,
   cloneDefaultAutoplayConfig,
+  extractSongIdentity,
   normalizeArtistKey,
   rankAutoplayCandidates,
   sanitizeAutoplayConfig,
@@ -231,4 +233,137 @@ test('buildAutoplayTasteProfile learns from individual member likes and prioriti
   assert.equal(ranked[0].candidate.youtubeId, 'cand-dp');
   assert.ok(ranked[0].score > ranked[1].score);
 });
+
+test('areSameSong matches different YouTube uploads of the same song without false positives on same artist', () => {
+  const officialVideo = extractSongIdentity({
+    title: 'The Weeknd - Blinding Lights (Official Video)',
+    artist: 'The Weeknd',
+  });
+  const topicUpload = extractSongIdentity({
+    title: 'Blinding Lights',
+    artist: 'The Weeknd - Topic',
+  });
+  const lyricsChannel = extractSongIdentity({
+    title: 'The Weeknd - Blinding Lights (Lyrics)',
+    artist: '7clouds',
+  });
+  const reversedLyrics = extractSongIdentity({
+    title: 'Blinding Lights - The Weeknd (Lyric Video)',
+    artist: 'Taj Tracks',
+  });
+  const slowedReverb = extractSongIdentity({
+    title: 'Blinding Lights (Slowed + Reverb)',
+    artist: 'Chill Vibes',
+  });
+  const differentSongOfficial = extractSongIdentity({
+    title: 'The Weeknd - Save Your Tears (Official Music Video)',
+    artist: 'The Weeknd',
+  });
+  const differentSongLyrics = extractSongIdentity({
+    title: 'The Weeknd - Save Your Tears (Lyrics)',
+    artist: '7clouds',
+  });
+
+  assert.equal(areSameSong(officialVideo, topicUpload), true);
+  assert.equal(areSameSong(officialVideo, lyricsChannel), true);
+  assert.equal(areSameSong(officialVideo, reversedLyrics), true);
+  assert.equal(areSameSong(officialVideo, slowedReverb), true);
+  assert.equal(areSameSong(topicUpload, lyricsChannel), true);
+  assert.equal(areSameSong(lyricsChannel, reversedLyrics), true);
+
+  // Different songs by the same artist MUST NOT collide (even on 3rd-party lyrics channels)
+  assert.equal(areSameSong(officialVideo, differentSongOfficial), false);
+  assert.equal(areSameSong(lyricsChannel, differentSongLyrics), false);
+  assert.equal(areSameSong(topicUpload, differentSongOfficial), false);
+
+  // Featuring variations & pipe-separated OST/Bollywood uploads with diacritics
+  const featOfficial = extractSongIdentity({
+    title: 'Daft Punk - Instant Crush (Official Video) ft. Julian Casablancas',
+    artist: 'Daft Punk',
+  });
+  const featTopic = extractSongIdentity({
+    title: 'Instant Crush (feat. Julian Casablancas)',
+    artist: 'Daft Punk - Topic',
+  });
+  assert.equal(areSameSong(featOfficial, featTopic), true);
+
+  const ostVideo = extractSongIdentity({
+    title: 'Kesariya - Brahmāstra | Ranbir Kapoor | Alia Bhatt | Pritam | Arijit Singh',
+    artist: 'Sony Music India',
+  });
+  const ostAudio = extractSongIdentity({
+    title: 'Kesariya (Full Audio) | Arijit Singh | Lyrics',
+    artist: 'T-Series',
+  });
+  assert.equal(areSameSong(ostVideo, ostAudio), true);
+
+  // Very short generic titles require artist alignment
+  const runA = extractSongIdentity({ title: 'Run', artist: 'Joji' });
+  const runB = extractSongIdentity({ title: 'Run', artist: 'OneRepublic' });
+  const runALyrics = extractSongIdentity({ title: 'Joji - Run (Lyrics)', artist: '7clouds' });
+  assert.equal(areSameSong(runA, runB), false);
+  assert.equal(areSameSong(runA, runALyrics), true);
+});
+
+test('rankAutoplayCandidates blocks alternate YouTube videos of played, queued, and disliked songs and collapses duplicate candidates', () => {
+  let config = sanitizeAutoplayConfig({
+    enabled: true,
+    mode: 'similar',
+    allowRepeats: false,
+  });
+  config = applyDislikeToAutoplayConfig(config, {
+    youtubeId: 'disliked-orig',
+    title: 'Daft Punk - Get Lucky (Official Audio) ft. Pharrell Williams',
+    artist: 'Daft Punk',
+  }).nextConfig;
+
+  const history = makeHistory([
+    makeTrack({
+      youtubeId: 'blinding-official',
+      title: 'The Weeknd - Blinding Lights (Official Video)',
+      artist: 'The Weeknd',
+    }),
+  ]);
+  const queue = [
+    makeTrack({
+      youtubeId: 'starboy-topic',
+      title: 'Starboy',
+      artist: 'The Weeknd - Topic',
+    }),
+  ];
+  const profile = buildAutoplayTasteProfile(history, null, config);
+
+  const ranked = rankAutoplayCandidates(
+    [
+      // Same song as history under 4 completely different YouTube video IDs & channels
+      { youtubeId: 'blinding-topic', title: 'Blinding Lights', artist: 'The Weeknd - Topic', durationSec: 200 },
+      { youtubeId: 'blinding-7clouds', title: 'The Weeknd - Blinding Lights (Lyrics)', artist: '7clouds', durationSec: 202 },
+      { youtubeId: 'blinding-slowed', title: 'Blinding Lights (Slowed + Reverb)', artist: 'Night Vibes', durationSec: 230 },
+      { youtubeId: 'blinding-live', title: 'The Weeknd - Blinding Lights (Live)', artist: 'The WeekndVEVO', durationSec: 215 },
+      // Same song as queued track under a different video ID
+      { youtubeId: 'starboy-lyrics', title: 'The Weeknd - Starboy (Lyrics)', artist: '7clouds', durationSec: 230 },
+      // Same song as disliked track under a different video ID
+      { youtubeId: 'get-lucky-lyrics', title: 'Get Lucky (Lyrics) - Daft Punk', artist: 'Lyrics Hub', durationSec: 248 },
+      // Genuine fresh song uploaded twice (official audio vs slowed+reverb) -> should collapse to official audio
+      { youtubeId: 'save-tears-slowed', title: 'Save Your Tears (Slowed + Reverb)', artist: 'Slowed Tunes', durationSec: 240 },
+      { youtubeId: 'save-tears-official', title: 'The Weeknd - Save Your Tears (Official Audio)', artist: 'The Weeknd', durationSec: 216 },
+      // Another genuine fresh song
+      { youtubeId: 'after-hours-topic', title: 'After Hours', artist: 'The Weeknd - Topic', durationSec: 361 },
+    ],
+    {
+      profile,
+      config,
+      currentTrack: null,
+      queue,
+      history,
+      jitterSeed: 11,
+    }
+  );
+
+  const pickedIds = ranked.map((r) => r.candidate.youtubeId);
+  assert.deepEqual(pickedIds.sort(), ['after-hours-topic', 'save-tears-official']);
+  // Official upload must beat slowed+reverb duplicate
+  assert.ok(!pickedIds.includes('save-tears-slowed'));
+});
+
 

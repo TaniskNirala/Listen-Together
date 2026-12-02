@@ -230,7 +230,11 @@ export function emitRoomInviteToUser(inviteeUserId: number, invite: RoomInvite):
 
 async function maybeFillWithAutoplay(
   room: RoomRuntime,
-  options?: { excludedYoutubeIds?: string[]; avoidArtists?: string[] }
+  options?: {
+    excludedYoutubeIds?: string[];
+    excludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
+    avoidArtists?: string[];
+  }
 ): Promise<boolean> {
   if (
     !room.autoplay.enabled ||
@@ -246,6 +250,7 @@ async function maybeFillWithAutoplay(
   try {
     const picked = await pickAutoplayTrackForRoom(room, {
       extraExcludedYoutubeIds: options?.excludedYoutubeIds,
+      extraExcludedTracks: options?.excludedTracks,
       avoidArtists: options?.avoidArtists,
     });
     // Human queue additions always take precedence if one arrived while searching
@@ -802,6 +807,15 @@ export function attachSocketServer(
           if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
             void maybeFillWithAutoplay(ctx.room, {
               excludedYoutubeIds: failedTrack ? [failedTrack.youtubeId] : [],
+              excludedTracks: failedTrack
+                ? [
+                    {
+                      youtubeId: failedTrack.youtubeId,
+                      title: failedTrack.title,
+                      artist: failedTrack.artist,
+                    },
+                  ]
+                : [],
             });
           }
         }
@@ -1184,6 +1198,13 @@ export function attachSocketServer(
         if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
           void maybeFillWithAutoplay(ctx.room, {
             excludedYoutubeIds: [skippedTrack.youtubeId],
+            excludedTracks: [
+              {
+                youtubeId: skippedTrack.youtubeId,
+                title: skippedTrack.title,
+                artist: skippedTrack.artist,
+              },
+            ],
             avoidArtists: [skippedTrack.artist],
           });
         }

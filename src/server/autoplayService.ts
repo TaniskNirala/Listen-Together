@@ -20,7 +20,11 @@ export interface AutoplayPickResult {
  */
 export async function pickAutoplayTrackForRoom(
   room: RoomRuntime,
-  options?: { extraExcludedYoutubeIds?: string[]; avoidArtists?: string[] }
+  options?: {
+    extraExcludedYoutubeIds?: string[];
+    extraExcludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
+    avoidArtists?: string[];
+  }
 ): Promise<AutoplayPickResult | null> {
   const memberLikes = await roomManager.getOnlineMemberLikesForAutoplay(room);
   const profile = buildAutoplayTasteProfile(
@@ -42,7 +46,7 @@ export async function pickAutoplayTrackForRoom(
 
   for (const q of queries) {
     try {
-      const results = await searchYouTube(q.query, 10);
+      const results = await searchYouTube(q.query, 15);
       if (results.length === 0) continue;
 
       for (const item of results) {
@@ -55,6 +59,7 @@ export async function pickAutoplayTrackForRoom(
         currentTrack: room.playback.currentTrack,
         queue: room.playback.queue,
         history: room.history,
+        extraExcludedTracks: options?.extraExcludedTracks,
         avoidArtistKeys: options?.avoidArtists,
         jitterSeed: Date.now() ^ rotation,
       });
@@ -89,7 +94,7 @@ export async function pickAutoplayTrackForRoom(
     const fallbackQuery = room.autoplay.moodHint.trim()
       ? `${room.autoplay.moodHint.trim()} indie pop song`
       : 'indie electronic chill song official audio';
-    const fallbackResults = await searchYouTube(fallbackQuery, 10);
+    const fallbackResults = await searchYouTube(fallbackQuery, 15);
     for (const item of fallbackResults) {
       collectedFallbackPool.push({
         metadata: item,
@@ -105,6 +110,7 @@ export async function pickAutoplayTrackForRoom(
       currentTrack: room.playback.currentTrack,
       queue: room.playback.queue,
       history: room.history,
+      extraExcludedTracks: options?.extraExcludedTracks,
       avoidArtistKeys: options?.avoidArtists,
       jitterSeed: Date.now(),
     });
@@ -123,7 +129,7 @@ export async function pickAutoplayTrackForRoom(
     });
   }
 
-  // Fallback pass 2: relax duration/mix limits while STILL strictly respecting dislikes & blocked/avoided artists
+  // Fallback pass 2: relax duration/mix limits while STILL strictly respecting dislikes, duplicate songs, & blocked/avoided artists
   if (collectedFallbackPool.length > 0) {
     const reasonById = new Map(collectedFallbackPool.map((p) => [p.metadata.youtubeId, p.reason]));
     const relaxed = rankAutoplayCandidates(
@@ -134,6 +140,7 @@ export async function pickAutoplayTrackForRoom(
         currentTrack: room.playback.currentTrack,
         queue: room.playback.queue,
         history: room.history,
+        extraExcludedTracks: options?.extraExcludedTracks,
         avoidArtistKeys: options?.avoidArtists,
         relaxDurationAndLiveFilters: true,
         jitterSeed: Date.now(),

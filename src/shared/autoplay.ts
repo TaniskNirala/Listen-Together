@@ -63,12 +63,53 @@ const NON_MUSIC_CLUTTER_RE =
 
 const LIVESTREAM_RADIO_RE = /\b(24\/7|live\s*stream|livestream|radio|beats\s+to\s+(relax|study|chill|game|sleep))\b/i;
 
+const DERIVATIVE_UPLOAD_RE =
+  /\b(slowed|reverb|sped\s*up|speed\s*up|nightcore|8d\s*audio|8d\b|bass\s*boosted|karaoke|instrumental|chipmunk|ringtone|pitched\s*up|pitched\s*down)\b/i;
+
+const VERSION_NOISE_PAREN_RE =
+  /\b(official|video|audio|music|lyrics?|visuali[sz]er|hd|hq|uhd|4k|8k|m\/?v|remaster(?:ed)?|explicit|clean|radio\s*edit|single|album|full|song|track|from\b|ost\b|soundtrack|live|acoustic|unplugged|slowed|reverb|sped\s*up|speed\s*up|nightcore|8d|bass|instrumental|karaoke|cover|remix|version|ver\.?|extended|short|clip|teaser|premiere|sessions?|vevo|topic|ft\.?|feat\.?|featuring|prod\.?|with\s+lyrics|on\s+screen|eng\s*sub|sub(?:bed|titles)?|cc|19\d\d|20\d\d)\b/i;
+
+const STANDALONE_NOISE_PHRASES_RE =
+  /\b(official\s+music\s+video|official\s+lyric\s+video|official\s+video|official\s+audio|official\s+visuali[sz]er|official\s+mv|lyric\s+video|lyrics\s+video|with\s+lyrics|on\s+screen\s+lyrics|full\s+video\s+song|full\s+audio\s+song|full\s+music\s+video|full\s+video|full\s+audio|full\s+song|music\s+video|audio\s+only|slowed\s*(?:\+|&|and)?\s*reverb|sped\s*up|speed\s*up|nightcore|8d\s+audio|bass\s+boosted|karaoke\s+version|instrumental\s+version|acoustic\s+version|live\s+performance|live\s+session|remastered|remaster|visuali[sz]er|lyrics|lyric|official|audio|video|4k|uhd|hd|hq|mv)\b/gi;
+
+const INLINE_FEAT_RE =
+  /\b(?:ft\.?|feat\.?|featuring|prod\.?\s*by|produced\s+by)\b[^|\-—–()[\]]*/gi;
+
+const SONG_TITLE_STOP_WORDS = new Set([
+  'the',
+  'a',
+  'an',
+  'of',
+  'in',
+  'on',
+  'at',
+  'to',
+  'for',
+  'and',
+  'or',
+  'by',
+  'from',
+  'with',
+]);
+
 export function cloneDefaultAutoplayConfig(): AutoplayConfig {
   return {
     ...DEFAULT_AUTOPLAY_CONFIG,
     blockedArtists: [],
     dislikedTracks: [],
   };
+}
+
+export function foldSongText(text: string): string {
+  return text
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/[&+/]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function normalizeArtistKey(artist: string): string {
@@ -79,6 +120,283 @@ export function normalizeArtistKey(artist: string): string {
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normalizeArtistForSongMatch(artist: string): string {
+  return foldSongText(
+    artist
+      .replace(/\s*-\s*topic\b/gi, '')
+      .replace(/vevo\b/gi, '')
+      .replace(/\b(official|music|records|recordings|entertainment|channel|tv|media)\b/gi, '')
+  );
+}
+
+function stripUploadClutter(rawTitle: string): string {
+  return rawTitle
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/\(([^)]*)\)/g, (full, inner: string) =>
+      VERSION_NOISE_PAREN_RE.test(inner) || inner.trim().length === 0 ? ' ' : ` ${inner} `
+    )
+    .replace(INLINE_FEAT_RE, ' ')
+    .replace(STANDALONE_NOISE_PHRASES_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isDerivativeUploadTitle(title: string): boolean {
+  return DERIVATIVE_UPLOAD_RE.test(title);
+}
+
+export interface SongIdentity {
+  coreTitle: string;
+  coreTokens: string[];
+  artistKey: string;
+  dashPair: [string, string] | null;
+  allText: string;
+  isDerivativeUpload: boolean;
+}
+
+function compactKey(s: string): string {
+  return s.replace(/\s+/g, '');
+}
+
+function artistNamesMatch(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ca = compactKey(a);
+  const cb = compactKey(b);
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  const shorter = ca.length <= cb.length ? ca : cb;
+  const longer = ca.length <= cb.length ? cb : ca;
+  if (shorter.length >= 4 && longer.includes(shorter)) {
+    return true;
+  }
+  const aNoThe = a.replace(/^the\s+/, '');
+  const bNoThe = b.replace(/^the\s+/, '');
+  return Boolean(aNoThe && bNoThe && compactKey(aNoThe) === compactKey(bNoThe));
+}
+
+function tokenizeTitleWords(foldedTitle: string): string[] {
+  if (!foldedTitle) return [];
+  const words = foldedTitle.split(/\s+/).filter(Boolean);
+  const nonStop = words.filter((w) => !SONG_TITLE_STOP_WORDS.has(w));
+  return Array.from(new Set(nonStop.length > 0 ? nonStop : words));
+}
+
+/**
+ * Extracts a canonical song identity from a YouTube title + channel/artist so
+ * different video uploads of the same song (Official Video, Topic, Lyrics,
+ * Slowed+Reverb, Live, Acoustic, re-uploads, pipe-separated OST titles) match.
+ */
+export function extractSongIdentity(input: { title: string; artist: string }): SongIdentity {
+  const artistKey = normalizeArtistForSongMatch(input.artist || '');
+  const isDerivativeUpload = isDerivativeUploadTitle(input.title || '');
+
+  // Split pipe/bullet sections first: on YouTube the song title is in the primary segment
+  const pipeParts = (input.title || '')
+    .split(/\s*(?:\||•|·|\/\/)\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const primaryRaw = pipeParts[0] || input.title || '';
+  const cleanedPrimary = stripUploadClutter(primaryRaw);
+
+  // Split "Artist - Title" / "Title - Artist" / "Song - Movie" on dash or colon separators
+  const rawDashParts = cleanedPrimary
+    .split(/\s+[-–—:]\s+|\s*[-–—]\s+/)
+    .map((part) => foldSongText(stripUploadClutter(part)))
+    .filter(Boolean);
+
+  let coreTitle = '';
+  let dashPair: [string, string] | null = null;
+
+  if (rawDashParts.length >= 2) {
+    const left = rawDashParts[0];
+    const right = rawDashParts[1];
+    if (artistKey && artistNamesMatch(artistKey, left)) {
+      coreTitle = right;
+    } else if (artistKey && artistNamesMatch(artistKey, right)) {
+      coreTitle = left;
+    } else {
+      dashPair = [left, right];
+      coreTitle = right;
+    }
+  } else if (rawDashParts.length === 1) {
+    coreTitle = rawDashParts[0];
+  } else {
+    coreTitle = foldSongText(stripUploadClutter(input.title || ''));
+  }
+
+  // If the channel artist name is glued at the very start of coreTitle without a dash, strip it
+  if (!dashPair && artistKey && artistKey.length >= 3 && coreTitle.startsWith(`${artistKey} `)) {
+    const remainder = coreTitle.slice(artistKey.length).trim();
+    if (remainder.length >= 2) {
+      coreTitle = remainder;
+    }
+  }
+
+  const allText = foldSongText(`${input.title || ''} ${input.artist || ''}`);
+  return {
+    coreTitle,
+    coreTokens: tokenizeTitleWords(coreTitle),
+    artistKey,
+    dashPair,
+    allText,
+    isDerivativeUpload,
+  };
+}
+
+function titlesMatchStrongly(titleA: string, titleB: string): boolean {
+  if (!titleA || !titleB) return false;
+  if (titleA === titleB) return true;
+  if (compactKey(titleA) === compactKey(titleB)) return true;
+
+  const tokensA = tokenizeTitleWords(titleA);
+  const tokensB = tokenizeTitleWords(titleB);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+
+  const setB = new Set(tokensB);
+  let overlap = 0;
+  for (const tok of tokensA) {
+    if (setB.has(tok)) overlap += 1;
+  }
+  if (overlap === 0) return false;
+
+  const dice = (2 * overlap) / (tokensA.length + tokensB.length);
+  if (overlap >= 2 && dice >= 0.8) return true;
+
+  // Handle "instant crush" vs "instant crush julian casablancas" when one fully contains the other
+  const shorter = titleA.length <= titleB.length ? titleA : titleB;
+  const longer = titleA.length <= titleB.length ? titleB : titleA;
+  const shorterTokens = tokensA.length <= tokensB.length ? tokensA : tokensB;
+  if (
+    shorterTokens.length >= 2 &&
+    shorter.length >= 8 &&
+    (longer.startsWith(`${shorter} `) || longer.endsWith(` ${shorter}`))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function sameArtistContext(a: SongIdentity, b: SongIdentity): boolean {
+  if (a.artistKey && b.artistKey && artistNamesMatch(a.artistKey, b.artistKey)) {
+    return true;
+  }
+  if (a.artistKey && a.artistKey.length >= 3) {
+    if (
+      b.allText.includes(a.artistKey) ||
+      compactKey(b.allText).includes(compactKey(a.artistKey))
+    ) {
+      return true;
+    }
+  }
+  if (b.artistKey && b.artistKey.length >= 3) {
+    if (
+      a.allText.includes(b.artistKey) ||
+      compactKey(a.allText).includes(compactKey(b.artistKey))
+    ) {
+      return true;
+    }
+  }
+  if (a.dashPair && b.dashPair) {
+    if (
+      artistNamesMatch(a.dashPair[0], b.dashPair[0]) ||
+      artistNamesMatch(a.dashPair[0], b.dashPair[1]) ||
+      artistNamesMatch(a.dashPair[1], b.dashPair[0])
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDistinctiveTitle(title: string): boolean {
+  const words = title.split(/\s+/).filter(Boolean);
+  return title.length >= 5 || words.length >= 2;
+}
+
+/**
+ * Returns true if two YouTube tracks represent the same underlying song
+ * (even when uploaded under different video IDs or channels), while avoiding
+ * false positives on genuinely different songs by the same artist.
+ */
+export function areSameSong(a: SongIdentity, b: SongIdentity): boolean {
+  if (!a.coreTitle || !b.coreTitle) return false;
+
+  const artistAligned = sameArtistContext(a, b);
+
+  // Case 1: Both tracks have unresolved "Left - Right" dash pairs (e.g. two 3rd-party lyrics channels)
+  if (a.dashPair && b.dashPair) {
+    const [aL, aR] = a.dashPair;
+    const [bL, bR] = b.dashPair;
+
+    // Exact or reversed "Artist - Song" vs "Song - Artist"
+    if (
+      (titlesMatchStrongly(aL, bL) && titlesMatchStrongly(aR, bR)) ||
+      (titlesMatchStrongly(aL, bR) && titlesMatchStrongly(aR, bL))
+    ) {
+      return true;
+    }
+
+    // Same song title on right side with compatible artist spelling on left (e.g. "Weeknd" vs "The Weeknd")
+    if (titlesMatchStrongly(aR, bR) && isDistinctiveTitle(aR)) {
+      if (artistNamesMatch(aL, bL) || artistAligned || aR.split(/\s+/).length >= 2) {
+        return true;
+      }
+    }
+
+    // Same song title on left side ONLY when right side is clearly a movie/album/tag, NOT two different songs by same artist
+    return false;
+  }
+
+  // Case 2: One track has an unresolved "Left - Right" pair and the other has a resolved coreTitle
+  if (a.dashPair || b.dashPair) {
+    const paired = a.dashPair ? a : b;
+    const single = a.dashPair ? b : a;
+    const [pL, pR] = paired.dashPair!;
+
+    const rightMatches =
+      titlesMatchStrongly(single.coreTitle, pR) &&
+      (!single.artistKey || !artistNamesMatch(single.artistKey, pR));
+    if (rightMatches) {
+      if (
+        (single.artistKey && artistNamesMatch(single.artistKey, pL)) ||
+        artistAligned ||
+        isDistinctiveTitle(single.coreTitle)
+      ) {
+        return true;
+      }
+    }
+
+    const leftMatches =
+      titlesMatchStrongly(single.coreTitle, pL) &&
+      (!single.artistKey || !artistNamesMatch(single.artistKey, pL));
+    if (leftMatches) {
+      if (
+        (single.artistKey && artistNamesMatch(single.artistKey, pR)) ||
+        artistAligned ||
+        single.coreTitle.length >= 6
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // Case 3: Both tracks have a single resolved coreTitle (Topic, Official channel, or title-only upload)
+  if (titlesMatchStrongly(a.coreTitle, b.coreTitle)) {
+    if (artistAligned) return true;
+    if (isDistinctiveTitle(a.coreTitle) && isDistinctiveTitle(b.coreTitle)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function cleanTrackTitleForQuery(title: string): string {
@@ -554,6 +872,12 @@ export function buildAutoplaySearchQueries(
           ? `Blended from ${primaryArtist.name} & ${secondaryArtist.name}`
           : memberTastePrefix || `Based on ${primaryArtist.name}`,
       });
+      queries.push({
+        query: mood
+          ? `artists similar to ${primaryArtist.name} ${mood} songs`
+          : `artists similar to ${primaryArtist.name} songs official audio`,
+        reason: memberTastePrefix || `Similar to ${primaryArtist.name}`,
+      });
     }
   } else if (mood) {
     queries.push({
@@ -591,6 +915,7 @@ export interface AutoplayRankingContext {
   currentTrack: Track | null;
   queue: Track[];
   history: HistoryItem[];
+  extraExcludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
   avoidArtistKeys?: string[];
   relaxDurationAndLiveFilters?: boolean;
   jitterSeed?: number;
@@ -608,7 +933,7 @@ function deterministicJitter(videoId: string, seed: number): number {
 }
 
 /**
- * Filters out disliked/blocked/already-queued/unsuitable candidates and ranks
+ * Filters out disliked/blocked/already-queued/duplicate-song/unsuitable candidates and ranks
  * remaining songs according to history taste profile, mode, mood hint, and dislikes.
  */
 export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
@@ -619,34 +944,78 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
   const jitterSeed = ctx.jitterSeed ?? 1;
 
   const excludedVideoIds = new Set<string>(profile.dislikedVideoIds);
-  if (currentTrack) excludedVideoIds.add(currentTrack.youtubeId);
-  for (const q of queue) excludedVideoIds.add(q.youtubeId);
+  const hardExcludedSongIdentities: SongIdentity[] = config.dislikedTracks.map((d) =>
+    extractSongIdentity({ title: d.title, artist: d.artist })
+  );
+
+  if (currentTrack) {
+    excludedVideoIds.add(currentTrack.youtubeId);
+    hardExcludedSongIdentities.push(
+      extractSongIdentity({ title: currentTrack.title, artist: currentTrack.artist })
+    );
+  }
+  for (const q of queue) {
+    excludedVideoIds.add(q.youtubeId);
+    hardExcludedSongIdentities.push(extractSongIdentity({ title: q.title, artist: q.artist }));
+  }
+  for (const extra of ctx.extraExcludedTracks || []) {
+    if (extra.youtubeId) excludedVideoIds.add(extra.youtubeId);
+    if (extra.title) {
+      hardExcludedSongIdentities.push(
+        extractSongIdentity({ title: extra.title, artist: extra.artist || '' })
+      );
+    }
+  }
 
   const historyVideoIds = new Set<string>();
   const veryRecentVideoIds = new Set<string>();
+  const historySongIdentities: SongIdentity[] = [];
   for (let i = 0; i < history.length; i++) {
-    const ytId = history[i].track.youtubeId;
-    historyVideoIds.add(ytId);
-    if (i < 4) veryRecentVideoIds.add(ytId);
+    const track = history[i].track;
+    historyVideoIds.add(track.youtubeId);
+    const songIdentity = extractSongIdentity({ title: track.title, artist: track.artist });
+    historySongIdentities.push(songIdentity);
+    if (i < 4) {
+      veryRecentVideoIds.add(track.youtubeId);
+      hardExcludedSongIdentities.push(songIdentity);
+    }
   }
 
-  const lastArtistKey = currentTrack ? normalizeArtistKey(currentTrack.artist) : '';
+  const lastPlayedTrack = currentTrack ?? history[0]?.track ?? null;
+  const lastArtistKey = lastPlayedTrack ? normalizeArtistKey(lastPlayedTrack.artist) : '';
   const temporaryAvoidArtistKeys = new Set(
     (ctx.avoidArtistKeys || []).map((a) => normalizeArtistKey(a)).filter(Boolean)
   );
   const moodTokens = extractMeaningfulTokens(config.moodHint);
+  const moodWantsDerivative = DERIVATIVE_UPLOAD_RE.test(config.moodHint || '');
   const seenIds = new Set<string>();
 
-  const scored: Array<{ candidate: T; score: number }> = [];
+  const scored: Array<{ candidate: T; score: number; identity: SongIdentity }> = [];
 
   for (const candidate of candidates) {
     if (!candidate.youtubeId || seenIds.has(candidate.youtubeId)) continue;
     seenIds.add(candidate.youtubeId);
 
-    // Hard exclusions
+    // Hard exclusions by exact YouTube ID
     if (excludedVideoIds.has(candidate.youtubeId)) continue;
     if (veryRecentVideoIds.has(candidate.youtubeId)) continue;
     if (!config.allowRepeats && historyVideoIds.has(candidate.youtubeId)) continue;
+
+    // Cross-video duplicate-song exclusion (blocks lyric videos, Topic tracks, slowed/reverb,
+    // official audio/video, and re-uploads of songs already played, queued, or disliked)
+    const candidateIdentity = extractSongIdentity({
+      title: candidate.title,
+      artist: candidate.artist,
+    });
+    if (hardExcludedSongIdentities.some((excluded) => areSameSong(candidateIdentity, excluded))) {
+      continue;
+    }
+    const matchesOlderHistorySong = historySongIdentities.some((hist) =>
+      areSameSong(candidateIdentity, hist)
+    );
+    if (!config.allowRepeats && matchesOlderHistorySong) {
+      continue;
+    }
 
     const artistKey = normalizeArtistKey(candidate.artist);
     if (artistKey && profile.blockedArtistKeys.has(artistKey)) continue;
@@ -681,6 +1050,11 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
     // Strongly prefer tracks with known finite duration over unknown-length/live videos
     if (candidate.durationSec === 0) {
       score -= 30;
+    }
+
+    // Prefer original tracks over slowed/reverb/nightcore/8D/karaoke re-uploads unless requested
+    if (candidateIdentity.isDerivativeUpload && !moodWantsDerivative) {
+      score -= 14;
     }
 
     // 1. Artist affinity according to Autoplay mode + multi-member like consensus bonus
@@ -746,17 +1120,29 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
       score += 6;
     }
 
-    // 5. Mild penalty for repeats when allowRepeats is enabled so fresh songs still win first
-    if (historyVideoIds.has(candidate.youtubeId)) {
-      score -= 15;
+    // 5. Penalty for repeats (same video or same song) when allowRepeats is enabled so fresh songs win first
+    if (historyVideoIds.has(candidate.youtubeId) || matchesOlderHistorySong) {
+      score -= 18;
     }
 
     // 6. Gentle deterministic variety jitter (0–6 pts)
     score += deterministicJitter(candidate.youtubeId, jitterSeed) * 6;
 
-    scored.push({ candidate, score });
+    scored.push({ candidate, score, identity: candidateIdentity });
   }
 
   scored.sort((a, b) => b.score - a.score);
-  return scored;
+
+  // Collapse duplicate uploads of the same song within the candidate pool, keeping the highest-ranked version
+  const deduped: Array<{ candidate: T; score: number }> = [];
+  const keptIdentities: SongIdentity[] = [];
+  for (const item of scored) {
+    if (keptIdentities.some((kept) => areSameSong(item.identity, kept))) {
+      continue;
+    }
+    keptIdentities.push(item.identity);
+    deduped.push({ candidate: item.candidate, score: item.score });
+  }
+
+  return deduped;
 }

@@ -40,8 +40,10 @@ import {
 } from '../shared/chatActions';
 import { buildReplySnippet } from '../shared/validation';
 import { shouldStartTrackAutoPaused } from '../shared/autoPause';
+import { isSongMilestone } from '../shared/milestones';
 import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import type {
+  AdminRoomRecord,
   AuthUser,
   AutoPauseReason,
   AutoplayConfig,
@@ -82,6 +84,8 @@ interface RoomRow {
   server_timestamp: string | number;
   state_version: number;
   autoplay_json?: AutoplayConfig | string | null;
+  store_all_time_history?: boolean;
+  total_songs_played?: number;
   created_at: string;
 }
 
@@ -140,6 +144,8 @@ export interface RoomRuntime {
   passwordHash: string | null;
   hostUserId: number;
   controlMode: ControlMode;
+  storeAllTimeHistory: boolean;
+  totalSongsPlayed: number;
   playback: RoomPlaybackState;
   autoplay: AutoplayConfig;
   autoplayRotationIndex: number;
@@ -150,6 +156,7 @@ export interface RoomRuntime {
   history: HistoryItem[];
   likes: TrackLikeRecord[];
   recentEventIds: Set<string>;
+  recordedTrackInstanceIds: Set<string>;
 }
 
 interface GlobalSocketPresence {
@@ -197,6 +204,25 @@ class RoomManager {
   private pendingJoinRequests = new Map<string, RoomJoinRequest>();
   private approvedJoinPasses = new Map<string, number>();
   private joinRequestCooldowns = new Map<string, number>();
+  private trackActivatedHooks: Array<(room: RoomRuntime, track: Track) => void> = [];
+
+  onTrackActivated(hook: (room: RoomRuntime, track: Track) => void): void {
+    this.trackActivatedHooks.push(hook);
+  }
+
+  private notifyTrackActivated(room: RoomRuntime, track: Track | null): void {
+    if (!track) return;
+    for (const hook of this.trackActivatedHooks) {
+      try {
+        hook(room, track);
+      } catch (err) {
+        logger.warn('track_activated_hook_error', {
+          roomCode: room.code,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
 
   /**
    * Preload persisted rooms into memory on server startup so restarts/sleep lose nothing.
@@ -647,12 +673,13 @@ class RoomManager {
       host_user_id: number;
       host_username: string;
       control_mode: ControlMode;
+      store_all_time_history: boolean;
       current_track_json: Track | string | null;
       is_playing: boolean;
       created_at: string;
     }>(
       `SELECT r.id, r.code, r.name, r.password_hash, r.host_user_id, u.username AS host_username,
-              r.control_mode, r.current_track_json, r.is_playing, r.created_at
+              r.control_mode, r.store_all_time_history, r.current_track_json, r.is_playing, r.created_at
        FROM rooms r
        JOIN users u ON u.id = r.host_user_id
        ORDER BY r.updated_at DESC`
@@ -675,6 +702,9 @@ class RoomManager {
         ? live.playback.currentTrack
         : parseJsonField<Track>(row.current_track_json);
       const controlMode = live ? live.controlMode : row.control_mode;
+      const storeAllTimeHistory = live
+        ? live.storeAllTimeHistory
+        : Boolean(row.store_all_time_history);
       const hasPassword = Boolean(row.password_hash);
 
       let canAddToQueue = false;
@@ -710,8 +740,106 @@ class RoomManager {
         isPlaying: live ? live.playback.isPlaying : row.is_playing,
         createdAt: row.created_at,
         canAddToQueue,
+        storeAllTimeHistory,
       };
     });
+  }
+
+  async listRoomsForAdmin(): Promise<AdminRoomRecord[]> {
+    const res = await db.query<{
+      id: number;
+      code: string;
+      name: string;
+      password_hash: string | null;
+      host_username: string;
+      store_all_time_history: boolean;
+      total_songs_played: number;
+      archived_count: string | number;
+      created_at: string;
+    }>(
+      `SELECT
+         r.id,
+         r.code,
+         r.name,
+         r.password_hash,
+         u.username AS host_username,
+         r.store_all_time_history,
+         r.total_songs_played,
+         COUNT(h.id) AS archived_count,
+         r.created_at
+       FROM rooms r
+       JOIN users u ON u.id = r.host_user_id
+       LEFT JOIN room_all_time_history h ON h.room_id = r.id
+       GROUP BY r.id, u.username
+       ORDER BY r.updated_at DESC`
+    );
+
+    return res.rows.map((row) => {
+      const live = this.roomsByCode.get(row.code);
+      return {
+        id: row.id,
+        code: row.code,
+        name: row.name,
+        hasPassword: Boolean(row.password_hash),
+        hostUsername: row.host_username,
+        onlineCount: live ? live.onlineSockets.size : 0,
+        storeAllTimeHistory: live ? live.storeAllTimeHistory : Boolean(row.store_all_time_history),
+        totalSongsPlayed: live ? live.totalSongsPlayed : Number(row.total_songs_played) || 0,
+        archivedHistoryCount: Number(row.archived_count) || 0,
+        createdAt: row.created_at,
+      };
+    });
+  }
+
+  async setStoreAllTimeHistory(code: string, enabled: boolean): Promise<RoomRuntime | null> {
+    const room = await this.getOrLoadRoom(code);
+    if (!room) return null;
+
+    await db.query(
+      `UPDATE rooms
+       SET store_all_time_history = $2,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [room.id, enabled]
+    );
+    room.storeAllTimeHistory = enabled;
+
+    // If enabling while a track is currently playing, archive that active track right away if not archived yet
+    if (enabled && room.playback.currentTrack) {
+      const current = room.playback.currentTrack;
+      const playNum = Math.max(1, room.totalSongsPlayed);
+      try {
+        await db.query(
+          `INSERT INTO room_all_time_history (
+             room_id, play_number, track_instance_id, youtube_id, title, artist,
+             duration_sec, thumbnail_url, source, source_url, added_by_user_id, added_by_username
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT (room_id, track_instance_id) DO NOTHING`,
+          [
+            room.id,
+            playNum,
+            current.id,
+            current.youtubeId,
+            (current.title || 'Untitled Track').slice(0, 200),
+            (current.artist || 'Unknown Artist').slice(0, 120),
+            Math.max(0, Math.round(current.durationSec || 0)),
+            sanitizeThumbnailUrl(current.thumbnailUrl, current.youtubeId),
+            current.source === 'spotify' ? 'spotify' : 'youtube',
+            (current.sourceUrl || '').slice(0, 500),
+            current.addedByUserId,
+            (current.addedByUsername || '').slice(0, 64),
+          ]
+        );
+      } catch (err) {
+        logger.warn('room_archive_current_on_toggle_error', {
+          roomCode: room.code,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return room;
   }
 
   async createRoom(params: {
@@ -761,6 +889,8 @@ class RoomManager {
       passwordHash: row.password_hash,
       hostUserId: row.host_user_id,
       controlMode: row.control_mode,
+      storeAllTimeHistory: Boolean(row.store_all_time_history),
+      totalSongsPlayed: Number(row.total_songs_played) || 0,
       playback: {
         currentTrack: null,
         isPlaying: false,
@@ -785,6 +915,7 @@ class RoomManager {
       history: [],
       likes: [],
       recentEventIds: new Set(),
+      recordedTrackInstanceIds: new Set(),
     };
 
     this.roomsByCode.set(runtime.code, runtime);
@@ -947,6 +1078,8 @@ class RoomManager {
       passwordHash: row.password_hash,
       hostUserId: row.host_user_id,
       controlMode: row.control_mode,
+      storeAllTimeHistory: Boolean(row.store_all_time_history),
+      totalSongsPlayed: Number(row.total_songs_played) || 0,
       playback: {
         currentTrack: loadedTrack,
         isPlaying: false,
@@ -967,6 +1100,7 @@ class RoomManager {
       history,
       likes,
       recentEventIds: new Set(),
+      recordedTrackInstanceIds: loadedTrack ? new Set([loadedTrack.id]) : new Set(),
     };
 
     if (wasPlayingWhileEmpty) {
@@ -1163,6 +1297,7 @@ class RoomManager {
       hasPassword: room.hasPassword,
       hostUserId: room.hostUserId,
       controlMode: room.controlMode,
+      storeAllTimeHistory: room.storeAllTimeHistory,
       myRole,
       playback: { ...room.playback, queue: [...room.playback.queue] },
       autoplay: {
@@ -1250,6 +1385,101 @@ class RoomManager {
     }
   }
 
+  /**
+   * Records each distinct song play for a room:
+   * - Atomically increments rooms.total_songs_played
+   * - Appends to room_all_time_history if the admin enabled store_all_time_history for this room
+   * - Permanently saves room song milestones (1st, 10th, 25th, 50th, 100th, ...) in song_milestones
+   */
+  private async recordRoomTrackPlay(room: RoomRuntime, track: Track | null): Promise<void> {
+    if (!track || !track.id || !track.youtubeId) return;
+    if (room.recordedTrackInstanceIds.has(track.id)) return;
+
+    room.recordedTrackInstanceIds.add(track.id);
+    if (room.recordedTrackInstanceIds.size > 250) {
+      const oldest = room.recordedTrackInstanceIds.values().next().value;
+      if (oldest) room.recordedTrackInstanceIds.delete(oldest);
+    }
+
+    try {
+      const countRes = await db.query<{ total_songs_played: number }>(
+        `UPDATE rooms
+         SET total_songs_played = total_songs_played + 1,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING total_songs_played`,
+        [room.id]
+      );
+      const playNumber = Number(countRes.rows[0]?.total_songs_played) || room.totalSongsPlayed + 1;
+      room.totalSongsPlayed = playNumber;
+
+      const safeTitle = (track.title || 'Untitled Track').slice(0, 200);
+      const safeArtist = (track.artist || 'Unknown Artist').slice(0, 120);
+      const safeDuration = Math.max(0, Math.round(track.durationSec || 0));
+      const safeThumb = sanitizeThumbnailUrl(track.thumbnailUrl, track.youtubeId);
+      const safeSource = track.source === 'spotify' ? 'spotify' : 'youtube';
+      const safeSourceUrl = (track.sourceUrl || '').slice(0, 500);
+      const safeAddedBy = (track.addedByUsername || '').slice(0, 64);
+
+      if (room.storeAllTimeHistory) {
+        await db.query(
+          `INSERT INTO room_all_time_history (
+             room_id, play_number, track_instance_id, youtube_id, title, artist,
+             duration_sec, thumbnail_url, source, source_url, added_by_user_id, added_by_username
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT (room_id, track_instance_id) DO NOTHING`,
+          [
+            room.id,
+            playNumber,
+            track.id,
+            track.youtubeId,
+            safeTitle,
+            safeArtist,
+            safeDuration,
+            safeThumb,
+            safeSource,
+            safeSourceUrl,
+            track.addedByUserId,
+            safeAddedBy,
+          ]
+        );
+      }
+
+      if (isSongMilestone(playNumber)) {
+        await db.query(
+          `INSERT INTO song_milestones (
+             scope_type, user_id, room_id, milestone_number,
+             track_instance_id, youtube_id, title, artist, duration_sec, thumbnail_url, added_by_username
+           )
+           VALUES ('room', NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT DO NOTHING`,
+          [
+            room.id,
+            playNumber,
+            track.id,
+            track.youtubeId,
+            safeTitle,
+            safeArtist,
+            safeDuration,
+            safeThumb,
+            safeAddedBy,
+          ]
+        );
+        logger.info('room_song_milestone_reached', {
+          roomCode: room.code,
+          milestoneNumber: playNumber,
+          title: safeTitle,
+        });
+      }
+    } catch (err) {
+      logger.error('record_room_track_play_error', {
+        roomCode: room.code,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   async enqueueTracks(
     room: RoomRuntime,
     metadataList: ResolvedTrackMetadata[],
@@ -1298,7 +1528,9 @@ class RoomManager {
 
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
-    if (startedNow) {
+    if (startedNow && room.playback.currentTrack) {
+      await this.recordRoomTrackPlay(room, room.playback.currentTrack);
+      this.notifyTrackActivated(room, room.playback.currentTrack);
       logger.info(options?.playNow ? 'room_play_track_now' : 'room_autostart_first_track', {
         roomCode: room.code,
         trackId: room.playback.currentTrack?.id,
@@ -1320,6 +1552,8 @@ class RoomManager {
       room.playback.serverTimestamp = now;
       await this.persistQueue(room);
       await this.persistPlaybackState(room);
+      await this.recordRoomTrackPlay(room, next);
+      this.notifyTrackActivated(room, next);
       return;
     }
 
@@ -1329,6 +1563,7 @@ class RoomManager {
     room.playback.autoPausedReason = null;
     room.playback.serverTimestamp = now;
     await this.persistPlaybackState(room);
+    this.notifyTrackActivated(room, room.playback.currentTrack);
   }
 
   async pause(
@@ -1389,11 +1624,17 @@ class RoomManager {
       await this.recordHistory(room, previous);
     }
 
-    room.playback.currentTrack = transition.nextTrack;
+    // Give repeat-one replays a fresh instance ID so each full replay counts cleanly in stats & milestones
+    const nextTrack =
+      transition.nextTrack && previous && transition.nextTrack.id === previous.id
+        ? { ...transition.nextTrack, id: crypto.randomUUID(), addedAt: new Date().toISOString() }
+        : transition.nextTrack;
+
+    room.playback.currentTrack = nextTrack;
     room.playback.queue = transition.nextQueue;
     room.playback.positionAtTimestamp = 0;
     room.playback.serverTimestamp = Date.now();
-    if (transition.nextTrack) {
+    if (nextTrack) {
       const startAutoPaused = shouldStartTrackAutoPaused(this.getRoomAudioJoinedCount(room));
       room.playback.isPlaying = !startAutoPaused;
       room.playback.autoPausedReason = startAutoPaused ? 'no_audio_listeners' : null;
@@ -1404,6 +1645,10 @@ class RoomManager {
 
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
+    if (nextTrack) {
+      await this.recordRoomTrackPlay(room, nextTrack);
+      this.notifyTrackActivated(room, nextTrack);
+    }
     return true;
   }
 
@@ -1455,6 +1700,8 @@ class RoomManager {
     room.playback.positionAtTimestamp = 0;
     room.playback.serverTimestamp = Date.now();
     await this.persistPlaybackState(room);
+    await this.recordRoomTrackPlay(room, track);
+    this.notifyTrackActivated(room, track);
     return track;
   }
 
@@ -1575,6 +1822,8 @@ class RoomManager {
 
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
+    await this.recordRoomTrackPlay(room, selected);
+    this.notifyTrackActivated(room, selected);
     return true;
   }
 

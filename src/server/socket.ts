@@ -330,6 +330,14 @@ export function broadcastRoomLikes(room: RoomRuntime): void {
   });
 }
 
+export function broadcastRoomAllTimeHistory(room: RoomRuntime): void {
+  if (!ioInstance) return;
+  ioInstance.to(getRoomChannel(room.code)).emit('room:all_time_history_updated', {
+    roomCode: room.code,
+    storeAllTimeHistory: room.storeAllTimeHistory,
+  });
+}
+
 export function emitRoomInviteToUser(inviteeUserId: number, invite: RoomInvite): void {
   if (!ioInstance) return;
   const socketIds = roomManager.getSocketIdsForUser(inviteeUserId);

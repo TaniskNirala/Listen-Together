@@ -1,6 +1,7 @@
 import { db } from './db';
 import { logger } from './logger';
 import { roomManager, type RoomRuntime } from './roomManager';
+import { sanitizeThumbnailUrl } from './providers/youtubeSearchParsers';
 import {
   buildListeningPairs,
   computeListeningStreak,
@@ -11,13 +12,21 @@ import {
   normalizeDateKey,
   toUtcDateString,
 } from '../shared/listeningStats';
+import { escapeLikePattern, isSongMilestone } from '../shared/milestones';
 import type {
+  GlobalRole,
   ListeningStatsResponse,
+  MilestonesResponse,
+  RoomAllTimeHistoryEntry,
+  RoomAllTimeHistoryResponse,
+  SongMilestoneRecord,
   StatsTimeframe,
   TogetherBuddyStat,
   TopArtistStat,
   TopRoomStat,
   TopSongStat,
+  Track,
+  TrackSource,
 } from '../shared/types';
 
 export class StatsAccessError extends Error {
@@ -34,6 +43,14 @@ interface RoomSampleAnchor {
   trackId: string | null;
 }
 
+interface AccessibleRoomRow {
+  id: number;
+  code: string;
+  name: string;
+  store_all_time_history: boolean;
+  total_songs_played: number;
+}
+
 const SAMPLE_INTERVAL_MS = 5_000;
 const MAX_DELTA_SEC = 30;
 const INITIAL_START_WINDOW_MS = 15_000;
@@ -42,8 +59,21 @@ class ListeningStatsService {
   private timer: NodeJS.Timeout | null = null;
   private anchors = new Map<string, RoomSampleAnchor>();
   private inFlightFlush: Promise<void> | null = null;
+  private trackHookRegistered = false;
 
   start(): void {
+    if (!this.trackHookRegistered) {
+      this.trackHookRegistered = true;
+      roomManager.onTrackActivated((room, track) => {
+        void this.recordTrackForOnlineUsers(room, track).catch((err) => {
+          logger.error('user_track_milestone_hook_error', {
+            roomCode: room.code,
+            trackId: track.id,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
+      });
+    }
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.flushAll();
@@ -58,6 +88,109 @@ class ListeningStatsService {
       this.timer = null;
     }
     await this.flushAll();
+  }
+
+  private async recordUserTrackPlay(params: {
+    userId: number;
+    room: RoomRuntime;
+    track: Track;
+    dayDate: string;
+    isTogether: boolean;
+    deltaSec: number;
+  }): Promise<void> {
+    const { userId, room, track, dayDate, isTogether, deltaSec } = params;
+    const togetherDelta = isTogether ? deltaSec : 0;
+    const safeTitle = (track.title || 'Untitled Track').slice(0, 200);
+    const safeArtist = (track.artist || 'Unknown Artist').slice(0, 120);
+
+    const insertTrackRes = await db.query<{ id: number }>(
+      `INSERT INTO listening_track_events (
+         day_date, room_id, user_id, track_instance_id, youtube_id, title, artist, listened_sec, was_together
+       )
+       VALUES ($1::date, $2, $3, $4, $5, $6, $7, 0, $8)
+       ON CONFLICT (user_id, track_instance_id) DO NOTHING
+       RETURNING id`,
+      [dayDate, room.id, userId, track.id, track.youtubeId, safeTitle, safeArtist, isTogether]
+    );
+    const isNewTrackPlay = insertTrackRes.rowCount > 0;
+
+    if (isNewTrackPlay) {
+      const countRes = await db.query<{ total_songs_played: number }>(
+        `UPDATE users
+         SET total_songs_played = total_songs_played + 1
+         WHERE id = $1
+         RETURNING total_songs_played`,
+        [userId]
+      );
+      const userPlayNumber = Number(countRes.rows[0]?.total_songs_played) || 0;
+      if (isSongMilestone(userPlayNumber)) {
+        const safeThumb = sanitizeThumbnailUrl(track.thumbnailUrl, track.youtubeId);
+        await db.query(
+          `INSERT INTO song_milestones (
+             scope_type, user_id, room_id, milestone_number, track_instance_id,
+             youtube_id, title, artist, duration_sec, thumbnail_url,
+             added_by_username, reached_at
+           )
+           VALUES ('user', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+           ON CONFLICT DO NOTHING`,
+          [
+            userId,
+            room.id,
+            userPlayNumber,
+            track.id,
+            track.youtubeId,
+            safeTitle,
+            safeArtist,
+            Math.max(0, Math.round(track.durationSec || 0)),
+            safeThumb,
+            (track.addedByUsername || 'Unknown').slice(0, 64),
+          ]
+        );
+      }
+    }
+
+    if (deltaSec > 0 || isTogether) {
+      await db.query(
+        `UPDATE listening_track_events
+         SET listened_sec = listened_sec + $1,
+             was_together = was_together OR $2
+         WHERE user_id = $3 AND track_instance_id = $4`,
+        [deltaSec, isTogether, userId, track.id]
+      );
+    }
+
+    if (deltaSec > 0 || isNewTrackPlay) {
+      await db.query(
+        `INSERT INTO listening_daily_stats (
+           day_date, user_id, room_id, listened_sec, together_sec, tracks_played, updated_at
+         )
+         VALUES ($1::date, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (day_date, user_id, room_id) DO UPDATE SET
+           listened_sec = listening_daily_stats.listened_sec + EXCLUDED.listened_sec,
+           together_sec = listening_daily_stats.together_sec + EXCLUDED.together_sec,
+           tracks_played = listening_daily_stats.tracks_played + EXCLUDED.tracks_played,
+           updated_at = NOW()`,
+        [dayDate, userId, room.id, deltaSec, togetherDelta, isNewTrackPlay ? 1 : 0]
+      );
+    }
+  }
+
+  private async recordTrackForOnlineUsers(room: RoomRuntime, track: Track): Promise<void> {
+    const onlineUserIds = Array.from(room.onlineSockets.keys());
+    if (onlineUserIds.length === 0) return;
+
+    const dayDate = toUtcDateString(new Date());
+    const isTogether = onlineUserIds.length >= 2;
+    for (const userId of onlineUserIds) {
+      await this.recordUserTrackPlay({
+        userId,
+        room,
+        track,
+        dayDate,
+        isTogether,
+        deltaSec: 0,
+      });
+    }
   }
 
   /**
@@ -132,47 +265,16 @@ class ListeningStatsService {
 
     const dayDate = toUtcDateString(new Date(nowMs));
     const isTogether = onlineUserIds.length >= 2;
-    const togetherDelta = isTogether ? deltaSec : 0;
-
-    const safeTitle = (track.title || 'Untitled Track').slice(0, 200);
-    const safeArtist = (track.artist || 'Unknown Artist').slice(0, 120);
 
     for (const userId of onlineUserIds) {
-      const insertTrackRes = await db.query<{ id: number }>(
-        `INSERT INTO listening_track_events (
-           day_date, room_id, user_id, track_instance_id, youtube_id, title, artist, listened_sec, was_together
-         )
-         VALUES ($1::date, $2, $3, $4, $5, $6, $7, 0, $8)
-         ON CONFLICT (user_id, track_instance_id) DO NOTHING
-         RETURNING id`,
-        [dayDate, room.id, userId, track.id, track.youtubeId, safeTitle, safeArtist, isTogether]
-      );
-      const isNewTrackPlay = insertTrackRes.rowCount > 0;
-
-      if (deltaSec > 0 || isTogether) {
-        await db.query(
-          `UPDATE listening_track_events
-           SET listened_sec = listened_sec + $1,
-               was_together = was_together OR $2
-           WHERE user_id = $3 AND track_instance_id = $4`,
-          [deltaSec, isTogether, userId, track.id]
-        );
-      }
-
-      if (deltaSec > 0 || isNewTrackPlay) {
-        await db.query(
-          `INSERT INTO listening_daily_stats (
-             day_date, user_id, room_id, listened_sec, together_sec, tracks_played, updated_at
-           )
-           VALUES ($1::date, $2, $3, $4, $5, $6, NOW())
-           ON CONFLICT (day_date, user_id, room_id) DO UPDATE SET
-             listened_sec = listening_daily_stats.listened_sec + EXCLUDED.listened_sec,
-             together_sec = listening_daily_stats.together_sec + EXCLUDED.together_sec,
-             tracks_played = listening_daily_stats.tracks_played + EXCLUDED.tracks_played,
-             updated_at = NOW()`,
-          [dayDate, userId, room.id, deltaSec, togetherDelta, isNewTrackPlay ? 1 : 0]
-        );
-      }
+      await this.recordUserTrackPlay({
+        userId,
+        room,
+        track,
+        dayDate,
+        isTogether,
+        deltaSec,
+      });
     }
 
     if (isTogether && deltaSec > 0) {
@@ -192,8 +294,66 @@ class ListeningStatsService {
     }
   }
 
+  private async listAccessibleRoomsForStats(
+    userId: number,
+    userRole: GlobalRole
+  ): Promise<AccessibleRoomRow[]> {
+    if (userRole === 'admin') {
+      const res = await db.query<AccessibleRoomRow>(
+        `SELECT r.id, r.code, r.name, r.store_all_time_history, r.total_songs_played
+         FROM rooms r
+         ORDER BY r.updated_at DESC
+         LIMIT 60`
+      );
+      return res.rows;
+    }
+
+    const res = await db.query<AccessibleRoomRow>(
+      `SELECT r.id, r.code, r.name, r.store_all_time_history, r.total_songs_played
+       FROM rooms r
+       JOIN room_members rm ON rm.room_id = r.id
+       WHERE rm.user_id = $1 AND rm.kicked = FALSE
+       ORDER BY r.updated_at DESC
+       LIMIT 60`,
+      [userId]
+    );
+    return res.rows;
+  }
+
+  private async assertRoomStatsAccess(
+    rawRoomCode: string,
+    userId: number,
+    userRole: GlobalRole
+  ): Promise<AccessibleRoomRow> {
+    const normalizedCode = rawRoomCode.trim().toUpperCase();
+    const roomRes = await db.query<AccessibleRoomRow>(
+      `SELECT id, code, name, store_all_time_history, total_songs_played
+       FROM rooms
+       WHERE code = $1`,
+      [normalizedCode]
+    );
+    const roomRow = roomRes.rows[0];
+    if (!roomRow) {
+      throw new StatsAccessError(404, 'Room not found.');
+    }
+
+    if (userRole !== 'admin') {
+      const memberRes = await db.query<{ kicked: boolean }>(
+        'SELECT kicked FROM room_members WHERE room_id = $1 AND user_id = $2',
+        [roomRow.id, userId]
+      );
+      const member = memberRes.rows[0];
+      if (!member || member.kicked) {
+        throw new StatsAccessError(403, 'Join this room to view its stats and history.');
+      }
+    }
+
+    return roomRow;
+  }
+
   async getUserStats(
     userId: number,
+    userRole: GlobalRole,
     timeframe: StatsTimeframe,
     rawRoomCode?: string
   ): Promise<ListeningStatsResponse> {
@@ -205,26 +365,7 @@ class ListeningStatsService {
     let selectedRoomName: string | null = null;
 
     if (rawRoomCode && rawRoomCode.trim()) {
-      const normalizedCode = rawRoomCode.trim().toUpperCase();
-      const roomRes = await db.query<{ id: number; code: string; name: string }>(
-        'SELECT id, code, name FROM rooms WHERE code = $1',
-        [normalizedCode]
-      );
-      const roomRow = roomRes.rows[0];
-      if (!roomRow) {
-        throw new StatsAccessError(404, 'Room not found.');
-      }
-
-      // Enforce room membership access control: non-members and kicked users cannot query a room's stats
-      const memberRes = await db.query<{ kicked: boolean }>(
-        'SELECT kicked FROM room_members WHERE room_id = $1 AND user_id = $2',
-        [roomRow.id, userId]
-      );
-      const member = memberRes.rows[0];
-      if (!member || member.kicked) {
-        throw new StatsAccessError(403, 'Join this room to view its listening stats.');
-      }
-
+      const roomRow = await this.assertRoomStatsAccess(rawRoomCode, userId, userRole);
       selectedRoomId = roomRow.id;
       selectedRoomCode = roomRow.code;
       selectedRoomName = roomRow.name;
@@ -233,17 +374,14 @@ class ListeningStatsService {
     const now = new Date();
     const win = getTimeframeWindow(timeframe, now);
 
-    // 1. Rooms available for filtering (only non-kicked member rooms)
-    const availRoomsRes = await db.query<{ code: string; name: string }>(
-      `SELECT r.code, r.name
-       FROM rooms r
-       JOIN room_members rm ON rm.room_id = r.id
-       WHERE rm.user_id = $1 AND rm.kicked = FALSE
-       ORDER BY r.updated_at DESC
-       LIMIT 40`,
-      [userId]
-    );
-    const availableRooms = availRoomsRes.rows.map((r) => ({ code: r.code, name: r.name }));
+    // 1. Rooms available for filtering
+    const accessibleRooms = await this.listAccessibleRoomsForStats(userId, userRole);
+    const availableRooms = accessibleRooms.map((r) => ({
+      code: r.code,
+      name: r.name,
+      storeAllTimeHistory: Boolean(r.store_all_time_history),
+      totalSongsPlayed: Number(r.total_songs_played) || 0,
+    }));
 
     // Helper for optional date/room filter clauses using strictly parameterized placeholders
     const buildScopeFilter = (
@@ -526,6 +664,248 @@ class ListeningStatsService {
       topRooms,
       availableRooms,
       generatedAt: now.toISOString(),
+    };
+  }
+
+  async getMilestones(
+    userId: number,
+    userRole: GlobalRole,
+    rawRoomCode?: string
+  ): Promise<MilestonesResponse> {
+    await this.flushAll();
+
+    const userCountRes = await db.query<{ total_songs_played: number }>(
+      'SELECT total_songs_played FROM users WHERE id = $1',
+      [userId]
+    );
+    const userTotalSongsPlayed = Number(userCountRes.rows[0]?.total_songs_played) || 0;
+
+    const userMilestonesRes = await db.query<{
+      id: number;
+      milestone_number: number;
+      youtube_id: string;
+      title: string;
+      artist: string;
+      duration_sec: number;
+      thumbnail_url: string;
+      added_by_username: string;
+      room_code: string | null;
+      room_name: string | null;
+      reached_at: string | Date;
+    }>(
+      `SELECT
+         sm.id,
+         sm.milestone_number,
+         sm.youtube_id,
+         sm.title,
+         sm.artist,
+         sm.duration_sec,
+         sm.thumbnail_url,
+         sm.added_by_username,
+         r.code AS room_code,
+         r.name AS room_name,
+         sm.reached_at
+       FROM song_milestones sm
+       LEFT JOIN rooms r ON r.id = sm.room_id
+       WHERE sm.scope_type = 'user' AND sm.user_id = $1
+       ORDER BY sm.milestone_number ASC`,
+      [userId]
+    );
+
+    const userMilestones: SongMilestoneRecord[] = userMilestonesRes.rows.map((row) => ({
+      id: row.id,
+      scopeType: 'user',
+      milestoneNumber: Number(row.milestone_number),
+      youtubeId: row.youtube_id,
+      title: row.title,
+      artist: row.artist,
+      durationSec: Number(row.duration_sec) || 0,
+      thumbnailUrl: sanitizeThumbnailUrl(row.thumbnail_url, row.youtube_id),
+      addedByUsername: row.added_by_username || '',
+      roomCode: row.room_code ?? null,
+      roomName: row.room_name ?? null,
+      reachedAt:
+        row.reached_at instanceof Date ? row.reached_at.toISOString() : String(row.reached_at),
+    }));
+
+    const accessibleRooms = await this.listAccessibleRoomsForStats(userId, userRole);
+    const availableRooms = accessibleRooms.map((r) => ({
+      code: r.code,
+      name: r.name,
+      storeAllTimeHistory: Boolean(r.store_all_time_history),
+      totalSongsPlayed: Number(r.total_songs_played) || 0,
+    }));
+
+    let selectedRoom: AccessibleRoomRow | null = null;
+    if (rawRoomCode && rawRoomCode.trim()) {
+      selectedRoom = await this.assertRoomStatsAccess(rawRoomCode, userId, userRole);
+    } else if (accessibleRooms.length > 0) {
+      selectedRoom = accessibleRooms[0];
+    }
+
+    let roomMilestones: SongMilestoneRecord[] = [];
+    if (selectedRoom) {
+      const roomMilestonesRes = await db.query<{
+        id: number;
+        milestone_number: number;
+        youtube_id: string;
+        title: string;
+        artist: string;
+        duration_sec: number;
+        thumbnail_url: string;
+        added_by_username: string;
+        reached_at: string | Date;
+      }>(
+        `SELECT
+           sm.id,
+           sm.milestone_number,
+           sm.youtube_id,
+           sm.title,
+           sm.artist,
+           sm.duration_sec,
+           sm.thumbnail_url,
+           sm.added_by_username,
+           sm.reached_at
+         FROM song_milestones sm
+         WHERE sm.scope_type = 'room' AND sm.room_id = $1
+         ORDER BY sm.milestone_number ASC`,
+        [selectedRoom.id]
+      );
+
+      roomMilestones = roomMilestonesRes.rows.map((row) => ({
+        id: row.id,
+        scopeType: 'room',
+        milestoneNumber: Number(row.milestone_number),
+        youtubeId: row.youtube_id,
+        title: row.title,
+        artist: row.artist,
+        durationSec: Number(row.duration_sec) || 0,
+        thumbnailUrl: sanitizeThumbnailUrl(row.thumbnail_url, row.youtube_id),
+        addedByUsername: row.added_by_username || '',
+        roomCode: selectedRoom!.code,
+        roomName: selectedRoom!.name,
+        reachedAt:
+          row.reached_at instanceof Date ? row.reached_at.toISOString() : String(row.reached_at),
+      }));
+    }
+
+    return {
+      userTotalSongsPlayed,
+      userMilestones,
+      selectedRoomCode: selectedRoom?.code ?? null,
+      selectedRoomName: selectedRoom?.name ?? null,
+      selectedRoomTotalSongsPlayed: Number(selectedRoom?.total_songs_played) || 0,
+      selectedRoomStoreAllTimeHistory: Boolean(selectedRoom?.store_all_time_history),
+      roomMilestones,
+      availableRooms,
+    };
+  }
+
+  async getRoomAllTimeHistory(
+    userId: number,
+    userRole: GlobalRole,
+    params: {
+      roomCode: string;
+      page: number;
+      limit: number;
+      query?: string;
+    }
+  ): Promise<RoomAllTimeHistoryResponse> {
+    const roomRow = await this.assertRoomStatsAccess(params.roomCode, userId, userRole);
+    const trimmedQuery = (params.query || '').trim();
+    const limit = Math.min(100, Math.max(1, Math.floor(params.limit || 25)));
+    const requestedPage = Math.max(1, Math.floor(params.page || 1));
+
+    const whereClauses: string[] = ['room_id = $1'];
+    const queryParams: unknown[] = [roomRow.id];
+
+    if (trimmedQuery) {
+      queryParams.push(`%${escapeLikePattern(trimmedQuery)}%`);
+      const p = `$${queryParams.length}`;
+      whereClauses.push(
+        `(title ILIKE ${p} ESCAPE '\\' OR artist ILIKE ${p} ESCAPE '\\' OR added_by_username ILIKE ${p} ESCAPE '\\')`
+      );
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+
+    const countRes = await db.query<{ count: string | number }>(
+      `SELECT COUNT(*) AS count FROM room_all_time_history WHERE ${whereSql}`,
+      queryParams
+    );
+    const totalArchived = Number(countRes.rows[0]?.count) || 0;
+    const totalPages = Math.max(1, Math.ceil(totalArchived / limit));
+    const page = Math.min(requestedPage, totalPages);
+    const offset = (page - 1) * limit;
+
+    const listParams = [...queryParams, limit, offset];
+    const itemsRes = await db.query<{
+      id: number;
+      play_number: number;
+      youtube_id: string;
+      title: string;
+      artist: string;
+      duration_sec: number;
+      thumbnail_url: string;
+      source: string;
+      source_url: string;
+      added_by_user_id: number | null;
+      added_by_username: string;
+      played_at: string | Date;
+    }>(
+      `SELECT
+         id,
+         play_number,
+         youtube_id,
+         title,
+         artist,
+         duration_sec,
+         thumbnail_url,
+         source,
+         source_url,
+         added_by_user_id,
+         added_by_username,
+         played_at
+       FROM room_all_time_history
+       WHERE ${whereSql}
+       ORDER BY play_number DESC, id DESC
+       LIMIT $${listParams.length - 1}
+       OFFSET $${listParams.length}`,
+      listParams
+    );
+
+    const items: RoomAllTimeHistoryEntry[] = itemsRes.rows.map((row) => {
+      const playNumber = Number(row.play_number) || 0;
+      const source: TrackSource = row.source === 'spotify' ? 'spotify' : 'youtube';
+      return {
+        id: row.id,
+        playNumber,
+        youtubeId: row.youtube_id,
+        title: row.title,
+        artist: row.artist,
+        durationSec: Number(row.duration_sec) || 0,
+        thumbnailUrl: sanitizeThumbnailUrl(row.thumbnail_url, row.youtube_id),
+        source,
+        sourceUrl: row.source_url || `https://www.youtube.com/watch?v=${row.youtube_id}`,
+        addedByUserId: row.added_by_user_id ?? null,
+        addedByUsername: row.added_by_username || '',
+        playedAt:
+          row.played_at instanceof Date ? row.played_at.toISOString() : String(row.played_at),
+        isMilestone: isSongMilestone(playNumber),
+      };
+    });
+
+    return {
+      roomCode: roomRow.code,
+      roomName: roomRow.name,
+      storeAllTimeHistory: Boolean(roomRow.store_all_time_history),
+      totalSongsPlayed: Number(roomRow.total_songs_played) || 0,
+      totalArchived,
+      page,
+      limit,
+      totalPages,
+      query: trimmedQuery,
+      items,
     };
   }
 }

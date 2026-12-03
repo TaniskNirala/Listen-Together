@@ -1,4 +1,4 @@
-import { Check, Crown, Disc3, DoorOpen, Shield, Tag, UserMinus, UserPlus, X } from 'lucide-react';
+import { Check, Crown, Disc3, DoorOpen, History, Shield, Tag, UserMinus, UserPlus, X } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import { getAvailabilityMeta } from '../shared/userStatus';
 import type { ControlMode, RoomJoinRequest, RoomListener } from '../shared/types';
@@ -7,12 +7,16 @@ interface ListenersPanelProps {
   listeners: RoomListener[];
   joinRequests: RoomJoinRequest[];
   currentUserId: number;
+  isAdmin: boolean;
   controlMode: ControlMode;
+  storeAllTimeHistory: boolean;
+  togglingAllTimeHistory?: boolean;
   canManage: boolean;
   onOpenInviteModal: () => void;
   onApproveJoinRequest: (request: RoomJoinRequest) => void;
   onDeclineJoinRequest: (request: RoomJoinRequest) => void;
   onChangeControlMode: (mode: ControlMode) => void;
+  onToggleAllTimeHistory?: (enabled: boolean) => void;
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
 }
@@ -21,12 +25,16 @@ export function ListenersPanel({
   listeners,
   joinRequests,
   currentUserId,
+  isAdmin,
   controlMode,
+  storeAllTimeHistory,
+  togglingAllTimeHistory = false,
   canManage,
   onOpenInviteModal,
   onApproveJoinRequest,
   onDeclineJoinRequest,
   onChangeControlMode,
+  onToggleAllTimeHistory,
   onChangeMemberRole,
   onKickMember,
 }: ListenersPanelProps) {
@@ -72,6 +80,56 @@ export function ListenersPanel({
             </button>
           </div>
         )}
+
+        {/* Admin-Only All-Time Song History Toggle */}
+        <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3 dark:border-[#1E2636]/80">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+              <History className="h-3.5 w-3.5 text-orange-500" aria-hidden="true" />
+              <span>All-time song history</span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              {storeAllTimeHistory
+                ? 'Archiving every song played in this room for Stats.'
+                : isAdmin
+                ? 'Enable to archive every song played in this room.'
+                : 'Recent 50 plays only (admin managed).'}
+            </p>
+          </div>
+          {isAdmin && onToggleAllTimeHistory ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={storeAllTimeHistory}
+              aria-label="Toggle all-time song history for this room"
+              data-testid="room-all-time-history-toggle"
+              disabled={togglingAllTimeHistory}
+              onClick={() => onToggleAllTimeHistory(!storeAllTimeHistory)}
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 disabled:opacity-50 ${
+                storeAllTimeHistory
+                  ? 'bg-orange-600'
+                  : 'bg-slate-300 dark:bg-[#2A3347]'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                  storeAllTimeHistory ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          ) : (
+            <span
+              data-testid="room-all-time-history-status"
+              className={`shrink-0 text-[11px] font-medium ${
+                storeAllTimeHistory
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              {storeAllTimeHistory ? 'Recording' : 'Off'}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Pending Join Requests */}

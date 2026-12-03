@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, RefreshCw } from 'lucide-react';
+import { ArrowRight, BarChart3, History, RefreshCw, Trophy } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import { apiFetch, ApiError } from '../lib/api';
 import { formatListeningDuration } from '../shared/listeningStats';
+import { StatsMilestonesPanel } from './StatsMilestonesPanel';
+import { StatsRoomHistoryPanel } from './StatsRoomHistoryPanel';
 import type {
   ListeningStatsResponse,
   ListeningStatsTimelinePoint,
   StatsTimeframe,
 } from '../shared/types';
 
+type StatsSubTab = 'overview' | 'milestones' | 'history';
+
 interface StatsViewProps {
   activeRoomCode: string | null;
+  isAdmin: boolean;
+  onToggleRoomAllTimeHistory?: (roomCode: string, enabled: boolean) => Promise<boolean>;
   onJumpToRoom: (code: string) => void;
   onOpenLobby: () => void;
+  onNotify?: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 const TIMEFRAME_OPTIONS: ReadonlyArray<{
@@ -27,9 +35,13 @@ const TIMEFRAME_OPTIONS: ReadonlyArray<{
 
 export function StatsView({
   activeRoomCode,
+  isAdmin,
+  onToggleRoomAllTimeHistory,
   onJumpToRoom,
   onOpenLobby,
 }: StatsViewProps) {
+  const { resolveName } = useNicknames();
+  const [activeTab, setActiveTab] = useState<StatsSubTab>('overview');
   const [timeframe, setTimeframe] = useState<StatsTimeframe>('daily');
   const [roomFilter, setRoomFilter] = useState<string>('');
   const [stats, setStats] = useState<ListeningStatsResponse | null>(null);
@@ -109,94 +121,166 @@ export function StatsView({
             Listening Stats
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            {stats?.selectedRoomName
+            {activeTab === 'milestones'
+              ? 'Permanent 1st, 10th, 25th, 50th, 100th (and beyond) songs for you and your rooms.'
+              : activeTab === 'history'
+              ? 'Full archived room song history for rooms with all-time recording enabled.'
+              : stats?.selectedRoomName
               ? `Showing your listening activity in ${stats.selectedRoomName}.`
               : 'Your daily, weekly, monthly, and all-time sessions — solo and together.'}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Segmented Timeframe Selector */}
-          <div
-            role="tablist"
-            aria-label="Listening stats timeframe"
-            className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#131822]"
-          >
-            {TIMEFRAME_OPTIONS.map((option) => {
-              const active = timeframe === option.value;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-testid={`stats-timeframe-${option.value}`}
-                  onClick={() => setTimeframe(option.value)}
-                  className={`h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors ${
-                    active
-                      ? 'bg-orange-600 text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Room Scope Selector */}
-          <div className="flex items-center gap-2">
-            <label htmlFor="stats-room-filter" className="sr-only">
-              Filter stats by room
-            </label>
-            <select
-              id="stats-room-filter"
-              data-testid="stats-room-filter"
-              value={roomFilter}
-              onChange={(e) => setRoomFilter(e.target.value)}
-              className="h-10 max-w-[190px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200"
+        {activeTab === 'overview' && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Segmented Timeframe Selector */}
+            <div
+              role="tablist"
+              aria-label="Listening stats timeframe"
+              className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#131822]"
             >
-              <option value="">All rooms</option>
-              {stats?.availableRooms.map((room) => (
-                <option key={room.code} value={room.code}>
-                  {room.name} ({room.code})
-                </option>
-              ))}
-            </select>
+              {TIMEFRAME_OPTIONS.map((option) => {
+                const active = timeframe === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-testid={`stats-timeframe-${option.value}`}
+                    onClick={() => setTimeframe(option.value)}
+                    className={`h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'bg-orange-600 text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
 
-            <button
-              type="button"
-              onClick={() => void loadStats(timeframe, roomFilter, true)}
-              disabled={loading || refreshing}
-              aria-label="Refresh listening stats"
-              title="Refresh listening stats"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-[#1A202E]"
-            >
-              <RefreshCw
-                className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-            </button>
+            {/* Room Scope Selector */}
+            <div className="flex items-center gap-2">
+              <label htmlFor="stats-room-filter" className="sr-only">
+                Filter stats by room
+              </label>
+              <select
+                id="stats-room-filter"
+                data-testid="stats-room-filter"
+                value={roomFilter}
+                onChange={(e) => setRoomFilter(e.target.value)}
+                className="h-10 max-w-[190px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200"
+              >
+                <option value="">All rooms</option>
+                {stats?.availableRooms.map((room) => (
+                  <option key={room.code} value={room.code}>
+                    {room.name} ({room.code})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => void loadStats(timeframe, roomFilter, true)}
+                disabled={loading || refreshing}
+                aria-label="Refresh listening stats"
+                title="Refresh listening stats"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-[#1A202E]"
+              >
+                <RefreshCw
+                  className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Error State */}
-      {error && (
-        <div
-          role="alert"
-          className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
-        >
-          <span>{error}</span>
-          <button
-            type="button"
-            onClick={() => void loadStats(timeframe, roomFilter)}
-            className="h-9 shrink-0 whitespace-nowrap rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
-          >
-            Try again
-          </button>
-        </div>
-      )}
+      {/* Stats Sub-Navigation Tabs: Overview | Milestones | Room History */}
+      <div
+        role="tablist"
+        aria-label="Stats sections"
+        className="mt-5 inline-flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#131822]"
+      >
+        {(
+          [
+            { id: 'overview', label: 'Overview', icon: BarChart3 },
+            { id: 'milestones', label: 'Milestones', icon: Trophy },
+            { id: 'history', label: 'Room History', icon: History },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const isSelected = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              data-testid={`stats-tab-${tab.id}`}
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 text-xs font-semibold transition-colors ${
+                isSelected
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <Icon
+                className={`h-3.5 w-3.5 ${isSelected ? 'text-orange-600 dark:text-orange-400' : ''}`}
+                aria-hidden="true"
+              />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeTab === 'milestones' ? (
+        <StatsMilestonesPanel
+          preferredRoomCode={roomFilter || activeRoomCode}
+          onJumpToRoom={onJumpToRoom}
+        />
+      ) : activeTab === 'history' ? (
+        <StatsRoomHistoryPanel
+          availableRooms={stats?.availableRooms ?? []}
+          preferredRoomCode={roomFilter || activeRoomCode}
+          isAdmin={isAdmin}
+          onToggleRoomAllTimeHistory={onToggleRoomAllTimeHistory}
+          onJumpToRoom={onJumpToRoom}
+          onRoomHistorySettingChanged={(code, enabled) => {
+            setStats((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    availableRooms: prev.availableRooms.map((r) =>
+                      r.code === code ? { ...r, storeAllTimeHistory: enabled } : r
+                    ),
+                  }
+                : prev
+            );
+          }}
+        />
+      ) : (
+        <>
+          {/* Error State */}
+          {error && (
+            <div
+              role="alert"
+              className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void loadStats(timeframe, roomFilter)}
+                className="h-9 shrink-0 whitespace-nowrap rounded-lg bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                Try again
+              </button>
+            </div>
+          )}
 
       {/* Loading Skeleton */}
       {loading && !stats ? (
@@ -484,6 +568,7 @@ export function StatsView({
                       maxBuddySec > 0
                         ? Math.max(8, Math.round((buddy.togetherSec / maxBuddySec) * 100))
                         : 0;
+                    const resolvedBuddy = resolveName(buddy.userId, buddy.username);
                     return (
                       <li key={buddy.userId} className="py-3 first:pt-0 last:pb-0">
                         <div className="flex items-baseline justify-between gap-3">
@@ -491,8 +576,11 @@ export function StatsView({
                             <span className="font-mono text-xs text-slate-400 tabular-nums dark:text-slate-500">
                               {String(index + 1).padStart(2, '0')}
                             </span>
-                            <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {buddy.username}
+                            <span
+                              title={resolvedBuddy.isCustom ? `@${buddy.username}` : undefined}
+                              className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100"
+                            >
+                              {resolvedBuddy.displayName}
                             </span>
                           </div>
                           <span className="shrink-0 font-mono text-xs font-semibold text-orange-600 tabular-nums dark:text-orange-400">
@@ -719,6 +807,8 @@ export function StatsView({
           </div>
         </div>
       ) : null}
+        </>
+      )}
     </main>
   );
 }

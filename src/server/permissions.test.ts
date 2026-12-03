@@ -5,6 +5,7 @@ import {
   canAddTracks,
   canAddTracksToRoom,
   canManageRoom,
+  canToggleRoomAllTimeHistory,
   canChangeMemberRole,
   canKickMember,
 } from './permissions';
@@ -190,3 +191,9 @@ test('canAddTracksToRoom allows authorized cross-room queueing while blocking pa
     false
   );
 });
+
+test('canToggleRoomAllTimeHistory allows strictly global admins only', () => {
+  assert.equal(canToggleRoomAllTimeHistory('admin'), true);
+  assert.equal(canToggleRoomAllTimeHistory('user'), false);
+});
+

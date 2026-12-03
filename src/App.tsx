@@ -102,6 +102,7 @@ export default function App() {
   >({});
   const [nicknamePeers, setNicknamePeers] = useState<NicknamePeer[]>([]);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
+  const [togglingAllTimeHistory, setTogglingAllTimeHistory] = useState(false);
   const [pendingInvites, setPendingInvites] = useState<RoomInvite[]>([]);
   const [onlineMembers, setOnlineMembers] = useState<OnlineMemberPresence[]>([]);
   const [outgoingJoinRequestCodes, setOutgoingJoinRequestCodes] = useState<string[]>([]);
@@ -565,6 +566,19 @@ export default function App() {
       setActiveRoom((prev) => (prev ? { ...prev, likes: payload.likes || [] } : prev));
     };
 
+    const onRoomAllTimeHistoryUpdated = (payload: {
+      roomCode?: string;
+      storeAllTimeHistory?: boolean;
+    }) => {
+      if (!payload?.roomCode || typeof payload.storeAllTimeHistory !== 'boolean') return;
+      const normalized = payload.roomCode.toUpperCase();
+      setActiveRoom((prev) =>
+        prev && prev.code === normalized
+          ? { ...prev, storeAllTimeHistory: payload.storeAllTimeHistory! }
+          : prev
+      );
+    };
+
     const onRoomInviteReceived = (payload: { invite?: RoomInvite }) => {
       const invite = payload?.invite;
       if (!invite) return;
@@ -732,6 +746,7 @@ export default function App() {
     s.on('room:autoplay', onAutoplayUpdate);
     s.on('room:autoplay_status', onAutoplayStatus);
     s.on('room:likes', onRoomLikesUpdate);
+    s.on('room:all_time_history_updated', onRoomAllTimeHistoryUpdated);
     s.on('room:invite_received', onRoomInviteReceived);
     s.on('room:my_role', onMyRole);
     s.on('chat:message', onChatMessage);
@@ -773,6 +788,7 @@ export default function App() {
       s.off('room:autoplay', onAutoplayUpdate);
       s.off('room:autoplay_status', onAutoplayStatus);
       s.off('room:likes', onRoomLikesUpdate);
+      s.off('room:all_time_history_updated', onRoomAllTimeHistoryUpdated);
       s.off('room:invite_received', onRoomInviteReceived);
       s.off('room:my_role', onMyRole);
       s.off('chat:message', onChatMessage);
@@ -1016,6 +1032,39 @@ export default function App() {
     [notify]
   );
 
+  const handleToggleRoomAllTimeHistory = useCallback(
+    async (roomCode: string, enabled: boolean): Promise<boolean> => {
+      setTogglingAllTimeHistory(true);
+      try {
+        const resp = await apiFetch<{
+          ok: boolean;
+          roomCode: string;
+          storeAllTimeHistory: boolean;
+        }>(`/api/admin/rooms/${encodeURIComponent(roomCode)}/all-time-history`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled }),
+        });
+        setActiveRoom((prev) =>
+          prev && prev.code === resp.roomCode
+            ? { ...prev, storeAllTimeHistory: resp.storeAllTimeHistory }
+            : prev
+        );
+        return true;
+      } catch (err) {
+        notify(
+          err instanceof ApiError
+            ? err.message
+            : 'Only administrators can toggle all-time history for a room.',
+          'error'
+        );
+        return false;
+      } finally {
+        setTogglingAllTimeHistory(false);
+      }
+    },
+    [notify]
+  );
+
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -1165,6 +1214,10 @@ export default function App() {
       ) : activeView === 'stats' ? (
         <StatsView
           activeRoomCode={activeRoom?.code ?? null}
+          isAdmin={user.role === 'admin'}
+          onToggleRoomAllTimeHistory={
+            user.role === 'admin' ? handleToggleRoomAllTimeHistory : undefined
+          }
           onJumpToRoom={(code) => {
             if (activeRoom && activeRoom.code === code) {
               setActiveView('room');
@@ -1173,6 +1226,7 @@ export default function App() {
             joinRoomViaSocket(code);
           }}
           onOpenLobby={() => setActiveView('lobby')}
+          onNotify={notify}
         />
       ) : activeView === 'admin' && user.role === 'admin' ? (
         <AdminPanel
@@ -1214,6 +1268,12 @@ export default function App() {
           onCycleRepeat={(repeatMode) => emitWithAck('queue:repeat', { repeatMode })}
           onToggleShuffle={(shuffleEnabled) => emitWithAck('queue:shuffle', { shuffleEnabled })}
           onChangeControlMode={(controlMode) => emitWithAck('room:control_mode', { controlMode })}
+          togglingAllTimeHistory={togglingAllTimeHistory}
+          onToggleAllTimeHistory={
+            user.role === 'admin'
+              ? (enabled) => void handleToggleRoomAllTimeHistory(activeRoom.code, enabled)
+              : undefined
+          }
           onChangeMemberRole={(targetUserId, role) =>
             emitWithAck('member:role', { targetUserId, role })
           }

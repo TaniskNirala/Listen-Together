@@ -104,6 +104,8 @@ interface RoomViewProps {
   onCycleRepeat: (nextMode: RepeatMode) => void;
   onToggleShuffle: (enabled: boolean) => void;
   onChangeControlMode: (mode: ControlMode) => void;
+  togglingAllTimeHistory?: boolean;
+  onToggleAllTimeHistory?: (enabled: boolean) => void;
   onChangeMemberRole: (targetUserId: number, role: 'dj' | 'listener') => void;
   onKickMember: (targetUserId: number) => void;
   onSendChat: (body: string, replyToId?: string, lyricTag?: ChatLyricTag | null) => void;
@@ -150,6 +152,8 @@ export function RoomView({
   onCycleRepeat,
   onToggleShuffle,
   onChangeControlMode,
+  togglingAllTimeHistory,
+  onToggleAllTimeHistory,
   onChangeMemberRole,
   onKickMember,
   onSendChat,
@@ -1035,12 +1039,16 @@ export function RoomView({
                 listeners={room.listeners}
                 joinRequests={joinRequests}
                 currentUserId={user.id}
+                isAdmin={user.role === 'admin'}
                 controlMode={room.controlMode}
+                storeAllTimeHistory={Boolean(room.storeAllTimeHistory)}
+                togglingAllTimeHistory={togglingAllTimeHistory}
                 canManage={canManage}
                 onOpenInviteModal={() => setShowInviteModal(true)}
                 onApproveJoinRequest={onApproveJoinRequest}
                 onDeclineJoinRequest={onDeclineJoinRequest}
                 onChangeControlMode={onChangeControlMode}
+                onToggleAllTimeHistory={onToggleAllTimeHistory}
                 onChangeMemberRole={onChangeMemberRole}
                 onKickMember={onKickMember}
               />

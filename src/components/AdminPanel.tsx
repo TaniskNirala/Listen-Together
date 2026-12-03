@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { KeyRound, Pencil, RefreshCw, Trash2, UserCheck, UserPlus, UserX } from 'lucide-react';
+import { History, KeyRound, Pencil, RefreshCw, Trash2, UserCheck, UserPlus, UserX } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { ChangeUsernameModal } from './ChangeUsernameModal';
-import type { AdminUserRecord, AuthUser, GlobalRole } from '../shared/types';
+import type { AdminRoomRecord, AdminUserRecord, AuthUser, GlobalRole } from '../shared/types';
 
 interface AdminPanelProps {
   currentUser: AuthUser;
@@ -18,7 +18,9 @@ export function AdminPanel({
   onNotify,
 }: AdminPanelProps) {
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
+  const [rooms, setRooms] = useState<AdminRoomRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [togglingRoomCode, setTogglingRoomCode] = useState<string | null>(null);
 
   // Create user form
   const [username, setUsername] = useState('');
@@ -32,23 +34,61 @@ export function AdminPanel({
   const [resetting, setResetting] = useState(false);
   const [renameTarget, setRenameTarget] = useState<AdminUserRecord | null>(null);
 
-  const loadUsers = async () => {
+  const loadAdminData = async () => {
     setLoading(true);
     try {
-      const data = await apiFetch<{ users: AdminUserRecord[] }>('/api/admin/users');
-      setUsers(data.users);
+      const [usersData, roomsData] = await Promise.all([
+        apiFetch<{ users: AdminUserRecord[] }>('/api/admin/users'),
+        apiFetch<{ rooms: AdminRoomRecord[] }>('/api/admin/rooms'),
+      ]);
+      setUsers(usersData.users);
+      setRooms(roomsData.rooms);
     } catch (err) {
-      onNotify(err instanceof ApiError ? err.message : 'Failed to load users.', 'error');
+      onNotify(err instanceof ApiError ? err.message : 'Failed to load admin data.', 'error');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadUsers();
-    const timer = window.setInterval(() => void loadUsers(), 10_000);
+    void loadAdminData();
+    const timer = window.setInterval(() => void loadAdminData(), 10_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const handleToggleAllTimeHistory = async (room: AdminRoomRecord) => {
+    setTogglingRoomCode(room.code);
+    try {
+      const nextEnabled = !room.storeAllTimeHistory;
+      const resp = await apiFetch<{ ok: boolean; roomCode: string; storeAllTimeHistory: boolean }>(
+        `/api/admin/rooms/${encodeURIComponent(room.code)}/all-time-history`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: nextEnabled }),
+        }
+      );
+      setRooms((prev) =>
+        prev.map((item) =>
+          item.code === room.code
+            ? { ...item, storeAllTimeHistory: resp.storeAllTimeHistory }
+            : item
+        )
+      );
+      onNotify(
+        resp.storeAllTimeHistory
+          ? `Enabled all-time history for "${room.name}".`
+          : `Paused all-time history for "${room.name}".`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof ApiError ? err.message : 'Failed to update room history setting.',
+        'error'
+      );
+    } finally {
+      setTogglingRoomCode(null);
+    }
+  };
 
   const handleCreateUser = async (e: FormEvent) => {
     e.preventDefault();
@@ -156,12 +196,12 @@ export function AdminPanel({
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 tabular-nums">
             {users.length} {users.length === 1 ? 'account' : 'accounts'} · {onlineCount} online now
-            {' '}· Public signup is disabled
+            {' '}· {rooms.length} {rooms.length === 1 ? 'room' : 'rooms'}
           </p>
         </div>
         <button
           type="button"
-          onClick={() => void loadUsers()}
+          onClick={() => void loadAdminData()}
           className="inline-flex h-10 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1A202E]"
         >
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
@@ -393,6 +433,125 @@ export function AdminPanel({
           </div>
         </section>
       </div>
+
+      {/* Rooms & All-Time History Management */}
+      <section
+        aria-labelledby="admin-rooms-heading"
+        className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-[#242C3D] dark:bg-[#131822]"
+      >
+        <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h2
+              id="admin-rooms-heading"
+              className="flex items-center gap-2 font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+            >
+              <History className="h-4 w-4 text-orange-500" aria-hidden="true" />
+              Rooms &amp; All-Time History
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Only administrators can toggle permanent all-time song history per room. Milestone
+              songs (1st, 10th, 100th, ...) are always retained automatically.
+            </p>
+          </div>
+          <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+            {rooms.filter((r) => r.storeAllTimeHistory).length} of {rooms.length} recording
+          </span>
+        </div>
+
+        {rooms.length === 0 ? (
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            No listening rooms have been created yet.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[600px] text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-[#1E2636] dark:text-slate-400">
+                  <th className="pb-3 pr-4">Room</th>
+                  <th className="pb-3 pr-4">Host</th>
+                  <th className="pb-3 pr-4">Live</th>
+                  <th className="pb-3 pr-4">Songs played</th>
+                  <th className="pb-3 pr-4">Archived</th>
+                  <th className="pb-3 text-right">All-Time History</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-[#1E2636]">
+                {rooms.map((room) => {
+                  const isUpdating = togglingRoomCode === room.code;
+                  return (
+                    <tr key={room.id} className="align-middle">
+                      <td className="py-3.5 pr-4">
+                        <button
+                          type="button"
+                          onClick={() => onJumpToRoom(room.code)}
+                          className="text-left font-medium text-slate-900 hover:text-orange-600 dark:text-slate-100 dark:hover:text-orange-400"
+                        >
+                          {room.name}
+                        </button>
+                        <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                          {room.code}
+                          {room.hasPassword ? ' · Private' : ''}
+                        </div>
+                      </td>
+                      <td className="py-3.5 pr-4 text-xs text-slate-600 dark:text-slate-300">
+                        {room.hostUsername}
+                      </td>
+                      <td className="py-3.5 pr-4 text-xs tabular-nums">
+                        {room.onlineCount > 0 ? (
+                          <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                            {room.onlineCount} online
+                          </span>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">Idle</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 pr-4 font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
+                        {room.totalSongsPlayed.toLocaleString()}
+                      </td>
+                      <td className="py-3.5 pr-4 font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
+                        {room.archivedHistoryCount.toLocaleString()}
+                      </td>
+                      <td className="py-3.5 text-right">
+                        <div className="inline-flex items-center justify-end gap-2.5">
+                          <span
+                            className={`text-xs font-medium ${
+                              room.storeAllTimeHistory
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {room.storeAllTimeHistory ? 'Recording' : 'Off'}
+                          </span>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={room.storeAllTimeHistory}
+                            aria-label={`Toggle all-time history for ${room.name}`}
+                            data-testid={`admin-room-history-toggle-${room.code}`}
+                            disabled={isUpdating}
+                            onClick={() => void handleToggleAllTimeHistory(room)}
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 disabled:opacity-50 ${
+                              room.storeAllTimeHistory
+                                ? 'bg-orange-600'
+                                : 'bg-slate-300 dark:bg-[#2A3347]'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-sm transition-transform ${
+                                room.storeAllTimeHistory ? 'translate-x-6' : 'translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {/* Password Reset Dialog */}
       {resetTarget && (

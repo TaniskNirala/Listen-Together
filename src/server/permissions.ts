@@ -104,6 +104,13 @@ export function canManageRoom(ctx: PermissionContext): boolean {
 }
 
 /**
+ * Only administrators can toggle per-room all-time history archiving (room hosts cannot).
+ */
+export function canToggleRoomAllTimeHistory(globalRole: GlobalRole): boolean {
+  return globalRole === 'admin';
+}
+
+/**
  * Validates whether actor can change target's role in a room.
  */
 export function canChangeMemberRole(params: {

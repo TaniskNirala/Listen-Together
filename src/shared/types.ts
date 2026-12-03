@@ -247,6 +247,7 @@ export interface RoomFullState {
   hasPassword: boolean;
   hostUserId: number;
   controlMode: ControlMode;
+  storeAllTimeHistory: boolean;
   myRole: RoomRole;
   playback: RoomPlaybackState;
   autoplay: AutoplayConfig;
@@ -268,6 +269,20 @@ export interface RoomSummary {
   isPlaying: boolean;
   createdAt: string;
   canAddToQueue?: boolean;
+  storeAllTimeHistory?: boolean;
+}
+
+export interface AdminRoomRecord {
+  id: number;
+  code: string;
+  name: string;
+  hasPassword: boolean;
+  hostUsername: string;
+  onlineCount: number;
+  storeAllTimeHistory: boolean;
+  totalSongsPlayed: number;
+  archivedHistoryCount: number;
+  createdAt: string;
 }
 
 export interface ReactionEvent {
@@ -371,8 +386,75 @@ export interface ListeningStatsResponse {
   topSongs: TopSongStat[];
   topArtists: TopArtistStat[];
   topRooms: TopRoomStat[];
-  availableRooms: Array<{ code: string; name: string }>;
+  availableRooms: Array<{
+    code: string;
+    name: string;
+    storeAllTimeHistory: boolean;
+    totalSongsPlayed: number;
+  }>;
   generatedAt: string;
+}
+
+export type MilestoneScope = 'user' | 'room';
+
+export interface SongMilestoneRecord {
+  id: number;
+  scopeType: MilestoneScope;
+  milestoneNumber: number;
+  youtubeId: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  thumbnailUrl: string;
+  addedByUsername: string;
+  roomCode: string | null;
+  roomName: string | null;
+  reachedAt: string;
+}
+
+export interface MilestonesResponse {
+  userTotalSongsPlayed: number;
+  userMilestones: SongMilestoneRecord[];
+  selectedRoomCode: string | null;
+  selectedRoomName: string | null;
+  selectedRoomTotalSongsPlayed: number;
+  selectedRoomStoreAllTimeHistory: boolean;
+  roomMilestones: SongMilestoneRecord[];
+  availableRooms: Array<{
+    code: string;
+    name: string;
+    storeAllTimeHistory: boolean;
+    totalSongsPlayed: number;
+  }>;
+}
+
+export interface RoomAllTimeHistoryEntry {
+  id: number;
+  playNumber: number;
+  youtubeId: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  thumbnailUrl: string;
+  source: TrackSource;
+  sourceUrl: string;
+  addedByUserId: number | null;
+  addedByUsername: string;
+  playedAt: string;
+  isMilestone: boolean;
+}
+
+export interface RoomAllTimeHistoryResponse {
+  roomCode: string;
+  roomName: string;
+  storeAllTimeHistory: boolean;
+  totalSongsPlayed: number;
+  totalArchived: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  query: string;
+  items: RoomAllTimeHistoryEntry[];
 }
 
 export interface NicknameEntry {

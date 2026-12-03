@@ -11,8 +11,14 @@ import {
   type UserRow,
 } from '../auth';
 import { roomManager } from '../roomManager';
+import { canToggleRoomAllTimeHistory } from '../permissions';
 import { destroyUserSessions } from '../sessionStore';
-import { disconnectUserSockets, syncUserRenameAcrossSockets } from '../socket';
+import {
+  broadcastRoomAllTimeHistory,
+  broadcastRoomToast,
+  disconnectUserSockets,
+  syncUserRenameAcrossSockets,
+} from '../socket';
 import { logger } from '../logger';
 import type { AdminUserRecord } from '../../shared/types';
 
@@ -39,6 +45,10 @@ const resetPasswordSchema = z.object({
 
 const disableSchema = z.object({
   disabled: z.boolean(),
+});
+
+const toggleAllTimeHistorySchema = z.object({
+  enabled: z.boolean(),
 });
 
 router.get('/users', async (_req, res) => {
@@ -269,6 +279,71 @@ router.delete('/users/:id', async (req: AuthedRequest, res) => {
       message: err instanceof Error ? err.message : String(err),
     });
     res.status(500).json({ error: 'Failed to delete user.' });
+  }
+});
+
+router.get('/rooms', async (_req, res) => {
+  try {
+    const rooms = await roomManager.listRoomsForAdmin();
+    res.json({ rooms });
+  } catch (err) {
+    logger.error('admin_list_rooms_error', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Failed to load rooms.' });
+  }
+});
+
+router.patch('/rooms/:code/all-time-history', async (req: AuthedRequest, res) => {
+  try {
+    if (!canToggleRoomAllTimeHistory(req.user!.role)) {
+      res.status(403).json({ error: 'Only administrators can toggle all-time history for a room.' });
+      return;
+    }
+
+    const code = typeof req.params.code === 'string' ? req.params.code.trim().toUpperCase() : '';
+    if (!/^[A-Z0-9_-]{3,16}$/.test(code)) {
+      res.status(400).json({ error: 'Invalid room code.' });
+      return;
+    }
+
+    const parsed = toggleAllTimeHistorySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid all-time history toggle value.' });
+      return;
+    }
+
+    const room = await roomManager.setStoreAllTimeHistory(code, parsed.data.enabled);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    broadcastRoomAllTimeHistory(room);
+    broadcastRoomToast(
+      room.code,
+      room.storeAllTimeHistory
+        ? 'All-time song history recording enabled by an administrator.'
+        : 'All-time song history recording paused by an administrator.',
+      'info'
+    );
+
+    logger.info('admin_toggled_room_all_time_history', {
+      actor: req.user?.username,
+      roomCode: room.code,
+      enabled: room.storeAllTimeHistory,
+    });
+
+    res.json({
+      ok: true,
+      roomCode: room.code,
+      storeAllTimeHistory: room.storeAllTimeHistory,
+    });
+  } catch (err) {
+    logger.error('admin_toggle_room_all_time_history_error', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Failed to update room all-time history setting.' });
   }
 });
 

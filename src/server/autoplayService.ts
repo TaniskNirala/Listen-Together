@@ -3,10 +3,14 @@ import { searchYouTube } from './providers/youtube';
 import type { ResolvedTrackMetadata } from './providers/types';
 import { roomManager, type RoomRuntime } from './roomManager';
 import {
+  areSameSong,
   buildAutoplaySearchQueries,
   buildAutoplayTasteProfile,
+  extractSongIdentity,
+  normalizeArtistKey,
   rankAutoplayCandidates,
   type AutoplayQuerySource,
+  type SongIdentity,
 } from '../shared/autoplay';
 
 export interface AutoplayPickResult {
@@ -33,20 +37,82 @@ function toMetadata(candidate: TaggedCandidate): ResolvedTrackMetadata {
   return metadata;
 }
 
+function selectDiversePicksFromRanked(
+  ranked: ReadonlyArray<{ candidate: TaggedCandidate; score: number }>,
+  needed: number,
+  alreadySelected: AutoplayPickResult[]
+): AutoplayPickResult[] {
+  if (needed <= 0 || ranked.length === 0) return [];
+  const chosen: AutoplayPickResult[] = [];
+  const usedIds = new Set<string>(alreadySelected.map((p) => p.metadata.youtubeId));
+  const usedIdentities: SongIdentity[] = alreadySelected.map((p) =>
+    extractSongIdentity(p.metadata)
+  );
+  const usedArtistKeys = new Set<string>(
+    alreadySelected
+      .map((p) => normalizeArtistKey(p.metadata.artist))
+      .filter(Boolean)
+  );
+
+  const isDuplicateSong = (cand: TaggedCandidate, identity: SongIdentity): boolean => {
+    if (usedIds.has(cand.youtubeId)) return true;
+    for (const prevIdentity of usedIdentities) {
+      if (areSameSong(identity, prevIdentity)) return true;
+    }
+    return false;
+  };
+
+  // Pass 1: strictly distinct artists across the picked batch
+  for (const item of ranked) {
+    if (chosen.length >= needed) break;
+    const cand = item.candidate;
+    const identity = extractSongIdentity(cand);
+    if (isDuplicateSong(cand, identity)) continue;
+    const artistKey = normalizeArtistKey(cand.artist);
+    if (artistKey && usedArtistKeys.has(artistKey)) continue;
+    usedIds.add(cand.youtubeId);
+    usedIdentities.push(identity);
+    if (artistKey) usedArtistKeys.add(artistKey);
+    chosen.push({
+      metadata: toMetadata(cand),
+      reason: cand.reason || 'Autoplay pick',
+    });
+  }
+
+  // Pass 2: if pool didn't have enough distinct artists, fill remaining slots with non-duplicate songs
+  if (chosen.length < needed) {
+    for (const item of ranked) {
+      if (chosen.length >= needed) break;
+      const cand = item.candidate;
+      const identity = extractSongIdentity(cand);
+      if (isDuplicateSong(cand, identity)) continue;
+      usedIds.add(cand.youtubeId);
+      usedIdentities.push(identity);
+      chosen.push({
+        metadata: toMetadata(cand),
+        reason: cand.reason || 'Autoplay pick',
+      });
+    }
+  }
+
+  return chosen;
+}
+
 /**
- * Selects the next Autoplay track for a room by reading its play history
- * and the individual song likes of room members, pooling results across
- * multiple diverse queries, respecting customization (mode, moodHint,
- * duration, repeats), and adapting away from dislikes & artist loops.
+ * Selects up to `count` diverse upcoming Autoplay tracks for a room in a single
+ * pooled search pass, ensuring distinct artists and zero duplicate songs while
+ * respecting mode, moodHint, likes, dislikes, and duration/repeat filters.
  */
-export async function pickAutoplayTrackForRoom(
+export async function pickAutoplayTracksForRoom(
   room: RoomRuntime,
+  count: number,
   options?: {
     extraExcludedYoutubeIds?: string[];
     extraExcludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
     avoidArtists?: string[];
   }
-): Promise<AutoplayPickResult | null> {
+): Promise<AutoplayPickResult[]> {
+  const targetCount = Math.max(1, Math.min(5, Math.floor(count)));
   const memberLikes = await roomManager.getOnlineMemberLikesForAutoplay(room);
   const profile = buildAutoplayTasteProfile(
     room.history,
@@ -58,6 +124,12 @@ export async function pickAutoplayTrackForRoom(
   for (const id of options?.extraExcludedYoutubeIds || []) {
     if (id) profile.dislikedVideoIds.add(id);
   }
+
+  // Also avoid repeating artists already queued as Autoplay lookahead tracks
+  const queuedAutoplayArtists = room.playback.queue
+    .filter((t) => t.autoplay)
+    .map((t) => t.artist);
+  const avoidArtistKeys = [...(options?.avoidArtists || []), ...queuedAutoplayArtists];
 
   const rotation = room.autoplayRotationIndex;
   room.autoplayRotationIndex = (room.autoplayRotationIndex + 1) % 1000;
@@ -109,6 +181,7 @@ export async function pickAutoplayTrackForRoom(
     }
   }
 
+  const picked: AutoplayPickResult[] = [];
   const primaryPool = Array.from(mergedById.values());
   if (primaryPool.length > 0) {
     const ranked = rankAutoplayCandidates(primaryPool, {
@@ -118,29 +191,27 @@ export async function pickAutoplayTrackForRoom(
       queue: room.playback.queue,
       history: room.history,
       extraExcludedTracks: options?.extraExcludedTracks,
-      avoidArtistKeys: options?.avoidArtists,
+      avoidArtistKeys,
       jitterSeed: Date.now() ^ rotation,
     });
 
-    if (ranked.length > 0) {
-      const top = ranked[0];
+    const batch = selectDiversePicksFromRanked(ranked, targetCount, picked);
+    picked.push(...batch);
+    if (picked.length > 0) {
       logger.info('autoplay_track_selected', {
         roomCode: room.code,
         mode: room.autoplay.mode,
         moodHint: room.autoplay.moodHint || null,
-        sourceTag: top.candidate.sourceTag,
-        query: top.candidate.query,
         poolSize: primaryPool.length,
-        youtubeId: top.candidate.youtubeId,
-        title: top.candidate.title,
-        artist: top.candidate.artist,
-        score: Math.round(top.score * 10) / 10,
+        pickedCount: picked.length,
+        topTitle: picked[0].metadata.title,
+        topArtist: picked[0].metadata.artist,
       });
-      return {
-        metadata: toMetadata(top.candidate),
-        reason: top.candidate.reason,
-      };
     }
+  }
+
+  if (picked.length >= targetCount) {
+    return picked.slice(0, targetCount);
   }
 
   // Fallback pass 1: broader song query matching mood if set
@@ -168,14 +239,12 @@ export async function pickAutoplayTrackForRoom(
       queue: room.playback.queue,
       history: room.history,
       extraExcludedTracks: options?.extraExcludedTracks,
-      avoidArtistKeys: options?.avoidArtists,
+      avoidArtistKeys,
       jitterSeed: Date.now(),
     });
-    if (strictFallback.length > 0) {
-      return {
-        metadata: toMetadata(strictFallback[0].candidate),
-        reason: strictFallback[0].candidate.reason,
-      };
+    picked.push(...selectDiversePicksFromRanked(strictFallback, targetCount - picked.length, picked));
+    if (picked.length >= targetCount) {
+      return picked.slice(0, targetCount);
     }
   } catch (err) {
     logger.warn('autoplay_fallback_failed', {
@@ -187,7 +256,7 @@ export async function pickAutoplayTrackForRoom(
   // Fallback pass 2: relax duration/mix limits while STILL strictly respecting dislikes,
   // duplicate songs, & blocked/avoided artists
   const fullPool = Array.from(mergedById.values());
-  if (fullPool.length > 0) {
+  if (fullPool.length > 0 && picked.length < targetCount) {
     const relaxed = rankAutoplayCandidates(fullPool, {
       profile,
       config: room.autoplay,
@@ -195,17 +264,28 @@ export async function pickAutoplayTrackForRoom(
       queue: room.playback.queue,
       history: room.history,
       extraExcludedTracks: options?.extraExcludedTracks,
-      avoidArtistKeys: options?.avoidArtists,
+      avoidArtistKeys,
       relaxDurationAndLiveFilters: true,
       jitterSeed: Date.now(),
     });
-    if (relaxed.length > 0) {
-      return {
-        metadata: toMetadata(relaxed[0].candidate),
-        reason: relaxed[0].candidate.reason || 'Autoplay pick',
-      };
-    }
+    picked.push(...selectDiversePicksFromRanked(relaxed, targetCount - picked.length, picked));
   }
 
-  return null;
+  return picked.slice(0, targetCount);
 }
+
+/**
+ * Selects a single next Autoplay track for a room.
+ */
+export async function pickAutoplayTrackForRoom(
+  room: RoomRuntime,
+  options?: {
+    extraExcludedYoutubeIds?: string[];
+    extraExcludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
+    avoidArtists?: string[];
+  }
+): Promise<AutoplayPickResult | null> {
+  const picks = await pickAutoplayTracksForRoom(room, 1, options);
+  return picks[0] ?? null;
+}
+

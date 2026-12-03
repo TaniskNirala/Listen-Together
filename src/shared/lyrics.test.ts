@@ -4,6 +4,7 @@ import {
   applyTranslatedLinesToPayload,
   buildLyricsSearchCandidates,
   buildTranslationBatches,
+  detectLyricsLanguageHint,
   detectLyricsScriptLanguage,
   findActiveLyricLineIndex,
   getLyricsLanguageLabel,
@@ -12,6 +13,7 @@ import {
   parsePlainLyrics,
   parseSyncedLrc,
   sanitizeChatLyricTag,
+  transliterateDevanagariToHinglish,
 } from './lyrics';
 import type { LyricsPayload } from './types';
 
@@ -111,10 +113,12 @@ test('sanitizeChatLyricTag bounds lines, strips control chars, and rejects inval
 
 test('parseLyricsLanguage and detectLyricsScriptLanguage validate codes and identify non-Latin scripts', () => {
   assert.equal(parseLyricsLanguage('hi'), 'hi');
+  assert.equal(parseLyricsLanguage('hinglish'), 'hinglish');
   assert.equal(parseLyricsLanguage('ES'), 'es');
-  assert.equal(parseLyricsLanguage('invalid-lang'), 'original');
-  assert.equal(parseLyricsLanguage(null), 'original');
+  assert.equal(parseLyricsLanguage('invalid-lang'), 'auto');
+  assert.equal(parseLyricsLanguage(null), 'auto');
   assert.equal(getLyricsLanguageLabel('hi'), 'Hindi');
+  assert.equal(getLyricsLanguageLabel('hinglish'), 'Hinglish');
 
   assert.equal(
     detectLyricsScriptLanguage([{ timeSec: 1, text: 'मैं रोशनी से अंधा हो गया हूँ' }]),
@@ -191,4 +195,60 @@ test('applyTranslatedLinesToPayload preserves synced timestamps, verse grouping,
     translated.verses[0].text,
     'मैं रोशनी से अंधा हो गया हूँ\nजब तक तुम्हारा स्पर्श न महसूस करूँ सो नहीं सकता'
   );
+});
+
+test('transliterateDevanagariToHinglish converts Hindi lyrics to natural Hinglish preserving English words', () => {
+  assert.equal(transliterateDevanagariToHinglish('इश्क़ वाला love'), 'Ishq wala love');
+  const line = transliterateDevanagariToHinglish(
+    'हुआ जो दर्द भी तो हमको आज कुछ ज़्यादा हुआ'
+  );
+  assert.ok(line.toLowerCase().includes('hua'));
+  assert.ok(line.toLowerCase().includes('dard'));
+  assert.ok(line.toLowerCase().includes('hamko'));
+  assert.ok(line.toLowerCase().includes('zyada'));
+  assert.equal(/[\u0900-\u097F]/.test(line), false);
+});
+
+test('detectLyricsLanguageHint distinguishes English, Hindi, Hinglish, and other languages', () => {
+  assert.equal(
+    detectLyricsLanguageHint([
+      { timeSec: 1, text: 'Never gonna give you up' },
+      { timeSec: 4, text: 'Never gonna let you down and desert you' },
+    ]),
+    'en'
+  );
+  assert.equal(
+    detectLyricsLanguageHint([{ timeSec: 1, text: 'इश्क़ वाला love हुआ जो दर्द भी तो हमको' }]),
+    'hi'
+  );
+  assert.equal(
+    detectLyricsLanguageHint([
+      { timeSec: 1, text: 'Tera mera pyaar hai dil mein tu hi hai' },
+      { timeSec: 4, text: 'Kya hua hai nahi pata mujhe aaj' },
+    ]),
+    'hinglish'
+  );
+  assert.equal(
+    detectLyricsLanguageHint([{ timeSec: 1, text: '밤하늘의 별처럼 빛나고 있어' }]),
+    'ko'
+  );
+  assert.equal(
+    detectLyricsLanguageHint([
+      { timeSec: 1, text: 'Despacito quiero respirar tu cuello contigo amor' },
+      { timeSec: 4, text: 'Cuando estoy contigo en la noche para siempre' },
+    ]),
+    'other_latin'
+  );
+});
+
+test('buildTranslationBatches enforces UTF-8 byte limits for Devanagari text', () => {
+  const hindiLines = Array.from({ length: 10 }, (_, i) => ({
+    timeSec: i * 5,
+    text: `हुआ जो दर्द भी तो हमको आज कुछ ज़्यादा हुआ ${i}`,
+  }));
+  const batches = buildTranslationBatches(hindiLines, 350);
+  assert.ok(batches.length >= 3);
+  for (const batch of batches) {
+    assert.ok(Buffer.byteLength(batch.join('\n'), 'utf8') <= 350);
+  }
 });

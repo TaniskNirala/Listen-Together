@@ -14,6 +14,7 @@ interface TopBarProps {
   onToggleTheme: () => void;
   onNavigate: (view: AppView) => void;
   onUpdateStatus: (patch: Partial<UserStatusPreference>) => void;
+  onOpenNicknames: () => void;
   onOpenRename: () => void;
   onSignOut: () => void;
 }
@@ -27,6 +28,7 @@ export function TopBar({
   onToggleTheme,
   onNavigate,
   onUpdateStatus,
+  onOpenNicknames,
   onOpenRename,
   onSignOut,
 }: TopBarProps) {
@@ -120,6 +122,7 @@ export function TopBar({
                 user={user}
                 status={myStatus}
                 onUpdateStatus={onUpdateStatus}
+                onOpenNicknames={onOpenNicknames}
                 onOpenRename={onOpenRename}
               />
 

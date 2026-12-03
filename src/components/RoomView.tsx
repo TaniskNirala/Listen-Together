@@ -24,6 +24,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
 import {
   getPlayerViewModeSummary,
@@ -54,6 +55,7 @@ import { InviteRoomModal } from './InviteRoomModal';
 import { ListenersPanel } from './ListenersPanel';
 import { QueuePanel } from './QueuePanel';
 import { ReactionPicker } from './ReactionPicker';
+import { SendToRoomModal } from './SendToRoomModal';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 
 const DESKTOP_REACTION_LANES = [
@@ -166,6 +168,7 @@ export function RoomView({
   onToggleNotificationSound,
   onNotify,
 }: RoomViewProps) {
+  const { resolveName } = useNicknames();
   const [sideTab, setSideTab] = useState<SideTab>('queue');
   const [mobileTab, setMobileTab] = useState<MobileTab>('player');
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
@@ -174,6 +177,10 @@ export function RoomView({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAutoplayModal, setShowAutoplayModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [sendToRoomTrack, setSendToRoomTrack] = useState<Pick<
+    Track,
+    'youtubeId' | 'title' | 'artist' | 'durationSec' | 'thumbnailUrl'
+  > | null>(null);
   const [pendingLyricTag, setPendingLyricTag] = useState<ChatLyricTag | null>(null);
   const lastSentPresenceRef = useRef<string | null>(null);
   const onPresenceChangeRef = useRef(onPresenceChange);
@@ -590,12 +597,22 @@ export function RoomView({
                       ? 'Autoplay is picking from your history'
                       : 'Add a link or search YouTube'}
                   </span>
-                  {currentTrack && !currentTrack.autoplay && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>Queued by {currentTrack.addedByUsername}</span>
-                    </>
-                  )}
+                  {currentTrack && !currentTrack.autoplay && (() => {
+                    const queuedBy = resolveName(
+                      currentTrack.addedByUserId,
+                      currentTrack.addedByUsername
+                    );
+                    return (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          title={queuedBy.isCustom ? `@${currentTrack.addedByUsername}` : undefined}
+                        >
+                          Queued by {queuedBy.displayName}
+                        </span>
+                      </>
+                    );
+                  })()}
                   {currentTrack?.autoplay && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -968,6 +985,9 @@ export function RoomView({
           <div className="min-h-0 flex-1">
             {(mobileTab === 'queue' || (mobileTab === 'player' && sideTab === 'queue')) && (
               <QueuePanel
+                currentTrack={currentTrack}
+                isPlaying={room.playback.isPlaying}
+                autoPausedReason={room.playback.autoPausedReason ?? null}
                 queue={room.playback.queue}
                 history={room.history}
                 likes={room.likes || []}
@@ -986,6 +1006,7 @@ export function RoomView({
                 onRemoveHistoryItem={onRemoveHistoryItem}
                 onClearHistory={onClearHistory}
                 onToggleLikeTrack={onToggleLikeTrack}
+                onSendToOtherRoom={(track) => setSendToRoomTrack(track)}
               />
             )}
             {(mobileTab === 'chat' || (mobileTab === 'player' && sideTab === 'chat')) && (
@@ -1096,8 +1117,19 @@ export function RoomView({
       {showAddModal && (
         <AddMusicModal
           roomCode={room.code}
+          roomName={room.name}
           importProgress={importProgress}
           onClose={() => setShowAddModal(false)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Send Track to Another Room Modal */}
+      {sendToRoomTrack && (
+        <SendToRoomModal
+          currentRoomCode={room.code}
+          track={sendToRoomTrack}
+          onClose={() => setSendToRoomTrack(null)}
           onNotify={onNotify}
         />
       )}

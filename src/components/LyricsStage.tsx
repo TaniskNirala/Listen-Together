@@ -45,7 +45,7 @@ function readStoredLyricsLanguage(): LyricsLanguageCode {
   try {
     return parseLyricsLanguage(window.localStorage.getItem(LYRICS_LANGUAGE_STORAGE_KEY));
   } catch {
-    return 'original';
+    return 'auto';
   }
 }
 
@@ -195,9 +195,10 @@ export function LyricsStage({
   }, [autoScroll, activeVerseId]);
 
   const handleTagVerseClick = (verse: LyricVerse) => {
+    const activeLang = lyrics?.language || language;
     const verseLabel =
-      lyrics?.translated && language !== 'original'
-        ? `${verse.label} · ${getLyricsLanguageLabel(language)}`
+      lyrics?.translated && activeLang !== 'original' && activeLang !== 'auto'
+        ? `${verse.label} · ${getLyricsLanguageLabel(activeLang)}`
         : verse.label;
 
     onTagVerse({
@@ -278,7 +279,9 @@ export function LyricsStage({
                   value={opt.code}
                   className="bg-[#131822] text-slate-100"
                 >
-                  {opt.code === 'original' || opt.label === opt.nativeLabel
+                  {opt.code === 'auto'
+                    ? 'Auto (Eng / Hindi / Hinglish)'
+                    : opt.code === 'original' || opt.label === opt.nativeLabel
                     ? opt.label
                     : `${opt.label} (${opt.nativeLabel})`}
                 </option>
@@ -379,7 +382,7 @@ export function LyricsStage({
           <div className="flex h-full flex-col items-center justify-center gap-2.5 text-slate-400">
             <Loader2 className="h-5 w-5 animate-spin text-orange-400" aria-hidden="true" />
             <p className="text-xs">
-              {language === 'original'
+              {language === 'original' || language === 'auto'
                 ? 'Loading lyrics...'
                 : `Translating lyrics to ${getLyricsLanguageLabel(language)}...`}
             </p>
@@ -425,6 +428,56 @@ export function LyricsStage({
           </div>
         ) : (
           <div className="space-y-2.5 pb-2">
+            {lyrics.fallbackReason === 'hinglish_default' && (
+              <div
+                data-testid="lyrics-fallback-banner"
+                className="flex items-center justify-between gap-2 rounded-lg border border-orange-500/25 bg-orange-500/10 px-3 py-1.5 text-[11px] text-orange-200"
+              >
+                <span>English &amp; Hindi not available — showing Hinglish by default.</span>
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange('original')}
+                  className="shrink-0 font-semibold text-orange-300 underline-offset-2 hover:underline"
+                >
+                  Original
+                </button>
+              </div>
+            )}
+            {lyrics.fallbackReason === 'hinglish_fallback' && (
+              <div
+                data-testid="lyrics-fallback-banner"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+              >
+                <span>
+                  {getLyricsLanguageLabel(language)} translation temporarily unavailable — showing
+                  Hinglish.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                  className="shrink-0 font-semibold text-amber-300 underline-offset-2 hover:underline"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {lyrics.fallbackReason === 'translation_unavailable' && (
+              <div
+                data-testid="lyrics-fallback-banner"
+                className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+              >
+                <span>
+                  Could not translate to {getLyricsLanguageLabel(language)} right now.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                  className="shrink-0 font-semibold text-amber-300 underline-offset-2 hover:underline"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
             {lyrics.verses.map((verse, vIdx) => {
               const isVerseActive = activeVerseId === verse.id;
               const isJustTagged = justTaggedVerseId === verse.id;

@@ -2,23 +2,31 @@ import {
   applyTranslatedLinesToPayload,
   buildLyricsSearchCandidates,
   buildTranslationBatches,
+  containsDevanagari,
+  detectLyricsLanguageHint,
   detectLyricsScriptLanguage,
   groupLinesIntoVerses,
   parseLyricsLanguage,
   parsePlainLyrics,
   parseSyncedLrc,
+  transliterateDevanagariToHinglish,
 } from '../../shared/lyrics';
-import type { LyricsLanguageCode, LyricsPayload } from '../../shared/types';
+import type { LyricsFallbackReason, LyricsLanguageCode, LyricsPayload } from '../../shared/types';
 import { logger } from '../logger';
 import { getCachedLookup, setCachedLookup } from './cache';
 
 const LRCLIB_ORIGIN = 'https://lrclib.net';
+const MOZHI_ORIGIN = 'https://mozhi.aryak.me';
 const MYMEMORY_ORIGIN = 'https://api.mymemory.translated.net';
+const GOOGLE_GTX_ORIGIN = 'https://translate.googleapis.com';
 const LYRICS_FETCH_TIMEOUT_MS = 6000;
-const TRANSLATE_FETCH_TIMEOUT_MS = 6000;
+const TRANSLATE_FETCH_TIMEOUT_MS = 5500;
+const GOOGLE_FETCH_TIMEOUT_MS = 3500;
 const LYRICS_FOUND_TTL_SEC = 60 * 60 * 24 * 7; // 7 days
 const LYRICS_MISS_TTL_SEC = 60 * 15; // 15 minutes
 const TRANSLATE_CONCURRENCY = 3;
+
+type DirectTranslateTarget = Exclude<LyricsLanguageCode, 'auto' | 'original' | 'hinglish'>;
 
 interface LrcLibRecord {
   id?: number;
@@ -31,15 +39,25 @@ interface LrcLibRecord {
 }
 
 interface MyMemoryResponse {
-  responseStatus?: number;
+  responseStatus?: number | string;
+  quotaFinished?: boolean;
   responseData?: {
     translatedText?: string;
     detectedLanguage?: string;
   };
 }
 
-function toMyMemoryLangCode(code: Exclude<LyricsLanguageCode, 'original'>): string {
-  if (code === 'zh') return 'zh-CN';
+interface MozhiResponse {
+  'translated-text'?: string;
+  detected?: string;
+  source_language?: string;
+}
+
+function toExternalLangCode(code: DirectTranslateTarget, provider: 'mymemory' | 'mozhi' | 'google'): string {
+  if (code === 'zh') {
+    if (provider === 'mozhi') return 'zh-Hans';
+    return 'zh-CN';
+  }
   return code;
 }
 
@@ -65,18 +83,68 @@ async function fetchLrcLibJson<T>(pathname: string, params: URLSearchParams): Pr
   }
 }
 
-async function fetchMyMemoryTranslation(
+async function fetchMozhiTranslation(
   text: string,
-  sourceLang: string,
-  targetLang: Exclude<LyricsLanguageCode, 'original'>
+  sourceLang: string | null,
+  targetLang: DirectTranslateTarget
 ): Promise<{ translatedText: string; detectedLanguage: string | null } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TRANSLATE_FETCH_TIMEOUT_MS);
   try {
     const params = new URLSearchParams({
-      q: text,
-      langpair: `${sourceLang}|${toMyMemoryLangCode(targetLang)}`,
+      engine: 'duckduckgo',
+      from: sourceLang || 'auto',
+      to: toExternalLangCode(targetLang, 'mozhi'),
+      text,
     });
+    const url = `${MOZHI_ORIGIN}/api/translate?${params.toString()}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'PulseRoom/1.0 (https://pulseroom.app)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as MozhiResponse;
+    const translated = data['translated-text'];
+    if (typeof translated !== 'string' || !translated.trim()) return null;
+    const detected =
+      typeof data.detected === 'string' && data.detected.trim()
+        ? data.detected.trim().toLowerCase()
+        : typeof data.source_language === 'string' &&
+          data.source_language.trim() &&
+          data.source_language !== 'auto'
+        ? data.source_language.trim().toLowerCase()
+        : null;
+    return { translatedText: translated, detectedLanguage: detected };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchMyMemoryTranslation(
+  text: string,
+  sourceLang: string | null,
+  targetLang: DirectTranslateTarget
+): Promise<{ translatedText: string; detectedLanguage: string | null } | null> {
+  if (Buffer.byteLength(text, 'utf8') > 470) {
+    return null;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TRANSLATE_FETCH_TIMEOUT_MS);
+  try {
+    const params = new URLSearchParams({
+      q: text,
+      langpair: `${sourceLang || 'autodetect'}|${toExternalLangCode(targetLang, 'mymemory')}`,
+    });
+    const contactEmail = process.env.MYMEMORY_EMAIL?.trim();
+    if (contactEmail) {
+      params.set('de', contactEmail);
+    }
     const url = `${MYMEMORY_ORIGIN}/get?${params.toString()}`;
     const res = await fetch(url, {
       method: 'GET',
@@ -88,10 +156,10 @@ async function fetchMyMemoryTranslation(
     });
     if (!res.ok) return null;
     const data = (await res.json()) as MyMemoryResponse;
-    if (data.responseStatus !== 200) return null;
+    if (Number(data.responseStatus) !== 200 || data.quotaFinished) return null;
     const translated = data.responseData?.translatedText;
     if (typeof translated !== 'string' || !translated.trim()) return null;
-    if (/MYMEMORY WARNING/i.test(translated)) return null;
+    if (/MYMEMORY WARNING|QUERY LENGTH LIMIT/i.test(translated)) return null;
     const detected =
       typeof data.responseData?.detectedLanguage === 'string' &&
       data.responseData.detectedLanguage.trim()
@@ -105,39 +173,105 @@ async function fetchMyMemoryTranslation(
   }
 }
 
-async function translateLyricsPayload(
+async function fetchGoogleGtxTranslation(
+  text: string,
+  sourceLang: string | null,
+  targetLang: DirectTranslateTarget
+): Promise<{ translatedText: string; detectedLanguage: string | null } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GOOGLE_FETCH_TIMEOUT_MS);
+  try {
+    const params = new URLSearchParams({
+      client: 'gtx',
+      sl: sourceLang || 'auto',
+      tl: toExternalLangCode(targetLang, 'google'),
+      dt: 't',
+      q: text,
+    });
+    const url = `${GOOGLE_GTX_ORIGIN}/translate_a/single?${params.toString()}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (compatible; PulseRoom/1.0)',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+    const chunks: string[] = [];
+    for (const seg of data[0]) {
+      if (Array.isArray(seg) && typeof seg[0] === 'string') {
+        chunks.push(seg[0]);
+      }
+    }
+    const translated = chunks.join('');
+    if (!translated.trim()) return null;
+    const detected =
+      typeof data[2] === 'string' && data[2].trim() ? data[2].trim().toLowerCase() : null;
+    return { translatedText: translated, detectedLanguage: detected };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function translateTextChunkWithCascade(
+  text: string,
+  sourceLang: string | null,
+  targetLang: DirectTranslateTarget,
+  expectedLines: number
+): Promise<{ lines: string[]; detectedLanguage: string | null } | null> {
+  const splitClean = (raw: string) =>
+    raw
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.trim());
+
+  const providers = [
+    () => fetchMozhiTranslation(text, sourceLang, targetLang),
+    () => fetchMyMemoryTranslation(text, sourceLang, targetLang),
+    () => fetchGoogleGtxTranslation(text, sourceLang, targetLang),
+  ];
+
+  let fallbackSingle: { lines: string[]; detectedLanguage: string | null } | null = null;
+
+  for (const callProvider of providers) {
+    const res = await callProvider();
+    if (!res) continue;
+    const lines = splitClean(res.translatedText);
+    if (lines.length === expectedLines) {
+      return { lines, detectedLanguage: res.detectedLanguage };
+    }
+    if (expectedLines === 1 && res.translatedText.trim()) {
+      return { lines: [res.translatedText.trim()], detectedLanguage: res.detectedLanguage };
+    }
+    if (!fallbackSingle && lines.length > 0) {
+      fallbackSingle = { lines, detectedLanguage: res.detectedLanguage };
+    }
+  }
+
+  return expectedLines === 1 ? fallbackSingle : null;
+}
+
+async function translateUniqueLinesToTarget(
   base: LyricsPayload,
-  targetLang: Exclude<LyricsLanguageCode, 'original'>,
-  baseCacheSuffix: string
-): Promise<LyricsPayload> {
-  if (!base.found || base.instrumental || base.lines.length === 0) {
-    return { ...base, language: targetLang, translated: false };
-  }
-
-  const trCacheKey = `lyrics:v2:tr:${baseCacheSuffix}:${targetLang}`;
-  const cachedTr = await getCachedLookup<LyricsPayload>(trCacheKey);
-  if (cachedTr) return cachedTr;
-
-  const scriptLang = detectLyricsScriptLanguage(base.lines);
-  if (scriptLang && scriptLang === targetLang) {
-    return {
-      ...base,
-      language: targetLang,
-      detectedLanguage: scriptLang,
-      translated: false,
-    };
-  }
-
-  const sourceLang = scriptLang || 'autodetect';
+  sourceLang: string | null,
+  targetLang: DirectTranslateTarget
+): Promise<{ translations: Map<string, string>; detectedLanguage: string | null }> {
+  // Size batches by UTF-8 bytes (420 bytes) so both Mozhi and MyMemory accept every batch cleanly
   const batches = buildTranslationBatches(base.lines, 420, 120);
+  const translations = new Map<string, string>();
+  let detectedLanguage: string | null = sourceLang;
+
   if (batches.length === 0) {
-    return { ...base, language: targetLang, translated: false };
+    return { translations, detectedLanguage };
   }
 
-  const translations = new Map<string, string>();
-  let detectedLanguage: string | null = scriptLang;
   let nextBatchIndex = 0;
-  let singleLineFallbackBudget = 10;
+  let singleLineFallbackBudget = 24;
 
   const worker = async () => {
     while (nextBatchIndex < batches.length) {
@@ -147,35 +281,34 @@ async function translateLyricsPayload(
       if (!batch || batch.length === 0) continue;
 
       const joined = batch.join('\n');
-      const res = await fetchMyMemoryTranslation(joined, sourceLang, targetLang);
-      if (!res) continue;
+      const res = await translateTextChunkWithCascade(joined, sourceLang, targetLang, batch.length);
 
-      if (!detectedLanguage && res.detectedLanguage) {
-        detectedLanguage = res.detectedLanguage;
-      }
-
-      const splitLines = res.translatedText
-        .replace(/\r\n?/g, '\n')
-        .split('\n')
-        .map((line) => line.trim());
-
-      if (splitLines.length === batch.length) {
+      if (res && res.lines.length === batch.length) {
+        if (!detectedLanguage && res.detectedLanguage) {
+          detectedLanguage = res.detectedLanguage;
+        }
         for (let i = 0; i < batch.length; i++) {
-          if (splitLines[i]) {
-            translations.set(batch[i], splitLines[i]);
+          if (res.lines[i]) {
+            translations.set(batch[i], res.lines[i]);
           }
         }
-      } else if (batch.length === 1 && res.translatedText.trim()) {
-        translations.set(batch[0], res.translatedText.trim());
       } else if (singleLineFallbackBudget > 0) {
         // Line count shifted inside a multi-line batch: translate lines individually within budget
         // so synced timestamps never drift out of alignment.
         for (const originalLine of batch) {
           if (singleLineFallbackBudget <= 0) break;
           singleLineFallbackBudget -= 1;
-          const singleRes = await fetchMyMemoryTranslation(originalLine, sourceLang, targetLang);
-          if (singleRes?.translatedText.trim()) {
-            translations.set(originalLine, singleRes.translatedText.trim());
+          const singleRes = await translateTextChunkWithCascade(
+            originalLine,
+            sourceLang,
+            targetLang,
+            1
+          );
+          if (singleRes?.lines[0]) {
+            if (!detectedLanguage && singleRes.detectedLanguage) {
+              detectedLanguage = singleRes.detectedLanguage;
+            }
+            translations.set(originalLine, singleRes.lines[0]);
           }
         }
       }
@@ -188,24 +321,265 @@ async function translateLyricsPayload(
   );
   await Promise.all(workers);
 
-  const translatedPayload = applyTranslatedLinesToPayload(
+  return { translations, detectedLanguage };
+}
+
+function buildHinglishFromDevanagariPayload(
+  base: LyricsPayload,
+  requestedLanguage: LyricsLanguageCode,
+  detectedLanguage: string | null,
+  fallbackReason: LyricsFallbackReason | null
+): LyricsPayload {
+  const translations = new Map<string, string>();
+  for (const line of base.lines) {
+    const orig = (line.text || '').trim();
+    if (!orig || translations.has(orig)) continue;
+    if (containsDevanagari(orig)) {
+      translations.set(orig, transliterateDevanagariToHinglish(orig));
+    }
+  }
+  const payload = applyTranslatedLinesToPayload(
     base,
     translations,
-    targetLang,
-    detectedLanguage
+    'hinglish',
+    detectedLanguage || 'hi'
   );
+  return {
+    ...payload,
+    requestedLanguage,
+    fallbackReason,
+  };
+}
 
-  if (translatedPayload.translated || (detectedLanguage && detectedLanguage.startsWith(targetLang))) {
+async function translateLyricsToHinglish(
+  base: LyricsPayload,
+  baseCacheSuffix: string,
+  requestedLanguage: LyricsLanguageCode,
+  fallbackReason: LyricsFallbackReason | null
+): Promise<LyricsPayload> {
+  const trCacheKey = `lyrics:v3:tr:${baseCacheSuffix}:hinglish`;
+  const cachedTr = await getCachedLookup<LyricsPayload>(trCacheKey);
+  if (cachedTr) {
+    return {
+      ...cachedTr,
+      requestedLanguage,
+      fallbackReason,
+    };
+  }
+
+  const langHint = detectLyricsLanguageHint(base.lines);
+  const hasDevanagari = base.lines.some((l) => containsDevanagari(l.text));
+
+  // Case 1: Original lyrics are Devanagari Hindi -> instant, 100% reliable phonetic Hinglish!
+  if (hasDevanagari) {
+    const payload = buildHinglishFromDevanagariPayload(
+      base,
+      requestedLanguage,
+      langHint || 'hi',
+      fallbackReason
+    );
     try {
-      await setCachedLookup(trCacheKey, 'mymemory', translatedPayload, LYRICS_FOUND_TTL_SEC);
+      await setCachedLookup(trCacheKey, 'hinglish-local', payload, LYRICS_FOUND_TTL_SEC);
     } catch (err) {
       logger.warn('lyrics_translation_cache_write_failed', {
         message: err instanceof Error ? err.message : String(err),
       });
     }
+    return payload;
   }
 
-  return translatedPayload;
+  // Case 2: Original lyrics are already Romanized Hinglish
+  if (langHint === 'hinglish') {
+    return {
+      ...base,
+      language: 'hinglish',
+      requestedLanguage,
+      detectedLanguage: 'hinglish',
+      translated: false,
+      fallbackReason,
+    };
+  }
+
+  // Case 3: Another language (English, Korean, Japanese, Spanish, Punjabi, etc.) -> translate to Hindi then Romanize to Hinglish
+  const scriptLang = detectLyricsScriptLanguage(base.lines);
+  const { translations: hiTranslations, detectedLanguage } = await translateUniqueLinesToTarget(
+    base,
+    scriptLang,
+    'hi'
+  );
+
+  const hinglishMap = new Map<string, string>();
+  for (const [orig, hiLine] of hiTranslations.entries()) {
+    const roman = containsDevanagari(hiLine) ? transliterateDevanagariToHinglish(hiLine) : hiLine;
+    if (roman.trim()) {
+      hinglishMap.set(orig, roman.trim());
+    }
+  }
+
+  const translatedPayload = applyTranslatedLinesToPayload(
+    base,
+    hinglishMap,
+    'hinglish',
+    detectedLanguage || langHint
+  );
+
+  if (translatedPayload.translated) {
+    try {
+      await setCachedLookup(trCacheKey, 'hinglish-cascade', translatedPayload, LYRICS_FOUND_TTL_SEC);
+    } catch (err) {
+      logger.warn('lyrics_translation_cache_write_failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return {
+      ...translatedPayload,
+      requestedLanguage,
+      fallbackReason,
+    };
+  }
+
+  return {
+    ...translatedPayload,
+    requestedLanguage,
+    fallbackReason: 'translation_unavailable',
+  };
+}
+
+async function translateLyricsPayload(
+  base: LyricsPayload,
+  requestedLang: Exclude<LyricsLanguageCode, 'original'>,
+  baseCacheSuffix: string
+): Promise<LyricsPayload> {
+  if (!base.found || base.instrumental || base.lines.length === 0) {
+    return {
+      ...base,
+      language: requestedLang,
+      requestedLanguage: requestedLang,
+      translated: false,
+      fallbackReason: null,
+    };
+  }
+
+  const langHint = detectLyricsLanguageHint(base.lines);
+  const scriptLang = detectLyricsScriptLanguage(base.lines);
+
+  // Smart Auto default: use English or Hindi when already natively available;
+  // otherwise default automatically to Hinglish!
+  if (requestedLang === 'auto') {
+    if (langHint === 'en' || langHint === 'hi') {
+      return {
+        ...base,
+        language: langHint,
+        requestedLanguage: 'auto',
+        detectedLanguage: langHint,
+        translated: false,
+        fallbackReason: null,
+      };
+    }
+    if (langHint === 'hinglish') {
+      return {
+        ...base,
+        language: 'hinglish',
+        requestedLanguage: 'auto',
+        detectedLanguage: 'hinglish',
+        translated: false,
+        fallbackReason: null,
+      };
+    }
+    return translateLyricsToHinglish(base, baseCacheSuffix, 'auto', 'hinglish_default');
+  }
+
+  if (requestedLang === 'hinglish') {
+    return translateLyricsToHinglish(base, baseCacheSuffix, 'hinglish', null);
+  }
+
+  const targetLang: DirectTranslateTarget = requestedLang;
+  const trCacheKey = `lyrics:v3:tr:${baseCacheSuffix}:${targetLang}`;
+  const cachedTr = await getCachedLookup<LyricsPayload>(trCacheKey);
+  if (cachedTr) {
+    return {
+      ...cachedTr,
+      requestedLanguage: requestedLang,
+    };
+  }
+
+  // Skip redundant self-translation when script/hint already matches target
+  if (scriptLang && scriptLang === targetLang) {
+    return {
+      ...base,
+      language: targetLang,
+      requestedLanguage: requestedLang,
+      detectedLanguage: scriptLang,
+      translated: false,
+      fallbackReason: null,
+    };
+  }
+  if (targetLang === 'en' && langHint === 'en') {
+    return {
+      ...base,
+      language: 'en',
+      requestedLanguage: requestedLang,
+      detectedLanguage: 'en',
+      translated: false,
+      fallbackReason: null,
+    };
+  }
+
+  const { translations, detectedLanguage } = await translateUniqueLinesToTarget(
+    base,
+    scriptLang,
+    targetLang
+  );
+
+  const translatedPayload = applyTranslatedLinesToPayload(
+    base,
+    translations,
+    targetLang,
+    detectedLanguage || langHint
+  );
+
+  if (translatedPayload.translated) {
+    try {
+      await setCachedLookup(trCacheKey, 'cascade', translatedPayload, LYRICS_FOUND_TTL_SEC);
+    } catch (err) {
+      logger.warn('lyrics_translation_cache_write_failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return {
+      ...translatedPayload,
+      requestedLanguage: requestedLang,
+      fallbackReason: null,
+    };
+  }
+
+  if (detectedLanguage && detectedLanguage.startsWith(targetLang)) {
+    return {
+      ...translatedPayload,
+      requestedLanguage: requestedLang,
+      fallbackReason: null,
+    };
+  }
+
+  // If English or Hindi translation was unavailable and the track has Devanagari lyrics,
+  // automatically fall back to readable Hinglish instead of showing untranslated failure.
+  if (
+    (targetLang === 'en' || targetLang === 'hi') &&
+    base.lines.some((l) => containsDevanagari(l.text))
+  ) {
+    return buildHinglishFromDevanagariPayload(
+      base,
+      requestedLang,
+      detectedLanguage || 'hi',
+      'hinglish_fallback'
+    );
+  }
+
+  return {
+    ...translatedPayload,
+    requestedLanguage: requestedLang,
+    fallbackReason: 'translation_unavailable',
+  };
 }
 
 function buildPayloadFromRecord(

@@ -11,6 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import {
   canDeleteChatMessage,
   canEditChatMessage,
@@ -61,6 +62,7 @@ export function ChatPanel({
   onDeleteMessage,
   onSendReaction,
 }: ChatPanelProps) {
+  const { resolveName } = useNicknames();
   const [draft, setDraft] = useState('');
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
@@ -251,7 +253,7 @@ export function ChatPanel({
                 <span className="text-slate-600 dark:text-slate-300">
                   {inChatListeners
                     .slice(0, 3)
-                    .map((u) => u.username)
+                    .map((u) => resolveName(u.userId, u.username).displayName)
                     .join(', ')}
                   {inChatListeners.length > 3 ? ` +${inChatListeners.length - 3}` : ''}
                 </span>
@@ -275,7 +277,9 @@ export function ChatPanel({
           {backgroundListeners.length > 0 && (
             <span
               className="inline-flex items-center gap-1 text-slate-400 dark:text-slate-500"
-              title={backgroundListeners.map((u) => `${u.username} (background tab)`).join(', ')}
+              title={backgroundListeners
+                .map((u) => `${resolveName(u.userId, u.username).displayName} (background tab)`)
+                .join(', ')}
             >
               <span className="h-1.5 w-1.5 rounded-full bg-slate-400 dark:bg-slate-600" aria-hidden="true" />
               {backgroundListeners.length} away
@@ -322,11 +326,21 @@ export function ChatPanel({
             });
             const isHighlighted = highlightedId === msg.id;
             const liveReplyTarget = msg.replyTo ? messagesById.get(msg.replyTo.id) : undefined;
-            const replyUsername = liveReplyTarget?.username || msg.replyTo?.username || '';
+            const rawReplyUsername = liveReplyTarget?.username || msg.replyTo?.username || '';
+            const replyTargetUserId =
+              liveReplyTarget?.userId ??
+              listenerByName.get(rawReplyUsername.toLowerCase())?.userId ??
+              null;
+            const replyResolved = resolveName(replyTargetUserId, rawReplyUsername);
+            const replyUsername = replyResolved.displayName;
             const replySnippet = msg.replyTo?.body || '';
             const senderListener =
               (msg.userId !== null ? listenerById.get(msg.userId) : undefined) ||
               listenerByName.get(msg.username.toLowerCase());
+            const senderResolved = resolveName(
+              msg.userId ?? senderListener?.userId ?? null,
+              msg.username
+            );
             const statusDotClass = !senderListener
               ? null
               : senderListener.inChat
@@ -395,13 +409,15 @@ export function ChatPanel({
                       />
                     )}
                     <span
+                      data-testid={`chat-msg-author-${msg.id}`}
+                      title={senderResolved.isCustom ? `@${msg.username}` : undefined}
                       className={`truncate font-semibold ${
                         isMine
                           ? 'text-orange-600 dark:text-orange-400'
                           : 'text-slate-800 dark:text-slate-200'
                       }`}
                     >
-                      {msg.username}
+                      {senderResolved.displayName}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums dark:text-slate-500">
                       {time}
@@ -634,7 +650,10 @@ export function ChatPanel({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1 font-semibold text-orange-700 dark:text-orange-300">
               <Reply className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span className="truncate">Replying to {replyingTo.username}</span>
+              <span className="truncate">
+                Replying to{' '}
+                {resolveName(replyingTo.userId, replyingTo.username).displayName}
+              </span>
             </div>
             <p className="truncate text-[11px] text-slate-600 dark:text-slate-300">
               {buildReplySnippet(

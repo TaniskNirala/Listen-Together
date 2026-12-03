@@ -1,5 +1,16 @@
 import { useMemo } from 'react';
-import { ArrowRight, Clock, EyeOff, Headphones, Lock, Radio, UserPlus, Users } from 'lucide-react';
+import {
+  ArrowRight,
+  Clock,
+  EyeOff,
+  Headphones,
+  Lock,
+  Radio,
+  Tag,
+  UserPlus,
+  Users,
+} from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import {
   canRequestJoinMemberRoom,
   formatMemberActivityLine,
@@ -29,6 +40,7 @@ export function OnlineMembersPanel({
   onEnterRoom,
   onGoOnline,
 }: OnlineMembersPanelProps) {
+  const { resolveName, openNicknameModal } = useNicknames();
   const sortedMembers = useMemo(
     () => sortOnlineMembers(members, currentUserId),
     [members, currentUserId]
@@ -88,6 +100,7 @@ export function OnlineMembersPanel({
         <ul className="divide-y divide-slate-200 dark:divide-[#1E2636]">
           {sortedMembers.map((member) => {
             const isSelf = member.userId === currentUserId;
+            const resolved = resolveName(member.userId, member.username);
             const statusMeta = getAvailabilityMeta(member.availability);
             const activity = formatMemberActivityLine(member);
             const roomCode = member.room?.code ?? null;
@@ -110,7 +123,7 @@ export function OnlineMembersPanel({
                 <div className="flex min-w-0 flex-1 items-start gap-3">
                   {/* Avatar + Discord-style bottom-right status indicator */}
                   <div className="relative mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-100 font-display text-sm font-bold text-slate-700 uppercase dark:bg-[#1E2636] dark:text-slate-200">
-                    {member.username.slice(0, 1)}
+                    {resolved.displayName.slice(0, 1)}
                     <span
                       title={statusMeta.label}
                       aria-hidden="true"
@@ -120,11 +133,36 @@ export function OnlineMembersPanel({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                      <span className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {member.username}
+                      <span
+                        data-testid={`online-member-name-${member.userId}`}
+                        className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100"
+                      >
+                        {resolved.displayName}
                       </span>
+                      {resolved.isCustom && (
+                        <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
+                          @{member.username}
+                        </span>
+                      )}
                       {isSelf && (
                         <span className="text-xs text-slate-400 dark:text-slate-500">(you)</span>
+                      )}
+                      {!isSelf && (
+                        <button
+                          type="button"
+                          data-testid={`edit-nickname-btn-${member.userId}`}
+                          onClick={() =>
+                            openNicknameModal({
+                              focusUserId: member.userId,
+                              fallbackUsername: member.username,
+                            })
+                          }
+                          aria-label={`Edit nicknames with ${member.username}`}
+                          title="Edit nicknames between you and this user"
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-orange-600 dark:text-slate-500 dark:hover:bg-[#1E2636] dark:hover:text-orange-400"
+                        >
+                          <Tag className="h-3 w-3" aria-hidden="true" />
+                        </button>
                       )}
                       <span aria-hidden="true" className="text-xs text-slate-300 dark:text-slate-600">
                         ·

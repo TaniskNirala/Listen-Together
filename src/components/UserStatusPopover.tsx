@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Check, ChevronDown, Eye, EyeOff, UserPen, X } from 'lucide-react';
+import { Check, ChevronDown, Eye, EyeOff, Tag, UserPen, X } from 'lucide-react';
 import { getAvailabilityMeta, sanitizeCustomStatusText } from '../shared/userStatus';
 import type { AuthUser, UserAvailability, UserStatusPreference } from '../shared/types';
 
@@ -7,6 +7,7 @@ interface UserStatusPopoverProps {
   user: AuthUser;
   status: UserStatusPreference;
   onUpdateStatus: (patch: Partial<UserStatusPreference>) => void;
+  onOpenNicknames: () => void;
   onOpenRename: () => void;
 }
 
@@ -16,6 +17,7 @@ export function UserStatusPopover({
   user,
   status,
   onUpdateStatus,
+  onOpenNicknames,
   onOpenRename,
 }: UserStatusPopoverProps) {
   const [open, setOpen] = useState(false);
@@ -211,6 +213,19 @@ export function UserStatusPopover({
               >
                 {status.showRoomActivity ? 'On' : 'Off'}
               </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="open-nicknames-btn"
+              onClick={() => {
+                setOpen(false);
+                onOpenNicknames();
+              }}
+              className="mt-1 flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-[#1A202E]"
+            >
+              <Tag className="h-3.5 w-3.5 text-orange-500" aria-hidden="true" />
+              Nicknames
             </button>
 
             <button

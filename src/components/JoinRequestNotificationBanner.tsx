@@ -1,4 +1,5 @@
 import { Check, DoorOpen, X } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import type { RoomJoinRequest } from '../shared/types';
 
 interface JoinRequestNotificationBannerProps {
@@ -12,6 +13,7 @@ export function JoinRequestNotificationBanner({
   onApprove,
   onDecline,
 }: JoinRequestNotificationBannerProps) {
+  const { resolveName } = useNicknames();
   const visibleRequests = requests.slice(0, 3);
   if (visibleRequests.length === 0) return null;
 
@@ -21,7 +23,9 @@ export function JoinRequestNotificationBanner({
       data-testid="join-request-banner-stack"
       className="pointer-events-none fixed left-4 top-20 z-50 flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2.5 sm:left-auto sm:right-4"
     >
-      {visibleRequests.map((req) => (
+      {visibleRequests.map((req) => {
+        const requester = resolveName(req.requesterUserId, req.requesterUsername);
+        return (
         <div
           key={req.id}
           data-testid={`join-request-banner-${req.requesterUsername}`}
@@ -33,8 +37,11 @@ export function JoinRequestNotificationBanner({
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                <span className="font-semibold text-slate-900 dark:text-slate-100">
-                  {req.requesterUsername}
+                <span
+                  title={requester.isCustom ? `@${req.requesterUsername}` : undefined}
+                  className="font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {requester.displayName}
                 </span>{' '}
                 requested to join
               </p>
@@ -71,7 +78,8 @@ export function JoinRequestNotificationBanner({
             </button>
           </div>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

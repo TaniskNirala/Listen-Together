@@ -314,7 +314,9 @@ export function sanitizeChatLyricTag(raw: unknown): ChatLyricTag | null {
 export const LYRICS_LANGUAGE_STORAGE_KEY = 'pulseroom-lyrics-lang';
 
 export const LYRICS_LANGUAGE_CODES = [
+  'auto',
   'original',
+  'hinglish',
   'en',
   'hi',
   'es',
@@ -341,7 +343,9 @@ export interface LyricsLanguageOption {
 }
 
 export const LYRICS_LANGUAGE_OPTIONS: LyricsLanguageOption[] = [
+  { code: 'auto', label: 'Auto', nativeLabel: 'Eng / Hindi / Hinglish' },
   { code: 'original', label: 'Original', nativeLabel: 'Original' },
+  { code: 'hinglish', label: 'Hinglish', nativeLabel: 'Roman Hindi' },
   { code: 'en', label: 'English', nativeLabel: 'English' },
   { code: 'hi', label: 'Hindi', nativeLabel: 'हिन्दी' },
   { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
@@ -364,13 +368,13 @@ export const LYRICS_LANGUAGE_OPTIONS: LyricsLanguageOption[] = [
 const LYRICS_LANGUAGE_SET = new Set<string>(LYRICS_LANGUAGE_CODES);
 
 export function parseLyricsLanguage(raw: unknown): LyricsLanguageCode {
-  if (typeof raw !== 'string') return 'original';
+  if (typeof raw !== 'string') return 'auto';
   const normalized = raw.trim().toLowerCase();
-  return LYRICS_LANGUAGE_SET.has(normalized) ? (normalized as LyricsLanguageCode) : 'original';
+  return LYRICS_LANGUAGE_SET.has(normalized) ? (normalized as LyricsLanguageCode) : 'auto';
 }
 
 export function getLyricsLanguageLabel(code: LyricsLanguageCode): string {
-  return LYRICS_LANGUAGE_OPTIONS.find((opt) => opt.code === code)?.label || 'Original';
+  return LYRICS_LANGUAGE_OPTIONS.find((opt) => opt.code === code)?.label || 'Auto';
 }
 
 /**
@@ -456,13 +460,641 @@ export function detectLyricsScriptLanguage(lines: LyricLine[]): string | null {
   return null;
 }
 
+const ENGLISH_HINT_WORDS = new Set([
+  'the',
+  'and',
+  'you',
+  'your',
+  'that',
+  'this',
+  'with',
+  'for',
+  'are',
+  'was',
+  'were',
+  'have',
+  'has',
+  'not',
+  'but',
+  'from',
+  'they',
+  'what',
+  'when',
+  'where',
+  'will',
+  'would',
+  'could',
+  'should',
+  'just',
+  'like',
+  'know',
+  'never',
+  'gonna',
+  'give',
+  'down',
+  'away',
+  'heart',
+  'night',
+  'time',
+  'feel',
+  'want',
+  'need',
+  'dont',
+  'cant',
+  'wont',
+  'im',
+  'youre',
+  'were',
+  'ive',
+  'been',
+  'into',
+  'over',
+  'about',
+  'because',
+  'through',
+  'before',
+  'after',
+]);
+
+const HINGLISH_HINT_WORDS = new Set([
+  'hai',
+  'hain',
+  'ho',
+  'hua',
+  'hui',
+  'huye',
+  'hoon',
+  'hun',
+  'tera',
+  'teri',
+  'tere',
+  'mera',
+  'meri',
+  'mere',
+  'tum',
+  'tumhe',
+  'tumhara',
+  'hum',
+  'humko',
+  'hamko',
+  'dil',
+  'ishq',
+  'pyaar',
+  'pyar',
+  'mohabbat',
+  'nahi',
+  'nahin',
+  'na',
+  'kya',
+  'kyun',
+  'kyon',
+  'jab',
+  'tab',
+  'toh',
+  'bhi',
+  'mein',
+  'main',
+  'tujhe',
+  'mujhe',
+  'tujhse',
+  'mujhse',
+  'saath',
+  'bina',
+  'jaan',
+  'yaar',
+  'zindagi',
+  'raat',
+  'khwab',
+  'dard',
+  'aaj',
+  'kal',
+  'wala',
+  'wali',
+  'kuch',
+  'kuchh',
+  'zyada',
+  'jyada',
+  'bahut',
+  'sanam',
+  'rab',
+  'khuda',
+  'deewana',
+  'aankhon',
+  'pata',
+  'khabar',
+]);
+
+const OTHER_LATIN_HINT_WORDS = new Set([
+  'que',
+  'por',
+  'para',
+  'con',
+  'una',
+  'como',
+  'pero',
+  'quiero',
+  'amor',
+  'corazon',
+  'noche',
+  'vida',
+  'siempre',
+  'cuando',
+  'porque',
+  'mas',
+  'sin',
+  'estoy',
+  'eres',
+  'contigo',
+  'je',
+  'dans',
+  'pour',
+  'avec',
+  'mais',
+  'nous',
+  'vous',
+  'cest',
+  'tout',
+  'mon',
+  'ton',
+  'ich',
+  'und',
+  'nicht',
+  'der',
+  'die',
+  'das',
+  'ein',
+  'eine',
+  'wir',
+  'dich',
+  'mich',
+  'che',
+  'non',
+  'per',
+  'sono',
+  'tutto',
+  'sempre',
+  'nao',
+  'voce',
+  'com',
+  'meu',
+  'minha',
+  'aku',
+  'kamu',
+  'yang',
+  'tidak',
+  'cinta',
+  'hati',
+  'seni',
+  'benim',
+  'icin',
+  'gibi',
+]);
+
+/**
+ * Classifies lyric lines into a broad language hint so `auto` mode knows whether
+ * English or Hindi is already natively present vs another language that should
+ * default to Hinglish.
+ */
+export function detectLyricsLanguageHint(lines: LyricLine[]): string | null {
+  const scriptLang = detectLyricsScriptLanguage(lines);
+  if (scriptLang) return scriptLang;
+
+  const sample = lines
+    .map((l) => l.text)
+    .filter(Boolean)
+    .slice(0, 45)
+    .join(' ')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const words = sample
+    .replace(/['’]/g, '')
+    .split(/[^a-z]+/)
+    .filter((w) => w.length >= 2);
+  if (words.length < 4) return null;
+
+  let enHits = 0;
+  let hinglishHits = 0;
+  let otherLatinHits = 0;
+
+  for (const w of words) {
+    if (HINGLISH_HINT_WORDS.has(w)) hinglishHits += 1;
+    if (ENGLISH_HINT_WORDS.has(w)) enHits += 1;
+    if (OTHER_LATIN_HINT_WORDS.has(w)) otherLatinHits += 1;
+  }
+
+  if (hinglishHits >= 3 && hinglishHits >= enHits * 0.75 && hinglishHits >= otherLatinHits) {
+    return 'hinglish';
+  }
+  if (otherLatinHits >= 3 && otherLatinHits > enHits && otherLatinHits > hinglishHits) {
+    return 'other_latin';
+  }
+  if (enHits >= 3 && enHits >= otherLatinHits) {
+    return 'en';
+  }
+  if (hinglishHits >= 2) {
+    return 'hinglish';
+  }
+  return null;
+}
+
+export function containsDevanagari(text: string): boolean {
+  return /[\u0900-\u097F]/.test(text);
+}
+
+const DEVA_INDEPENDENT_VOWELS: Record<string, string> = {
+  '\u0905': 'a', // अ
+  '\u0906': 'aa', // आ
+  '\u0907': 'i', // इ
+  '\u0908': 'ee', // ई
+  '\u0909': 'u', // उ
+  '\u090A': 'oo', // ऊ
+  '\u090B': 'ri', // ऋ
+  '\u090F': 'e', // ए
+  '\u0910': 'ai', // ऐ
+  '\u0913': 'o', // ओ
+  '\u0914': 'au', // औ
+  '\u090D': 'e', // ऍ
+  '\u0911': 'o', // ऑ
+};
+
+const DEVA_CONSONANTS: Record<string, string> = {
+  '\u0915': 'k', // क
+  '\u0916': 'kh', // ख
+  '\u0917': 'g', // ग
+  '\u0918': 'gh', // घ
+  '\u0919': 'ng', // ङ
+  '\u091A': 'ch', // च
+  '\u091B': 'chh', // छ
+  '\u091C': 'j', // ज
+  '\u091D': 'jh', // झ
+  '\u091E': 'ny', // ञ
+  '\u091F': 't', // ट
+  '\u0920': 'th', // ठ
+  '\u0921': 'd', // ड
+  '\u0922': 'dh', // ढ
+  '\u0923': 'n', // ण
+  '\u0924': 't', // त
+  '\u0925': 'th', // थ
+  '\u0926': 'd', // द
+  '\u0927': 'dh', // ध
+  '\u0928': 'n', // न
+  '\u0929': 'n', // ऩ
+  '\u092A': 'p', // प
+  '\u092B': 'ph', // फ
+  '\u092C': 'b', // ब
+  '\u092D': 'bh', // भ
+  '\u092E': 'm', // म
+  '\u092F': 'y', // य
+  '\u0930': 'r', // र
+  '\u0931': 'r', // ऱ
+  '\u0932': 'l', // ल
+  '\u0933': 'l', // ळ
+  '\u0935': 'v', // व
+  '\u0936': 'sh', // श
+  '\u0937': 'sh', // ष
+  '\u0938': 's', // स
+  '\u0939': 'h', // ह
+  // Precomposed nukta consonants
+  '\u0958': 'q', // क़
+  '\u0959': 'kh', // ख़
+  '\u095A': 'gh', // ग़
+  '\u095B': 'z', // ज़
+  '\u095C': 'd', // ड़
+  '\u095D': 'dh', // ढ़
+  '\u095E': 'f', // फ़
+  '\u095F': 'y', // य़
+};
+
+const DEVA_NUKTA_MAP: Record<string, string> = {
+  '\u0915': 'q', // क + ़ -> q
+  '\u0916': 'kh', // ख + ़ -> kh
+  '\u0917': 'gh', // ग + ़ -> gh
+  '\u091C': 'z', // ज + ़ -> z
+  '\u0921': 'd', // ड + ़ -> d
+  '\u0922': 'dh', // ढ + ़ -> dh
+  '\u092B': 'f', // फ + ़ -> f
+  '\u092F': 'y', // य + ़ -> y
+};
+
+const DEVA_MATRAS: Record<string, string> = {
+  '\u093E': 'a', // ा
+  '\u093F': 'i', // ि
+  '\u0940': 'i', // ी
+  '\u0941': 'u', // ु
+  '\u0942': 'oo', // ू
+  '\u0943': 'ri', // ृ
+  '\u0945': 'e', // ॅ
+  '\u0947': 'e', // े
+  '\u0948': 'ai', // ै
+  '\u0949': 'o', // ॉ
+  '\u094B': 'o', // ो
+  '\u094C': 'au', // ौ
+};
+
+const DEVA_LABIALS = new Set(['\u092A', '\u092B', '\u092C', '\u092D', '\u092E']);
+const DEVA_HALANT = '\u094D';
+const DEVA_NUKTA = '\u093C';
+const DEVA_ANUSVARA = '\u0902';
+const DEVA_CHANDRABINDU = '\u0901';
+const DEVA_VISARGA = '\u0903';
+
+const HINGLISH_WORD_OVERRIDES: Record<string, string> = {
+  'इश्क़': 'ishq',
+  'इश्क': 'ishq',
+  'वाला': 'wala',
+  'वाली': 'wali',
+  'वाले': 'wale',
+  'वैसे': 'waise',
+  'वैसा': 'waisa',
+  'वक्त': 'waqt',
+  'वक़्त': 'waqt',
+  'हमको': 'hamko',
+  'तुमको': 'tumko',
+  'मुझको': 'mujhko',
+  'तुझको': 'tujhko',
+  'कुछ': 'kuch',
+  'ज़्यादा': 'zyada',
+  'ज्यादा': 'zyada',
+  'ज़िंदगी': 'zindagi',
+  'ज़िन्दगी': 'zindagi',
+  'जिंदगी': 'zindagi',
+  'मोहब्बत': 'mohabbat',
+  'मुहब्बत': 'mohabbat',
+  'प्यार': 'pyaar',
+  'ख़बर': 'khabar',
+  'खबर': 'khabar',
+  'ख़्वाब': 'khwaab',
+  'ख्वाब': 'khwaab',
+  'सुर्ख़': 'surkh',
+  'सुर्ख': 'surkh',
+  'सोज़': 'soz',
+  'फ़ैज़': 'faiz',
+  'फ़िर': 'phir',
+  'फिर': 'phir',
+  'क्यों': 'kyun',
+  'क्योंकि': 'kyunki',
+  'नहीं': 'nahi',
+  'नहि': 'nahi',
+  'मैं': 'main',
+  'में': 'mein',
+  'हूँ': 'hoon',
+  'हूं': 'hoon',
+  'हैं': 'hain',
+  'है': 'hai',
+  'ये': 'ye',
+  'यह': 'yeh',
+  'वो': 'wo',
+  'वह': 'woh',
+  'यही': 'yahi',
+  'वही': 'wahi',
+  'क्या': 'kya',
+  'हुआ': 'hua',
+  'हुई': 'hui',
+  'हुए': 'hue',
+  'होता': 'hota',
+  'होती': 'hoti',
+  'होते': 'hote',
+  'अगर': 'agar',
+  'मगर': 'magar',
+  'मगरूर': 'magroor',
+  'लेकिन': 'lekin',
+  'सिर्फ़': 'sirf',
+  'सिर्फ': 'sirf',
+  'वजह': 'wajah',
+  'दिल': 'dil',
+  'चाँद': 'chaand',
+  'चांद': 'chaand',
+  'आँखें': 'aankhein',
+  'आंखें': 'aankhein',
+  'आँखों': 'aankhon',
+  'आंखों': 'aankhon',
+  'ख़ुदा': 'khuda',
+  'खुदा': 'khuda',
+  'ख़ुद': 'khud',
+  'खुद': 'khud',
+  'ख़ुशी': 'khushi',
+  'खुशी': 'khushi',
+  'आज': 'aaj',
+  'कल': 'kal',
+  'अभी': 'abhi',
+  'कभी': 'kabhi',
+  'सभी': 'sabhi',
+  'तभी': 'tabhi',
+  'जैसे': 'jaise',
+  'कैसे': 'kaise',
+  'ऐसे': 'aise',
+  'तुम्हें': 'tumhein',
+  'हमें': 'hamein',
+  'उसे': 'use',
+  'उसको': 'usko',
+  'तुझे': 'tujhe',
+  'मुझे': 'mujhe',
+};
+
+function transliterateDevanagariWord(word: string): string {
+  const nfc = word.normalize('NFC');
+  if (HINGLISH_WORD_OVERRIDES[nfc]) {
+    return HINGLISH_WORD_OVERRIDES[nfc];
+  }
+  if (HINGLISH_WORD_OVERRIDES[word]) {
+    return HINGLISH_WORD_OVERRIDES[word];
+  }
+
+  // Tokenize into Devanagari phonetic units (consonant + optional nukta + optional halant/matra + nasal)
+  interface Unit {
+    kind: 'vowel' | 'consonant';
+    base: string;
+    roman: string;
+    hasHalant: boolean;
+    matra: string | null;
+    nasal: 'n' | 'm' | null;
+    visarga: boolean;
+  }
+
+  const chars = Array.from(word);
+  const units: Unit[] = [];
+
+  for (let i = 0; i < chars.length; ) {
+    const ch = chars[i];
+    if (DEVA_INDEPENDENT_VOWELS[ch]) {
+      let roman = DEVA_INDEPENDENT_VOWELS[ch];
+      i += 1;
+      let nasal: 'n' | 'm' | null = null;
+      let visarga = false;
+      if (chars[i] === DEVA_ANUSVARA || chars[i] === DEVA_CHANDRABINDU) {
+        nasal = DEVA_LABIALS.has(chars[i + 1]) ? 'm' : 'n';
+        i += 1;
+      } else if (chars[i] === DEVA_VISARGA) {
+        visarga = true;
+        i += 1;
+      }
+      units.push({ kind: 'vowel', base: ch, roman, hasHalant: false, matra: null, nasal, visarga });
+      continue;
+    }
+
+    if (DEVA_CONSONANTS[ch]) {
+      let roman = DEVA_CONSONANTS[ch];
+      const base = ch;
+      i += 1;
+      if (chars[i] === DEVA_NUKTA) {
+        roman = DEVA_NUKTA_MAP[base] || roman;
+        i += 1;
+      }
+      let hasHalant = false;
+      let matra: string | null = null;
+      if (chars[i] === DEVA_HALANT) {
+        hasHalant = true;
+        i += 1;
+      } else if (chars[i] && DEVA_MATRAS[chars[i]]) {
+        matra = DEVA_MATRAS[chars[i]];
+        i += 1;
+      }
+      let nasal: 'n' | 'm' | null = null;
+      let visarga = false;
+      if (chars[i] === DEVA_ANUSVARA || chars[i] === DEVA_CHANDRABINDU) {
+        nasal = DEVA_LABIALS.has(chars[i + 1]) ? 'm' : 'n';
+        i += 1;
+      } else if (chars[i] === DEVA_VISARGA) {
+        visarga = true;
+        i += 1;
+      }
+      // Natural 'w' for initial व followed by a/aa/ai (wala, waise, waqt)
+      if (base === '\u0935' && units.length === 0 && (matra === 'a' || matra === 'ai' || !matra)) {
+        roman = 'w';
+      }
+      units.push({ kind: 'consonant', base, roman, hasHalant, matra, nasal, visarga });
+      continue;
+    }
+
+    // Stray combining or unknown Devanagari character
+    i += 1;
+  }
+
+  if (units.length === 0) return word;
+
+  let out = '';
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    const prev = i > 0 ? units[i - 1] : null;
+    const next = i + 1 < units.length ? units[i + 1] : null;
+
+    if (u.kind === 'vowel') {
+      out += u.roman;
+      if (u.nasal) out += u.nasal;
+      if (u.visarga) out += 'h';
+      continue;
+    }
+
+    // Handle क्ष (ksh) and ज्ञ (gy) conjuncts naturally
+    if (u.base === '\u0915' && u.hasHalant && next?.base === '\u0937') {
+      out += 'ksh';
+      if (next.matra) out += next.matra;
+      else if (!next.hasHalant && i + 2 < units.length) out += 'a';
+      if (next.nasal) out += next.nasal;
+      i += 1;
+      continue;
+    }
+    if (u.base === '\u091C' && u.hasHalant && next?.base === '\u091E') {
+      out += 'gy';
+      if (next.matra) out += next.matra;
+      else if (!next.hasHalant && i + 2 < units.length) out += 'a';
+      if (next.nasal) out += next.nasal;
+      i += 1;
+      continue;
+    }
+
+    out += u.roman;
+
+    if (u.hasHalant) {
+      continue;
+    }
+
+    if (u.matra !== null) {
+      // Final long-i often reads nicely as 'i' (meri, teri, zindagi) and aa as 'a' (wala, zyada)
+      out += u.matra;
+    } else {
+      // Inherent schwa ('a') deletion rules for natural conversational Hinglish:
+      // 1. Drop trailing schwa on multi-unit words unless preceded by a halant conjunct
+      const isLast = i === units.length - 1;
+      const followedByFullVowelOrSchwaDeletedMedial =
+        !isLast &&
+        i > 0 &&
+        prev &&
+        !prev.hasHalant &&
+        next &&
+        next.kind === 'consonant' &&
+        (next.matra !== null || i + 2 < units.length) &&
+        !u.nasal &&
+        units.length >= 3 &&
+        i === units.length - 2 &&
+        next.matra !== null;
+
+      if (isLast && units.length > 1 && !(prev && prev.hasHalant)) {
+        // Silent final schwa (e.g. दिल -> dil, दर्द -> dard, ख़बर -> khabar)
+      } else if (followedByFullVowelOrSchwaDeletedMedial) {
+        // Medial schwa syncope (e.g. हमको -> hamko, तुमको -> tumko, करना -> karna)
+      } else {
+        out += 'a';
+      }
+    }
+
+    if (u.nasal) out += u.nasal;
+    if (u.visarga) out += 'h';
+  }
+
+  return out;
+}
+
+/**
+ * Deterministically converts Devanagari Hindi text into natural, readable Hinglish
+ * (Roman Hindi) while leaving existing English words, numbers, and punctuation intact.
+ */
+export function transliterateDevanagariToHinglish(text: string): string {
+  if (!text || !containsDevanagari(text)) return text;
+
+  const converted = text
+    .replace(/[\u0900-\u097F]+/g, (segment) => {
+      // Map Devanagari digits and danda punctuation cleanly
+      if (segment === '\u0964') return '.';
+      if (segment === '\u0965') return '.';
+      const mappedDigits = segment.replace(/[\u0966-\u096F]/g, (d) =>
+        String((d.codePointAt(0) ?? 0x0966) - 0x0966)
+      );
+      if (!containsDevanagari(mappedDigits)) return mappedDigits;
+      return transliterateDevanagariWord(mappedDigits);
+    })
+    .replace(/\s+([,?!.])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!converted) return text;
+  return converted.charAt(0).toUpperCase() + converted.slice(1);
+}
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 /**
  * Deduplicates non-empty lyric lines (choruses repeat!) and packs them into bounded
- * newline-delimited batches sized for translation API request limits.
+ * newline-delimited batches sized by UTF-8 byte length so non-Latin scripts like
+ * Devanagari, Korean, Japanese, and Arabic never exceed translation API byte caps.
  */
 export function buildTranslationBatches(
   lines: LyricLine[],
-  maxChars = 420,
+  maxBytes = 420,
   maxUniqueLines = 120
 ): string[][] {
   const unique: string[] = [];
@@ -478,17 +1110,18 @@ export function buildTranslationBatches(
 
   const batches: string[][] = [];
   let current: string[] = [];
-  let currentLen = 0;
+  let currentBytes = 0;
 
   for (const text of unique) {
-    const addition = current.length === 0 ? text.length : text.length + 1;
-    if (current.length > 0 && currentLen + addition > maxChars) {
+    const lineBytes = utf8ByteLength(text);
+    const addition = current.length === 0 ? lineBytes : lineBytes + 1;
+    if (current.length > 0 && currentBytes + addition > maxBytes) {
       batches.push(current);
       current = [text];
-      currentLen = text.length;
+      currentBytes = lineBytes;
     } else {
       current.push(text);
-      currentLen += addition;
+      currentBytes += addition;
     }
   }
   if (current.length > 0) {

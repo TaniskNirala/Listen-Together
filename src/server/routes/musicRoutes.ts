@@ -23,7 +23,7 @@ const lyricsSchema = z.object({
     .trim()
     .regex(/^[a-zA-Z0-9_-]{11}$/)
     .optional(),
-  lang: z.enum(LYRICS_LANGUAGE_CODES).optional().default('original'),
+  lang: z.enum(LYRICS_LANGUAGE_CODES).optional().default('auto'),
 });
 
 router.get('/search', async (req, res) => {

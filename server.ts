@@ -18,6 +18,7 @@ import roomRoutes from './src/server/routes/roomRoutes';
 import inviteRoutes from './src/server/routes/inviteRoutes';
 import musicRoutes from './src/server/routes/musicRoutes';
 import statsRoutes from './src/server/routes/statsRoutes';
+import nicknameRoutes from './src/server/routes/nicknameRoutes';
 import { listeningStatsService } from './src/server/statsService';
 
 const startedAt = Date.now();
@@ -160,6 +161,7 @@ async function bootstrap() {
   app.use('/api/invites', inviteRoutes);
   app.use('/api/music', musicRoutes);
   app.use('/api/stats', statsRoutes);
+  app.use('/api/nicknames', nicknameRoutes);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Loader2, Lock } from 'lucide-react';
 import { apiFetch, ApiError } from './lib/api';
 import { disconnectSocket, getSocket } from './lib/socket';
@@ -18,6 +18,12 @@ import {
   USER_STATUS_STORAGE_KEY,
 } from './shared/userStatus';
 import { applyChatMessageDelete, applyChatMessageEdit } from './shared/chatActions';
+import { applyNicknameUpdate, resolveDisplayName } from './shared/nicknames';
+import {
+  NicknameContext,
+  type NicknameModalTab,
+  type OpenNicknameModalOptions,
+} from './contexts/NicknameContext';
 import { useTheme } from './hooks/useTheme';
 import { useClockSync } from './hooks/useClockSync';
 import { TopBar, type AppView } from './components/TopBar';
@@ -27,6 +33,7 @@ import { AdminPanel } from './components/AdminPanel';
 import { RoomView } from './components/RoomView';
 import { StatsView } from './components/StatsView';
 import { ChangeUsernameModal } from './components/ChangeUsernameModal';
+import { NicknamesModal } from './components/NicknamesModal';
 import { InviteNotificationBanner } from './components/InviteNotificationBanner';
 import { JoinRequestNotificationBanner } from './components/JoinRequestNotificationBanner';
 import { ReconnectingOverlay } from './components/ReconnectingOverlay';
@@ -37,6 +44,10 @@ import type {
   ChatMessage,
   ControlMode,
   HistoryItem,
+  NicknameEntry,
+  NicknamePeer,
+  NicknamesListResponse,
+  NicknameUpdateEvent,
   OnlineMemberPresence,
   PlaylistImportProgress,
   ReactionEvent,
@@ -79,6 +90,17 @@ export default function App() {
   const [importProgress, setImportProgress] = useState<PlaylistImportProgress | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [showRenameModal, setShowRenameModal] = useState(false);
+  const [nicknameModalState, setNicknameModalState] = useState<{
+    open: boolean;
+    tab: NicknameModalTab;
+    focusUserId: number | null;
+    fallbackUsername: string | null;
+  }>({ open: false, tab: 'seen_by_me', focusUserId: null, fallbackUsername: null });
+  const [nicknamesSeenByMe, setNicknamesSeenByMe] = useState<Record<number, NicknameEntry>>({});
+  const [nicknamesHowOthersSeeMe, setNicknamesHowOthersSeeMe] = useState<
+    Record<number, NicknameEntry>
+  >({});
+  const [nicknamePeers, setNicknamePeers] = useState<NicknamePeer[]>([]);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
   const [pendingInvites, setPendingInvites] = useState<RoomInvite[]>([]);
   const [onlineMembers, setOnlineMembers] = useState<OnlineMemberPresence[]>([]);
@@ -120,6 +142,36 @@ export default function App() {
   useEffect(() => {
     return installAudioUnlock();
   }, []);
+
+  const refreshNicknames = useCallback(async () => {
+    if (!currentUserRef.current) return;
+    try {
+      const data = await apiFetch<NicknamesListResponse>('/api/nicknames');
+      const seenMap: Record<number, NicknameEntry> = {};
+      for (const item of data.seenByMe || []) {
+        seenMap[item.targetId] = item;
+      }
+      const otherMap: Record<number, NicknameEntry> = {};
+      for (const item of data.howOthersSeeMe || []) {
+        otherMap[item.viewerId] = item;
+      }
+      setNicknamesSeenByMe(seenMap);
+      setNicknamesHowOthersSeeMe(otherMap);
+      setNicknamePeers(data.peers || []);
+    } catch {
+      // Non-fatal: falls back to real usernames
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!userId) {
+      setNicknamesSeenByMe({});
+      setNicknamesHowOthersSeeMe({});
+      setNicknamePeers([]);
+      return;
+    }
+    void refreshNicknames();
+  }, [userId, refreshNicknames]);
 
   const notify = useCallback(
     (message: string, tone: ToastItem['tone'] = 'info') => {
@@ -627,6 +679,44 @@ export default function App() {
       }
     };
 
+    const onNicknameUpdated = (event: NicknameUpdateEvent) => {
+      const me = currentUserRef.current;
+      if (!me) return;
+      setNicknamesSeenByMe((prevSeen) => {
+        const next = applyNicknameUpdate(
+          { seenByMe: prevSeen, howOthersSeeMe: {} },
+          me.id,
+          event
+        );
+        return next.seenByMe;
+      });
+      setNicknamesHowOthersSeeMe((prevOther) => {
+        const next = applyNicknameUpdate(
+          { seenByMe: {}, howOthersSeeMe: prevOther },
+          me.id,
+          event
+        );
+        return next.howOthersSeeMe;
+      });
+      if (event.actorUserId !== me.id) {
+        if (event.viewerId === me.id) {
+          notify(
+            event.entry
+              ? `${event.actorUsername} updated how they appear to you ("${event.entry.nickname}").`
+              : `${event.actorUsername} reset how they appear to you.`,
+            'info'
+          );
+        } else if (event.targetId === me.id) {
+          notify(
+            event.entry
+              ? `${event.actorUsername} set your nickname for them to "${event.entry.nickname}".`
+              : `${event.actorUsername} reset your nickname for them.`,
+            'info'
+          );
+        }
+      }
+    };
+
     s.on('connect', onConnect);
     s.on('disconnect', onDisconnect);
     s.on('connect_error', onConnectError);
@@ -654,6 +744,7 @@ export default function App() {
     s.on('room:kicked', onRoomKicked);
     s.on('auth:revoked', onAuthRevoked);
     s.on('playlist:import_progress', onImportProgress);
+    s.on('nicknames:updated', onNicknameUpdated);
 
     if (!s.connected) {
       s.connect();
@@ -694,6 +785,7 @@ export default function App() {
       s.off('room:kicked', onRoomKicked);
       s.off('auth:revoked', onAuthRevoked);
       s.off('playlist:import_progress', onImportProgress);
+      s.off('nicknames:updated', onNicknameUpdated);
     };
   }, [userId, pendingRoomCode, joinRoomViaSocket, notify]);
 
@@ -939,9 +1031,87 @@ export default function App() {
     setIncomingJoinRequests([]);
     setReactions([]);
     setShowRenameModal(false);
+    setNicknameModalState({
+      open: false,
+      tab: 'seen_by_me',
+      focusUserId: null,
+      fallbackUsername: null,
+    });
+    setNicknamesSeenByMe({});
+    setNicknamesHowOthersSeeMe({});
+    setNicknamePeers([]);
     setActiveView('lobby');
     window.history.replaceState(null, '', '/');
   };
+
+  const handleOpenNicknameModal = useCallback(
+    (options?: OpenNicknameModalOptions) => {
+      void refreshNicknames();
+      setNicknameModalState({
+        open: true,
+        tab: options?.tab ?? 'seen_by_me',
+        focusUserId: options?.focusUserId ?? null,
+        fallbackUsername: options?.fallbackUsername ?? null,
+      });
+    },
+    [refreshNicknames]
+  );
+
+  const handleSaveNickname = useCallback(
+    async (viewerId: number, targetId: number, nickname: string): Promise<boolean> => {
+      try {
+        const event = await apiFetch<NicknameUpdateEvent>('/api/nicknames', {
+          method: 'PUT',
+          body: JSON.stringify({ viewerId, targetId, nickname }),
+        });
+        const me = currentUserRef.current;
+        if (me) {
+          setNicknamesSeenByMe((prevSeen) =>
+            applyNicknameUpdate({ seenByMe: prevSeen, howOthersSeeMe: {} }, me.id, event).seenByMe
+          );
+          setNicknamesHowOthersSeeMe((prevOther) =>
+            applyNicknameUpdate({ seenByMe: {}, howOthersSeeMe: prevOther }, me.id, event)
+              .howOthersSeeMe
+          );
+        }
+        notify(
+          event.entry
+            ? `Saved nickname "${event.entry.nickname}".`
+            : 'Reset nickname back to default username.',
+          'success'
+        );
+        return true;
+      } catch (err) {
+        notify(
+          err instanceof ApiError ? err.message : 'Unable to save nickname right now.',
+          'error'
+        );
+        return false;
+      }
+    },
+    [notify]
+  );
+
+  const nicknameContextValue = useMemo(
+    () => ({
+      seenByMe: nicknamesSeenByMe,
+      howOthersSeeMe: nicknamesHowOthersSeeMe,
+      peers: nicknamePeers,
+      resolveName: (targetUserId: number | null | undefined, fallbackUsername: string) =>
+        resolveDisplayName(nicknamesSeenByMe, targetUserId, fallbackUsername),
+      openNicknameModal: handleOpenNicknameModal,
+      saveNickname: handleSaveNickname,
+      refreshNicknames,
+    }),
+    [
+      nicknamesSeenByMe,
+      nicknamesHowOthersSeeMe,
+      nicknamePeers,
+      handleOpenNicknameModal,
+      handleSaveNickname,
+      refreshNicknames,
+    ]
+  );
 
   const handlePasswordPromptSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -961,6 +1131,7 @@ export default function App() {
   }
 
   return (
+    <NicknameContext.Provider value={nicknameContextValue}>
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0E14] dark:text-[#F1F5F9]">
       <TopBar
         user={user}
@@ -977,6 +1148,7 @@ export default function App() {
           setActiveView(view);
         }}
         onUpdateStatus={handleUpdateMyStatus}
+        onOpenNicknames={() => handleOpenNicknameModal({ tab: 'seen_by_me' })}
         onOpenRename={() => setShowRenameModal(true)}
         onSignOut={() => void handleSignOut()}
       />
@@ -1153,6 +1325,28 @@ export default function App() {
         />
       )}
 
+      {/* Custom Per-Pair Nicknames Dialog */}
+      {nicknameModalState.open && user && (
+        <NicknamesModal
+          currentUser={user}
+          seenByMe={nicknamesSeenByMe}
+          howOthersSeeMe={nicknamesHowOthersSeeMe}
+          peers={nicknamePeers}
+          initialTab={nicknameModalState.tab}
+          focusUserId={nicknameModalState.focusUserId}
+          focusFallbackUsername={nicknameModalState.fallbackUsername}
+          onSaveNickname={handleSaveNickname}
+          onClose={() =>
+            setNicknameModalState((prev) => ({
+              ...prev,
+              open: false,
+              focusUserId: null,
+              fallbackUsername: null,
+            }))
+          }
+        />
+      )}
+
       {/* Server Waking Up / Reconnecting Overlay */}
       <ReconnectingOverlay
         visible={Boolean(user) && reconnecting}
@@ -1183,5 +1377,6 @@ export default function App() {
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
+    </NicknameContext.Provider>
   );
 }

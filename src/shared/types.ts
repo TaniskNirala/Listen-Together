@@ -78,7 +78,9 @@ export interface ChatLyricTag {
 }
 
 export type LyricsLanguageCode =
+  | 'auto'
   | 'original'
+  | 'hinglish'
   | 'en'
   | 'hi'
   | 'es'
@@ -112,6 +114,11 @@ export interface LyricVerse {
   text: string;
 }
 
+export type LyricsFallbackReason =
+  | 'hinglish_default'
+  | 'hinglish_fallback'
+  | 'translation_unavailable';
+
 export interface LyricsPayload {
   found: boolean;
   synced: boolean;
@@ -122,8 +129,10 @@ export interface LyricsPayload {
   verses: LyricVerse[];
   lines: LyricLine[];
   language?: LyricsLanguageCode;
+  requestedLanguage?: LyricsLanguageCode;
   detectedLanguage?: string | null;
   translated?: boolean;
+  fallbackReason?: LyricsFallbackReason | null;
 }
 
 export interface ChatMessage {
@@ -258,6 +267,7 @@ export interface RoomSummary {
   currentTrackTitle: string | null;
   isPlaying: boolean;
   createdAt: string;
+  canAddToQueue?: boolean;
 }
 
 export interface ReactionEvent {
@@ -365,3 +375,32 @@ export interface ListeningStatsResponse {
   generatedAt: string;
 }
 
+export interface NicknameEntry {
+  viewerId: number;
+  targetId: number;
+  viewerUsername: string;
+  targetUsername: string;
+  nickname: string;
+  updatedByUserId: number | null;
+  updatedByUsername: string | null;
+  updatedAt: string;
+}
+
+export interface NicknamePeer {
+  id: number;
+  username: string;
+}
+
+export interface NicknamesListResponse {
+  seenByMe: NicknameEntry[];
+  howOthersSeeMe: NicknameEntry[];
+  peers: NicknamePeer[];
+}
+
+export interface NicknameUpdateEvent {
+  viewerId: number;
+  targetId: number;
+  entry: NicknameEntry | null;
+  actorUserId: number;
+  actorUsername: string;
+}

@@ -175,3 +175,4 @@ export function canApproveJoinRequest(params: {
   // In password-protected rooms, only Host, DJs, or Admin may admit new listeners
   return !params.roomHasPassword;
 }
+

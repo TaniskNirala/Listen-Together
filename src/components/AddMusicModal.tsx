@@ -1,8 +1,8 @@
-import { useState, type FormEvent } from 'react';
-import { Check, Link2, ListMusic, Loader2, Play, Plus, Search, X } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Check, Link2, ListMusic, Loader2, Play, Plus, Radio, Search, X } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { formatDuration } from '../shared/sync';
-import type { PlaylistImportProgress } from '../shared/types';
+import type { PlaylistImportProgress, RoomSummary } from '../shared/types';
 
 interface SearchResultItem {
   youtubeId: string;
@@ -15,6 +15,8 @@ interface SearchResultItem {
 
 interface AddMusicModalProps {
   roomCode: string;
+  roomName?: string;
+  isCurrentRoom?: boolean;
   importProgress: PlaylistImportProgress | null;
   onClose: () => void;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
@@ -32,11 +34,15 @@ function looksLikeMusicUrl(value: string): boolean {
 
 export function AddMusicModal({
   roomCode,
+  roomName,
+  isCurrentRoom = true,
   importProgress,
   onClose,
   onNotify,
 }: AddMusicModalProps) {
   const [tab, setTab] = useState<ModalTab>('search');
+  const [targetRoomCode, setTargetRoomCode] = useState(roomCode);
+  const [availableRooms, setAvailableRooms] = useState<RoomSummary[]>([]);
   const [linkInput, setLinkInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResultItem[]>([]);
@@ -47,17 +53,48 @@ export function AddMusicModal({
   const [activeActionKey, setActiveActionKey] = useState<string | null>(null);
   const [queuedIds, setQueuedIds] = useState<Set<string>>(() => new Set());
 
+  useEffect(() => {
+    let cancelled = false;
+    const loadRooms = async () => {
+      try {
+        const data = await apiFetch<{ rooms: RoomSummary[] }>('/api/rooms');
+        if (!cancelled) {
+          const eligible = data.rooms.filter(
+            (r) => r.code === roomCode || r.canAddToQueue !== false
+          );
+          eligible.sort((a, b) => {
+            if (a.code === roomCode) return -1;
+            if (b.code === roomCode) return 1;
+            return b.onlineCount - a.onlineCount;
+          });
+          setAvailableRooms(eligible);
+        }
+      } catch {
+        // Non-critical: fall back to current room only
+      }
+    };
+    void loadRooms();
+    return () => {
+      cancelled = true;
+    };
+  }, [roomCode]);
+
+  const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;
+  const targetRoomLabel = targetRoom?.name || (targetRoomCode === roomCode ? roomName || roomCode : targetRoomCode);
+  const isTargetingOtherRoom = !isCurrentRoom || targetRoomCode !== roomCode;
+
   const submitLinkValue = async (rawInput: string) => {
     setError(null);
     setSubmitting(true);
     try {
       const data = await apiFetch<{
         addedCount: number;
+        roomName?: string;
         playlistTitle?: string;
         truncated?: boolean;
         failedCount?: number;
         maxPlaylistImport?: number;
-      }>(`/api/rooms/${encodeURIComponent(roomCode)}/tracks`, {
+      }>(`/api/rooms/${encodeURIComponent(targetRoomCode)}/tracks`, {
         method: 'POST',
         body: JSON.stringify({
           input: rawInput.trim(),
@@ -65,10 +102,11 @@ export function AddMusicModal({
         }),
       });
 
+      const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
       let msg =
         data.addedCount === 1
-          ? 'Added track to queue.'
-          : `Added ${data.addedCount} tracks${data.playlistTitle ? ` from "${data.playlistTitle}"` : ''}.`;
+          ? `Added track to queue${destSuffix}.`
+          : `Added ${data.addedCount} tracks${data.playlistTitle ? ` from "${data.playlistTitle}"` : ''}${destSuffix}.`;
       if (data.truncated && data.maxPlaylistImport) {
         msg += ` (Capped at ${data.maxPlaylistImport} tracks.)`;
       }
@@ -131,24 +169,28 @@ export function AddMusicModal({
   };
 
   const handleSelectSearchResult = async (item: SearchResultItem, playNow: boolean) => {
-    const key = `${playNow ? 'play' : 'queue'}:${item.youtubeId}`;
+    const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    const key = `${effectivePlayNow ? 'play' : 'queue'}:${item.youtubeId}`;
     setActiveActionKey(key);
     setError(null);
     try {
-      await apiFetch(`/api/rooms/${encodeURIComponent(roomCode)}/tracks`, {
-        method: 'POST',
-        body: JSON.stringify({
-          playNow,
-          resolvedTrack: {
-            youtubeId: item.youtubeId,
-            title: item.title,
-            artist: item.artist,
-            durationSec: item.durationSec,
-            thumbnailUrl: item.thumbnailUrl,
-          },
-        }),
-      });
-      if (playNow) {
+      const data = await apiFetch<{ roomName?: string }>(
+        `/api/rooms/${encodeURIComponent(targetRoomCode)}/tracks`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            playNow: effectivePlayNow,
+            resolvedTrack: {
+              youtubeId: item.youtubeId,
+              title: item.title,
+              artist: item.artist,
+              durationSec: item.durationSec,
+              thumbnailUrl: item.thumbnailUrl,
+            },
+          }),
+        }
+      );
+      if (effectivePlayNow) {
         onNotify(`Now playing "${item.title}".`, 'success');
         onClose();
       } else {
@@ -157,7 +199,8 @@ export function AddMusicModal({
           next.add(item.youtubeId);
           return next;
         });
-        onNotify(`Queued "${item.title}".`, 'success');
+        const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
+        onNotify(`Queued "${item.title}"${destSuffix}.`, 'success');
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not add track.');
@@ -172,8 +215,8 @@ export function AddMusicModal({
     setError(null);
     setSubmitting(true);
     try {
-      const data = await apiFetch<{ addedCount: number; failedCount: number }>(
-        `/api/rooms/${encodeURIComponent(roomCode)}/batch-tracks`,
+      const data = await apiFetch<{ addedCount: number; failedCount: number; roomName?: string }>(
+        `/api/rooms/${encodeURIComponent(targetRoomCode)}/batch-tracks`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -182,8 +225,9 @@ export function AddMusicModal({
           }),
         }
       );
+      const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
       onNotify(
-        `Matched and queued ${data.addedCount} track${data.addedCount === 1 ? '' : 's'}${
+        `Matched and queued ${data.addedCount} track${data.addedCount === 1 ? '' : 's'}${destSuffix}${
           data.failedCount ? ` (${data.failedCount} unmatched)` : ''
         }.`,
         'success'
@@ -200,7 +244,7 @@ export function AddMusicModal({
   const showProgress =
     submitting &&
     importProgress &&
-    importProgress.roomCode === roomCode &&
+    importProgress.roomCode === targetRoomCode &&
     (importProgress.stage === 'fetching' || importProgress.stage === 'matching');
 
   const progressPct =
@@ -233,6 +277,44 @@ export function AddMusicModal({
             <X className="h-5 w-5" />
           </button>
         </div>
+
+        {/* Destination Room Selector (shown when multiple accessible rooms exist or opened from Lobby) */}
+        {(availableRooms.length > 1 || !isCurrentRoom) && (
+          <div className="border-b border-slate-200 bg-slate-50/70 px-5 py-2.5 dark:border-[#1E2636] dark:bg-[#0B0E14]/60">
+            <div className="flex items-center gap-2.5">
+              <label
+                htmlFor="add-music-target-room"
+                className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400"
+              >
+                <Radio className="h-3.5 w-3.5 text-orange-500" aria-hidden="true" />
+                Target room
+              </label>
+              <select
+                id="add-music-target-room"
+                data-testid="add-music-target-room"
+                value={targetRoomCode}
+                onChange={(e) => {
+                  setTargetRoomCode(e.target.value);
+                  setQueuedIds(new Set());
+                  setError(null);
+                }}
+                className="h-8 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-900 focus:border-orange-500 focus:outline-none dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-100"
+              >
+                {availableRooms.length > 0 ? (
+                  availableRooms.map((r) => (
+                    <option key={r.code} value={r.code}>
+                      {r.name} ({r.code}){isCurrentRoom && r.code === roomCode ? ' · This room' : ` · ${r.onlineCount} online`}
+                    </option>
+                  ))
+                ) : (
+                  <option value={roomCode}>
+                    {targetRoomLabel} ({roomCode})
+                  </option>
+                )}
+              </select>
+            </div>
+          </div>
+        )}
 
         {/* Mode Switcher */}
         <div className="px-5 pt-4">
@@ -369,20 +451,22 @@ export function AddMusicModal({
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleSelectSearchResult(item, true)}
-                            aria-label={`Play ${item.title} now`}
-                            className="inline-flex h-9 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
-                          >
-                            {isPlayingAction ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                            )}
-                            Play
-                          </button>
+                          {!isTargetingOtherRoom && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleSelectSearchResult(item, true)}
+                              aria-label={`Play ${item.title} now`}
+                              className="inline-flex h-9 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
+                            >
+                              {isPlayingAction ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                              )}
+                              Play
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={isBusy}
@@ -454,7 +538,7 @@ export function AddMusicModal({
                 ) : (
                   <>
                     <Plus className="h-4 w-4" aria-hidden="true" />
-                    Add to queue
+                    {isTargetingOtherRoom ? `Add to ${targetRoomLabel}'s queue` : 'Add to queue'}
                   </>
                 )}
               </button>

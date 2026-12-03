@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, Lock, Music2, Plus, RefreshCw, Trash2, UserPlus, Users } from 'lucide-react';
+import { ArrowRight, ListPlus, Lock, Music2, Plus, RefreshCw, Trash2, UserPlus, Users } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import { apiFetch, ApiError } from '../lib/api';
 import type {
   AuthUser,
@@ -9,6 +10,7 @@ import type {
   RoomSummary,
   UserStatusPreference,
 } from '../shared/types';
+import { AddMusicModal } from './AddMusicModal';
 import { OnlineMembersPanel } from './OnlineMembersPanel';
 
 interface LobbyViewProps {
@@ -40,6 +42,7 @@ export function LobbyView({
   onEnterRoom,
   onNotify,
 }: LobbyViewProps) {
+  const { resolveName } = useNicknames();
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [joinCode, setJoinCode] = useState('');
@@ -50,6 +53,7 @@ export function LobbyView({
   const [roomPassword, setRoomPassword] = useState('');
   const [controlMode, setControlMode] = useState<ControlMode>('everyone');
   const [creating, setCreating] = useState(false);
+  const [queueTargetRoom, setQueueTargetRoom] = useState<RoomSummary | null>(null);
 
   const loadRooms = async () => {
     setLoading(true);
@@ -177,9 +181,17 @@ export function LobbyView({
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     Invited by{' '}
-                    <span className="font-medium text-slate-700 dark:text-slate-200">
-                      {invite.inviterUsername}
-                    </span>
+                    {(() => {
+                      const inviter = resolveName(invite.inviterUserId, invite.inviterUsername);
+                      return (
+                        <span
+                          title={inviter.isCustom ? `@${invite.inviterUsername}` : undefined}
+                          className="font-medium text-slate-700 dark:text-slate-200"
+                        >
+                          {inviter.displayName}
+                        </span>
+                      );
+                    })()}
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -461,6 +473,18 @@ export function LobbyView({
                           <Trash2 className="h-4 w-4" />
                         </button>
                       )}
+                      {room.canAddToQueue && (
+                        <button
+                          type="button"
+                          data-testid={`lobby-queue-room-${room.code}`}
+                          onClick={() => setQueueTargetRoom(room)}
+                          title={`Add songs to ${room.name}'s queue`}
+                          className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-200 dark:hover:bg-[#242C3D]"
+                        >
+                          <ListPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          Queue
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onEnterRoom(room.code)}
@@ -478,6 +502,17 @@ export function LobbyView({
           </section>
         </div>
       </div>
+
+      {queueTargetRoom && (
+        <AddMusicModal
+          roomCode={queueTargetRoom.code}
+          roomName={queueTargetRoom.name}
+          isCurrentRoom={false}
+          importProgress={null}
+          onClose={() => setQueueTargetRoom(null)}
+          onNotify={onNotify}
+        />
+      )}
     </main>
   );
 }

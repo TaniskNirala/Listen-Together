@@ -13,7 +13,8 @@ import {
   canManageRoom,
 } from './permissions';
 import { roomManager, type RoomRuntime } from './roomManager';
-import { pickAutoplayTrackForRoom } from './autoplayService';
+import { pickAutoplayTracksForRoom } from './autoplayService';
+import { countAutoplayQueueTracks } from '../shared/queueOrder';
 import { normalizeReactionEmoji } from '../shared/validation';
 import {
   evaluateAutoPauseDecision,
@@ -22,6 +23,7 @@ import {
 import type {
   AuthUser,
   AutoPauseReason,
+  NicknameUpdateEvent,
   PlaylistImportProgress,
   ReactionEvent,
   RoomInvite,
@@ -336,13 +338,17 @@ export function emitRoomInviteToUser(inviteeUserId: number, invite: RoomInvite):
   }
 }
 
+const AUTOPLAY_QUEUE_LOOKAHEAD = 3;
+
+interface AutoplayFillOptions {
+  excludedYoutubeIds?: string[];
+  excludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
+  avoidArtists?: string[];
+}
+
 async function maybeFillWithAutoplay(
   room: RoomRuntime,
-  options?: {
-    excludedYoutubeIds?: string[];
-    excludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
-    avoidArtists?: string[];
-  }
+  options?: AutoplayFillOptions
 ): Promise<boolean> {
   if (
     !room.autoplay.enabled ||
@@ -356,16 +362,28 @@ async function maybeFillWithAutoplay(
   room.autoplayInFlight = true;
   broadcastAutoplayStatus(room.code, true);
   try {
-    const picked = await pickAutoplayTrackForRoom(room, {
+    const picks = await pickAutoplayTracksForRoom(room, AUTOPLAY_QUEUE_LOOKAHEAD + 1, {
       extraExcludedYoutubeIds: options?.excludedYoutubeIds,
       extraExcludedTracks: options?.excludedTracks,
       avoidArtists: options?.avoidArtists,
     });
     // Human queue additions always take precedence if one arrived while searching
-    if (!room.autoplay.enabled || room.playback.currentTrack || room.playback.queue.length > 0) {
+    if (!room.autoplay.enabled) {
       return false;
     }
-    if (!picked) {
+    if (room.playback.currentTrack || room.playback.queue.length > 0) {
+      // Room became active while searching; still top up lookahead slots if needed
+      const remainingSlots = Math.max(
+        0,
+        AUTOPLAY_QUEUE_LOOKAHEAD - countAutoplayQueueTracks(room.playback.queue)
+      );
+      if (remainingSlots > 0 && picks.length > 0) {
+        await roomManager.appendAutoplayTracksToQueue(room, picks.slice(0, remainingSlots));
+        broadcastRoomPlayback(room);
+      }
+      return false;
+    }
+    if (picks.length === 0) {
       broadcastRoomToast(
         room.code,
         'Autoplay could not find a matching track right now. Try adjusting your mood hint or filters.',
@@ -374,11 +392,72 @@ async function maybeFillWithAutoplay(
       return false;
     }
 
-    await roomManager.startAutoplayTrack(room, picked.metadata, picked.reason);
+    const [first, ...upcoming] = picks;
+    await roomManager.startAutoplayTrack(room, first.metadata, first.reason);
+    if (upcoming.length > 0) {
+      await roomManager.appendAutoplayTracksToQueue(room, upcoming.slice(0, AUTOPLAY_QUEUE_LOOKAHEAD));
+    }
     broadcastRoomPlayback(room);
     return true;
   } catch (err) {
     logger.warn('autoplay_fill_error', {
+      roomCode: room.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  } finally {
+    room.autoplayInFlight = false;
+    broadcastAutoplayStatus(room.code, false);
+  }
+}
+
+/**
+ * Ensures the room's Up Next queue displays up to AUTOPLAY_QUEUE_LOOKAHEAD upcoming
+ * Autoplay songs whenever Autoplay is enabled.
+ */
+export async function ensureAutoplayQueueFilled(
+  room: RoomRuntime,
+  options?: AutoplayFillOptions
+): Promise<boolean> {
+  if (!room.autoplay.enabled || room.autoplayInFlight) {
+    return false;
+  }
+
+  // If the room is completely idle, start playing and populate upcoming queue in one pass
+  if (!room.playback.currentTrack && room.playback.queue.length === 0) {
+    return maybeFillWithAutoplay(room, options);
+  }
+
+  const existingAutoplayCount = countAutoplayQueueTracks(room.playback.queue);
+  const needed = AUTOPLAY_QUEUE_LOOKAHEAD - existingAutoplayCount;
+  if (needed <= 0) {
+    return false;
+  }
+
+  room.autoplayInFlight = true;
+  broadcastAutoplayStatus(room.code, true);
+  try {
+    const picks = await pickAutoplayTracksForRoom(room, needed, {
+      extraExcludedYoutubeIds: options?.excludedYoutubeIds,
+      extraExcludedTracks: options?.excludedTracks,
+      avoidArtists: options?.avoidArtists,
+    });
+    if (!room.autoplay.enabled || picks.length === 0) {
+      return false;
+    }
+    const stillNeeded = Math.max(
+      0,
+      AUTOPLAY_QUEUE_LOOKAHEAD - countAutoplayQueueTracks(room.playback.queue)
+    );
+    if (stillNeeded <= 0) return false;
+    const appended = await roomManager.appendAutoplayTracksToQueue(room, picks.slice(0, stillNeeded));
+    if (appended.length > 0) {
+      broadcastRoomPlayback(room);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    logger.warn('autoplay_queue_fill_error', {
       roomCode: room.code,
       message: err instanceof Error ? err.message : String(err),
     });
@@ -394,6 +473,21 @@ export function emitImportProgressToUser(userId: number, progress: PlaylistImpor
   const socketIds = roomManager.getSocketIdsForUser(userId);
   for (const sid of socketIds) {
     ioInstance.to(sid).emit('playlist:import_progress', progress);
+  }
+}
+
+/**
+ * Sends a real-time per-pair nickname update strictly to the two users involved
+ * (the viewer who sees the name and the target user whose name is displayed).
+ */
+export function emitNicknameUpdate(event: NicknameUpdateEvent): void {
+  if (!ioInstance) return;
+  const recipientIds = new Set<number>([event.viewerId, event.targetId]);
+  for (const userId of recipientIds) {
+    const socketIds = roomManager.getSocketIdsForUser(userId);
+    for (const sid of socketIds) {
+      ioInstance.to(sid).emit('nicknames:updated', event);
+    }
   }
 }
 
@@ -716,6 +810,10 @@ export function attachSocketServer(
 
         const fullState = roomManager.buildFullState(room, role);
         ack?.({ ok: true, state: fullState });
+
+        if (room.autoplay.enabled && room.playback.currentTrack) {
+          void ensureAutoplayQueueFilled(room);
+        }
       } catch (err) {
         const e = err as Error & { code?: string };
         ack?.({
@@ -902,8 +1000,8 @@ export function attachSocketServer(
         await roomManager.advanceTrack(ctx.room, { forcedSkip: true });
         broadcastRoomPlayback(ctx.room);
         ack?.({ ok: true });
-        if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
-          void maybeFillWithAutoplay(ctx.room);
+        if (ctx.room.autoplay.enabled) {
+          void ensureAutoplayQueueFilled(ctx.room);
         }
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Skip failed.' });
@@ -923,8 +1021,8 @@ export function attachSocketServer(
         });
         if (advanced) {
           broadcastRoomPlayback(ctx.room);
-          if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
-            void maybeFillWithAutoplay(ctx.room);
+          if (ctx.room.autoplay.enabled) {
+            void ensureAutoplayQueueFilled(ctx.room);
           }
         }
       } catch (err) {
@@ -954,8 +1052,8 @@ export function attachSocketServer(
             `"${failedTitle}" does not allow embedding — skipped to next track.`,
             'warning'
           );
-          if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
-            void maybeFillWithAutoplay(ctx.room, {
+          if (ctx.room.autoplay.enabled) {
+            void ensureAutoplayQueueFilled(ctx.room, {
               excludedYoutubeIds: failedTrack ? [failedTrack.youtubeId] : [],
               excludedTracks: failedTrack
                 ? [
@@ -1017,7 +1115,12 @@ export function attachSocketServer(
         }
 
         const ok = await roomManager.playQueueItemNow(ctx.room, parsed.data.trackId);
-        if (ok) broadcastRoomPlayback(ctx.room);
+        if (ok) {
+          broadcastRoomPlayback(ctx.room);
+          if (ctx.room.autoplay.enabled) {
+            void ensureAutoplayQueueFilled(ctx.room);
+          }
+        }
         ack?.({ ok });
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Failed to play track.' });
@@ -1041,9 +1144,22 @@ export function attachSocketServer(
         const parsed = trackIdSchema.safeParse(rawPayload);
         if (!parsed.success) return ack?.({ ok: false, error: 'Invalid track ID.' });
 
-        await roomManager.removeQueueItem(ctx.room, parsed.data.trackId);
+        const removedTrack = await roomManager.removeQueueItem(ctx.room, parsed.data.trackId);
         broadcastRoomPlayback(ctx.room);
         ack?.({ ok: true });
+        if (removedTrack?.autoplay && ctx.room.autoplay.enabled) {
+          void ensureAutoplayQueueFilled(ctx.room, {
+            excludedYoutubeIds: [removedTrack.youtubeId],
+            excludedTracks: [
+              {
+                youtubeId: removedTrack.youtubeId,
+                title: removedTrack.title,
+                artist: removedTrack.artist,
+              },
+            ],
+            avoidArtists: [removedTrack.artist],
+          });
+        }
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Remove failed.' });
       }
@@ -1278,20 +1394,39 @@ export function attachSocketServer(
           return ack?.({ ok: false, error: 'Invalid Autoplay settings.' });
         }
 
-        const wasEnabled = ctx.room.autoplay.enabled;
+        const prevConfig = { ...ctx.room.autoplay };
         const nextConfig = await roomManager.updateAutoplayConfig(ctx.room, parsed.data);
         broadcastRoomAutoplay(ctx.room);
+
+        if (!nextConfig.enabled) {
+          const removed = await roomManager.clearAutoplayQueueTracks(ctx.room);
+          if (removed > 0) {
+            broadcastRoomPlayback(ctx.room);
+          }
+          ack?.({ ok: true, autoplay: nextConfig });
+          return;
+        }
+
+        const selectionCriteriaChanged =
+          prevConfig.mode !== nextConfig.mode ||
+          prevConfig.moodHint !== nextConfig.moodHint ||
+          prevConfig.allowRepeats !== nextConfig.allowRepeats ||
+          prevConfig.minDurationSec !== nextConfig.minDurationSec ||
+          prevConfig.maxDurationSec !== nextConfig.maxDurationSec ||
+          prevConfig.blockedArtists.join('|') !== nextConfig.blockedArtists.join('|') ||
+          prevConfig.dislikedTracks.length !== nextConfig.dislikedTracks.length;
+
+        if (selectionCriteriaChanged) {
+          const removed = await roomManager.clearAutoplayQueueTracks(ctx.room);
+          if (removed > 0) {
+            broadcastRoomPlayback(ctx.room);
+          }
+        }
+
         ack?.({ ok: true, autoplay: nextConfig });
 
-        // If Autoplay was just turned on while the room is idle, pick and start a track immediately
-        if (
-          nextConfig.enabled &&
-          (!wasEnabled || parsed.data.enabled === true) &&
-          !ctx.room.playback.currentTrack &&
-          ctx.room.playback.queue.length === 0
-        ) {
-          void maybeFillWithAutoplay(ctx.room);
-        }
+        // Immediately start playing (if idle) and populate upcoming Autoplay queue songs
+        void ensureAutoplayQueueFilled(ctx.room);
       } catch (err) {
         ack?.({
           ok: false,
@@ -1345,8 +1480,8 @@ export function attachSocketServer(
 
         ack?.({ ok: true, autoBlockedArtist });
 
-        if (!ctx.room.playback.currentTrack && ctx.room.autoplay.enabled) {
-          void maybeFillWithAutoplay(ctx.room, {
+        if (ctx.room.autoplay.enabled) {
+          void ensureAutoplayQueueFilled(ctx.room, {
             excludedYoutubeIds: [skippedTrack.youtubeId],
             excludedTracks: [
               {

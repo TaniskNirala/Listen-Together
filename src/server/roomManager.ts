@@ -3,18 +3,24 @@ import { db } from './db';
 import { config } from './config';
 import { logger } from './logger';
 import { hashPassword, verifyPassword } from './auth';
+import { canAddTracksToRoom } from './permissions';
 import { computeExpectedPositionSec, computeNextTrackTransition } from '../shared/sync';
 import { aggregateUserPresence } from '../shared/presence';
 import {
   applyDislikeToAutoplayConfig,
+  areSameSong,
   cloneDefaultAutoplayConfig,
+  extractSongIdentity,
+  normalizeArtistKey,
   sanitizeAutoplayConfig,
 } from '../shared/autoplay';
 import {
   buildReplayTrackMetadata,
   findHistoryItemById,
+  insertManualTracksBeforeAutoplay,
   removeHistoryById,
   reorderArrayItem,
+  stripAutoplayQueueTracks,
 } from '../shared/queueOrder';
 import { canInviteUserToRoom, toggleTrackLikeInList } from '../shared/likesAndInvites';
 import {
@@ -632,41 +638,78 @@ class RoomManager {
     return Array.from(this.roomsByCode.values());
   }
 
-  async listRooms(): Promise<RoomSummary[]> {
+  async listRooms(actor?: AuthUser): Promise<RoomSummary[]> {
     const res = await db.query<{
       id: number;
       code: string;
       name: string;
       password_hash: string | null;
+      host_user_id: number;
       host_username: string;
       control_mode: ControlMode;
       current_track_json: Track | string | null;
       is_playing: boolean;
       created_at: string;
     }>(
-      `SELECT r.id, r.code, r.name, r.password_hash, u.username AS host_username,
+      `SELECT r.id, r.code, r.name, r.password_hash, r.host_user_id, u.username AS host_username,
               r.control_mode, r.current_track_json, r.is_playing, r.created_at
        FROM rooms r
        JOIN users u ON u.id = r.host_user_id
        ORDER BY r.updated_at DESC`
     );
 
+    const membershipByRoomId = new Map<number, { role: RoomRole; kicked: boolean }>();
+    if (actor) {
+      const memRes = await db.query<{ room_id: number; role: RoomRole; kicked: boolean }>(
+        `SELECT room_id, role, kicked FROM room_members WHERE user_id = $1`,
+        [actor.id]
+      );
+      for (const m of memRes.rows) {
+        membershipByRoomId.set(m.room_id, { role: m.role, kicked: Boolean(m.kicked) });
+      }
+    }
+
     return res.rows.map((row) => {
       const live = this.roomsByCode.get(row.code);
       const currentTrack = live
         ? live.playback.currentTrack
         : parseJsonField<Track>(row.current_track_json);
+      const controlMode = live ? live.controlMode : row.control_mode;
+      const hasPassword = Boolean(row.password_hash);
+
+      let canAddToQueue = false;
+      if (actor) {
+        const liveMember = live?.members.get(actor.id);
+        const dbMember = membershipByRoomId.get(row.id);
+        const memberRole = liveMember?.role ?? dbMember?.role ?? null;
+        const memberKicked = Boolean(liveMember?.kicked ?? dbMember?.kicked ?? false);
+        const isCurrentMember = Boolean(
+          live && liveMember && !liveMember.kicked && live.onlineSockets.size > 0
+        );
+        canAddToQueue = canAddTracksToRoom({
+          actorUserId: actor.id,
+          actorGlobalRole: actor.role,
+          roomHostUserId: row.host_user_id,
+          roomHasPassword: hasPassword,
+          roomControlMode: controlMode,
+          memberRole,
+          memberKicked,
+          isCurrentMember,
+        }).allowed;
+      }
+
       return {
         id: row.id,
         code: row.code,
         name: row.name,
-        hasPassword: Boolean(row.password_hash),
+        hasPassword,
         hostUsername: row.host_username,
-        controlMode: live ? live.controlMode : row.control_mode,
+        controlMode,
         onlineCount: live ? live.onlineSockets.size : 0,
         currentTrackTitle: currentTrack ? currentTrack.title : null,
         isPlaying: live ? live.playback.isPlaying : row.is_playing,
         createdAt: row.created_at,
+        canAddToQueue,
       };
     });
   }
@@ -1246,11 +1289,11 @@ class RoomManager {
       room.playback.positionAtTimestamp = 0;
       room.playback.serverTimestamp = Date.now();
       if (rest.length > 0) {
-        room.playback.queue.push(...rest);
+        room.playback.queue = insertManualTracksBeforeAutoplay(room.playback.queue, rest);
       }
       startedNow = true;
     } else {
-      room.playback.queue.push(...created);
+      room.playback.queue = insertManualTracksBeforeAutoplay(room.playback.queue, created);
     }
 
     await this.persistQueue(room);
@@ -1415,6 +1458,56 @@ class RoomManager {
     return track;
   }
 
+  async appendAutoplayTracksToQueue(
+    room: RoomRuntime,
+    picks: Array<{ metadata: ResolvedTrackMetadata; reason: string }>
+  ): Promise<Track[]> {
+    if (picks.length === 0) return [];
+    const existingIds = new Set<string>();
+    if (room.playback.currentTrack) existingIds.add(room.playback.currentTrack.youtubeId);
+    for (const t of room.playback.queue) existingIds.add(t.youtubeId);
+
+    const nowIso = new Date().toISOString();
+    const appended: Track[] = [];
+    for (const pick of picks) {
+      if (!pick.metadata.youtubeId || existingIds.has(pick.metadata.youtubeId)) continue;
+      const track: Track = {
+        id: crypto.randomUUID(),
+        youtubeId: pick.metadata.youtubeId,
+        title: pick.metadata.title,
+        artist: pick.metadata.artist,
+        durationSec: pick.metadata.durationSec,
+        thumbnailUrl: pick.metadata.thumbnailUrl,
+        source: pick.metadata.source,
+        sourceUrl: pick.metadata.sourceUrl,
+        matchedVia: pick.metadata.matchedVia,
+        addedByUserId: null,
+        addedByUsername: 'Autoplay',
+        addedAt: nowIso,
+        autoplay: true,
+        autoplayReason: pick.reason,
+      };
+      existingIds.add(track.youtubeId);
+      room.playback.queue.push(track);
+      appended.push(track);
+    }
+
+    if (appended.length > 0) {
+      await this.persistQueue(room);
+      await this.persistPlaybackState(room);
+    }
+    return appended;
+  }
+
+  async clearAutoplayQueueTracks(room: RoomRuntime): Promise<number> {
+    const { nextQueue, removedCount } = stripAutoplayQueueTracks(room.playback.queue);
+    if (removedCount === 0) return 0;
+    room.playback.queue = nextQueue;
+    await this.persistQueue(room);
+    await this.persistPlaybackState(room);
+    return removedCount;
+  }
+
   async dislikeCurrentTrack(
     room: RoomRuntime,
     options?: { expectedTrackId?: string; blockArtist?: boolean }
@@ -1437,6 +1530,21 @@ class RoomManager {
     );
     room.autoplay = nextConfig;
     await this.persistAutoplayConfig(room);
+
+    // Strip any queued Autoplay tracks matching the disliked song or blocked artist
+    const dislikedArtistKey = normalizeArtistKey(current.artist);
+    const dislikedIdentity = extractSongIdentity(current);
+    room.playback.queue = room.playback.queue.filter((t) => {
+      if (!t.autoplay) return true;
+      if (t.youtubeId === current.youtubeId || areSameSong(extractSongIdentity(t), dislikedIdentity)) {
+        return false;
+      }
+      if (autoBlockedArtist && dislikedArtistKey) {
+        const queuedArtistKey = normalizeArtistKey(t.artist);
+        if (queuedArtistKey === dislikedArtistKey) return false;
+      }
+      return true;
+    });
 
     // Skip immediately without recording the disliked song as positive history
     await this.advanceTrack(room, {
@@ -1470,13 +1578,13 @@ class RoomManager {
     return true;
   }
 
-  async removeQueueItem(room: RoomRuntime, trackId: string): Promise<boolean> {
+  async removeQueueItem(room: RoomRuntime, trackId: string): Promise<Track | null> {
     const idx = room.playback.queue.findIndex((t) => t.id === trackId);
-    if (idx === -1) return false;
-    room.playback.queue.splice(idx, 1);
+    if (idx === -1) return null;
+    const [removed] = room.playback.queue.splice(idx, 1);
     await this.persistQueue(room);
     await this.persistPlaybackState(room);
-    return true;
+    return removed ?? null;
   }
 
   async reorderQueue(room: RoomRuntime, fromIndex: number, toIndex: number): Promise<boolean> {

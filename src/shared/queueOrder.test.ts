@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildReplayTrackMetadata,
+  countAutoplayQueueTracks,
   findHistoryItemById,
+  insertManualTracksBeforeAutoplay,
   parseOneBasedQueuePosition,
   removeHistoryById,
   reorderArrayItem,
+  stripAutoplayQueueTracks,
 } from './queueOrder';
 
 test('reorderArrayItem moves tracks forward and backward cleanly and rejects invalid indices', () => {
@@ -73,4 +76,29 @@ test('findHistoryItemById and buildReplayTrackMetadata validate and sanitize his
   assert.equal(buildReplayTrackMetadata({ youtubeId: 'bad-id', title: 'Nope' }), null);
   assert.equal(buildReplayTrackMetadata(null), null);
 });
+
+test('insertManualTracksBeforeAutoplay places user tracks ahead of Autoplay picks and stripAutoplayQueueTracks clears only Autoplay items', () => {
+  const queue = [
+    { id: 'm1', autoplay: false },
+    { id: 'a1', autoplay: true },
+    { id: 'a2', autoplay: true },
+  ];
+  const inserted = insertManualTracksBeforeAutoplay(queue, [
+    { id: 'm2', autoplay: false },
+    { id: 'm3', autoplay: false },
+  ]);
+  assert.deepEqual(
+    inserted.map((t) => t.id),
+    ['m1', 'm2', 'm3', 'a1', 'a2']
+  );
+  assert.equal(countAutoplayQueueTracks(inserted), 2);
+
+  const stripped = stripAutoplayQueueTracks(inserted);
+  assert.equal(stripped.removedCount, 2);
+  assert.deepEqual(
+    stripped.nextQueue.map((t) => t.id),
+    ['m1', 'm2', 'm3']
+  );
+});
+
 

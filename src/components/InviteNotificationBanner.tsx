@@ -1,4 +1,5 @@
 import { ArrowRight, Lock, UserPlus, X } from 'lucide-react';
+import { useNicknames } from '../contexts/NicknameContext';
 import type { RoomInvite } from '../shared/types';
 
 interface InviteNotificationBannerProps {
@@ -14,6 +15,7 @@ export function InviteNotificationBanner({
   onAccept,
   onDecline,
 }: InviteNotificationBannerProps) {
+  const { resolveName } = useNicknames();
   const visibleInvites = invites.filter((inv) => inv.roomCode !== activeRoomCode).slice(0, 2);
   if (visibleInvites.length === 0) return null;
 
@@ -22,7 +24,9 @@ export function InviteNotificationBanner({
       aria-live="polite"
       className="pointer-events-none fixed left-4 top-20 z-50 flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2.5 sm:left-auto sm:right-4"
     >
-      {visibleInvites.map((invite) => (
+      {visibleInvites.map((invite) => {
+        const inviter = resolveName(invite.inviterUserId, invite.inviterUsername);
+        return (
         <div
           key={invite.id}
           data-testid={`room-invite-banner-${invite.roomCode}`}
@@ -34,8 +38,11 @@ export function InviteNotificationBanner({
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
-                <span className="font-semibold text-slate-900 dark:text-slate-100">
-                  {invite.inviterUsername}
+                <span
+                  title={inviter.isCustom ? `@${invite.inviterUsername}` : undefined}
+                  className="font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  {inviter.displayName}
                 </span>{' '}
                 invited you to join
               </p>
@@ -80,7 +87,8 @@ export function InviteNotificationBanner({
             </button>
           </div>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

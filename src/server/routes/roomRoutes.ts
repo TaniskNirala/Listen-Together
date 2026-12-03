@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { requireAuth, type AuthedRequest } from '../auth';
 import { config } from '../config';
 import { logger } from '../logger';
-import { canAddTracks, canControlPlayback, canManageRoom } from '../permissions';
+import { canAddTracksToRoom, canManageRoom } from '../permissions';
 import { resolveBatchTrackLines, resolveMusicInput } from '../providers';
 import { sanitizeThumbnailUrl } from '../providers/youtubeSearchParsers';
 import type { ResolvedTrackMetadata } from '../providers/types';
@@ -15,6 +15,7 @@ import {
   broadcastRoomToast,
   emitImportProgressToUser,
   emitRoomInviteToUser,
+  ensureAutoplayQueueFilled,
 } from '../socket';
 
 const router = Router();
@@ -54,9 +55,9 @@ const batchTracksSchema = z.object({
   importId: z.string().max(80).optional(),
 });
 
-router.get('/', async (_req, res) => {
+router.get('/', async (req: AuthedRequest, res) => {
   try {
-    const rooms = await roomManager.listRooms();
+    const rooms = await roomManager.listRooms(req.user);
     res.json({ rooms });
   } catch (err) {
     logger.error('list_rooms_error', {
@@ -142,19 +143,24 @@ router.post('/:code/tracks', async (req: AuthedRequest, res) => {
     }
 
     const member = room.members.get(req.user!.id);
-    if (!member || member.kicked) {
-      res.status(403).json({ error: 'Join the room before adding tracks.' });
-      return;
-    }
+    const isCurrentMember = Boolean(
+      member && !member.kicked && (room.onlineSockets.get(req.user!.id)?.size ?? 0) > 0
+    );
+    const queuePerm = canAddTracksToRoom({
+      actorUserId: req.user!.id,
+      actorGlobalRole: req.user!.role,
+      roomHostUserId: room.hostUserId,
+      roomHasPassword: room.hasPassword,
+      roomControlMode: room.controlMode,
+      memberRole: member?.role ?? null,
+      memberKicked: Boolean(member?.kicked),
+      isCurrentMember,
+    });
 
-    const permCtx = {
-      globalRole: req.user!.role,
-      roomRole: member.role,
-      controlMode: room.controlMode,
-    };
-
-    if (!canAddTracks(permCtx)) {
-      res.status(403).json({ error: 'Only DJs and the host can add tracks in this room.' });
+    if (!queuePerm.allowed) {
+      res.status(403).json({
+        error: queuePerm.reason || 'You do not have permission to add tracks to this room.',
+      });
       return;
     }
 
@@ -165,8 +171,10 @@ router.post('/:code/tracks', async (req: AuthedRequest, res) => {
     }
 
     const playNow = Boolean(parsed.data.playNow);
-    if (playNow && !canControlPlayback(permCtx)) {
-      res.status(403).json({ error: 'Only DJs and the host can switch playback.' });
+    if (playNow && !queuePerm.canPlayNow) {
+      res.status(403).json({
+        error: 'Join the room (or be a DJ/host) to switch live playback immediately.',
+      });
       return;
     }
 
@@ -227,6 +235,9 @@ router.post('/:code/tracks', async (req: AuthedRequest, res) => {
 
     const added = await roomManager.enqueueTracks(room, tracksToAdd, req.user!, { playNow });
     broadcastRoomPlayback(room);
+    if (room.autoplay.enabled) {
+      void ensureAutoplayQueueFilled(room);
+    }
 
     emitImportProgressToUser(req.user!.id, {
       importId,
@@ -249,9 +260,17 @@ router.post('/:code/tracks', async (req: AuthedRequest, res) => {
         }.`,
         'info'
       );
+    } else if (!isCurrentMember && added.length === 1) {
+      broadcastRoomToast(
+        room.code,
+        `${req.user!.username} added "${added[0].title}" to the queue.`,
+        'info'
+      );
     }
 
     res.status(201).json({
+      roomCode: room.code,
+      roomName: room.name,
       addedCount: added.length,
       tracks: added,
       playedNow: playNow,
@@ -280,19 +299,23 @@ router.post('/:code/batch-tracks', async (req: AuthedRequest, res) => {
     }
 
     const member = room.members.get(req.user!.id);
-    if (!member || member.kicked) {
-      res.status(403).json({ error: 'Join the room before adding tracks.' });
-      return;
-    }
-
-    if (
-      !canAddTracks({
-        globalRole: req.user!.role,
-        roomRole: member.role,
-        controlMode: room.controlMode,
-      })
-    ) {
-      res.status(403).json({ error: 'Only DJs and the host can add tracks in this room.' });
+    const isCurrentMember = Boolean(
+      member && !member.kicked && (room.onlineSockets.get(req.user!.id)?.size ?? 0) > 0
+    );
+    const queuePerm = canAddTracksToRoom({
+      actorUserId: req.user!.id,
+      actorGlobalRole: req.user!.role,
+      roomHostUserId: room.hostUserId,
+      roomHasPassword: room.hasPassword,
+      roomControlMode: room.controlMode,
+      memberRole: member?.role ?? null,
+      memberKicked: Boolean(member?.kicked),
+      isCurrentMember,
+    });
+    if (!queuePerm.allowed) {
+      res.status(403).json({
+        error: queuePerm.reason || 'You do not have permission to add tracks to this room.',
+      });
       return;
     }
 
@@ -321,6 +344,9 @@ router.post('/:code/batch-tracks', async (req: AuthedRequest, res) => {
 
     const added = await roomManager.enqueueTracks(room, result.tracks, req.user!);
     broadcastRoomPlayback(room);
+    if (room.autoplay.enabled) {
+      void ensureAutoplayQueueFilled(room);
+    }
 
     emitImportProgressToUser(req.user!.id, {
       importId,
@@ -333,7 +359,17 @@ router.post('/:code/batch-tracks', async (req: AuthedRequest, res) => {
       message: `Matched and added ${added.length} tracks.`,
     });
 
+    if (!isCurrentMember && added.length > 0) {
+      broadcastRoomToast(
+        room.code,
+        `${req.user!.username} added ${added.length} track${added.length === 1 ? '' : 's'} to the queue.`,
+        'info'
+      );
+    }
+
     res.status(201).json({
+      roomCode: room.code,
+      roomName: room.name,
       addedCount: added.length,
       failedCount: result.failedCount || 0,
       tracks: added,

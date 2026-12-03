@@ -115,3 +115,47 @@ export function buildReplayTrackMetadata(
   };
 }
 
+/**
+ * Inserts manually queued tracks immediately before the first trailing Autoplay
+ * suggestion so user-requested songs always play before Autoplay picks.
+ */
+export function insertManualTracksBeforeAutoplay<T extends { autoplay?: boolean }>(
+  queue: readonly T[],
+  incoming: readonly T[]
+): T[] {
+  if (incoming.length === 0) return [...queue];
+  const firstAutoplayIdx = queue.findIndex((item) => Boolean(item.autoplay));
+  if (firstAutoplayIdx === -1) {
+    return [...queue, ...incoming];
+  }
+  return [
+    ...queue.slice(0, firstAutoplayIdx),
+    ...incoming,
+    ...queue.slice(firstAutoplayIdx),
+  ];
+}
+
+/**
+ * Removes upcoming Autoplay suggestions from a queue while keeping all manual tracks intact.
+ */
+export function stripAutoplayQueueTracks<T extends { autoplay?: boolean }>(
+  queue: readonly T[]
+): { nextQueue: T[]; removedCount: number } {
+  const nextQueue = queue.filter((item) => !item.autoplay);
+  return {
+    nextQueue,
+    removedCount: queue.length - nextQueue.length,
+  };
+}
+
+export function countAutoplayQueueTracks<T extends { autoplay?: boolean }>(
+  queue: readonly T[]
+): number {
+  let count = 0;
+  for (const item of queue) {
+    if (item.autoplay) count += 1;
+  }
+  return count;
+}
+
+

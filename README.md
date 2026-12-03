@@ -1,6 +1,99 @@
-# PulseRoom — Free Synchronized Listen Together Web App
+# PulseRoom
 
-PulseRoom is a self-hosted, 100% free **Listen Together** web application built to run on **Render's free Web Service tier** backed by a **free Neon Postgres database**. Groups can create private rooms, queue YouTube and Spotify links, chat, send reactions, and listen in millisecond-level sync through the official YouTube IFrame Player API.
+**PulseRoom** is a self-hosted, real-time **Listen Together** web application built with **Express**, **Socket.IO**, **PostgreSQL** (Neon Postgres in production / embedded PGlite locally), and **React + Vite + Tailwind CSS**. Groups can create private or open listening rooms, queue YouTube and Spotify tracks, follow synced lyrics with automatic translation and Hinglish support, chat with threaded replies and lyric verse tags, set custom per-user nicknames, and track listening stats together — all engineered to run on free-tier infrastructure (**Render Free Web Service + Neon Free Postgres**).
+
+---
+
+## Documentation Index
+
+| Document | Description |
+| --- | --- |
+| **[README.md](./README.md)** | Overview, tech stack, folder structure, local setup, environment variables, and Render + Neon deployment guide. |
+| **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)** | Deep dive into internal mechanics: NTP clock sync & drift correction, Auto-Pause state machine, Autoplay recommendation engine, Lyrics translation & Hinglish cascade, Per-pair Nicknames, Cross-room queueing RBAC, Listening Stats sampler, Database schema (all 9 migrations), and Security architecture. |
+| **[docs/API_AND_EVENTS.md](./docs/API_AND_EVENTS.md)** | Complete reference for all REST endpoints (`/api/*`, `/health`) and all Socket.IO client/server events with payloads, auth requirements, and rate limits. |
+| **[docs/FEATURES.md](./docs/FEATURES.md)** | End-to-end functional walkthrough of every user-facing feature across Lobby, Room Stage, Queue, Chat, Lyrics, Autoplay, Nicknames, Stats, and Admin Console. |
+
+---
+
+## Core Capabilities
+
+- **Millisecond-Level Synchronized Playback**: Official YouTube IFrame Player API backed by NTP-style client clock offset estimation (`sync:ping` / `sync:pong`) and a 3-tier drift correction loop (`< 0.3s` ignore, `0.3s–2.0s` gentle `0.95x`/`1.05x` playback-rate nudge, `> 2.0s` hard seek).
+- **Audio, Video & Synced Lyrics Stage**: Switch freely between **Audio**, **Video**, and **Lyrics** modes. Synced LRC lyrics highlight live, auto-scroll, group into taggable verses, and support **20 language modes** including **Hinglish** (Roman Hindi) and **Auto (Eng / Hindi / Hinglish)** smart fallback.
+- **Smart Auto-Pause & Auto-Resume**: Automatically pauses rooms when empty or when nobody has tapped **"Join the music"** to unlock browser audio, and seamlessly auto-resumes when the first listener joins audio (never overriding an explicit manual pause).
+- **Multi-Source Music Queue & Cross-Room Queueing**: Queue YouTube videos/playlists, Spotify tracks/albums/playlists (matched to YouTube), search queries, or pasted bulk track lists. View **Now Playing** + up to 3 upcoming **Autoplay** tracks inside `Up Next`, reorder/replay history, or send tracks directly to **other accessible rooms' queues**.
+- **Intelligent Autoplay Engine**: Parallel multi-query taste profiling combining room history, currently playing track, online members' likes, mood hints, blocked artists, and dislikes (`Similar`, `Discovery`, and `Familiar` modes) with strict artist diversity and duplicate-song suppression.
+- **Real-Time Room Chat & Live Reactions**: Persistent room chat with threaded replies, message editing (`(edited)`), deletion, **Lyric Verse Tagging** cards, and throttled floating emoji reaction bursts.
+- **Bidirectional Per-Pair Nicknames**: Any user pair `(viewer, target)` can hold a custom display name editable by **both** the viewer and the target user, synced live over Socket.IO across Lobby, Room People, Chat, Queue, History, and Invites.
+- **Presence, Statuses, Invites & Join Requests**: Discord-style availability (`Online`, `Idle`, `Do Not Disturb`, `Invisible`), custom status text, room activity visibility toggle, direct room invitations, and host/DJ-approved join requests for password-protected rooms.
+- **Server-Authoritative Listening Analytics**: Periodic 5-second server sampler tracks solo vs. together listening time, co-listening buddies, top songs/artists/rooms, streaks, and daily/weekly/monthly/all-time timelines.
+- **Invite-Only Auth & Admin Console**: No public signup. Admin-managed accounts with `bcryptjs` hashing, Postgres-backed sessions (`connect-pg-simple` / PGlite), CSRF protection, instant session/socket revocation on disable/delete/password reset, and live room/online presence monitoring.
+
+---
+
+## High-Level System Architecture
+
+```mermaid
+flowchart LR
+  subgraph Client["Browser Client (React 19 + Vite + Tailwind)"]
+    UI["Views: Lobby · Room · Stats · Admin"]
+    YT["YouTube IFrame Player API"]
+    Clock["NTP Clock Sync Hook"]
+    NickCtx["Nickname Context"]
+    SockC["Socket.IO Client"]
+    ApiC["Fetch API Client (CSRF + Cookies)"]
+  end
+
+  subgraph Server["Single Node.js Service (server.ts)"]
+    Express["Express + Helmet + Adaptive Session"]
+    Routes["REST Routes (/api/* + /health)"]
+    SIO["Socket.IO Server (Auth Handshake)"]
+    RM["RoomManager (In-Memory Live State)"]
+    AP["AutoplayService"]
+    Stats["ListeningStatsService (5s Sampler)"]
+    Prov["Music & Lyrics Providers"]
+  end
+
+  subgraph External["Free External APIs (Keyless)"]
+    YTS["YouTube (youtube-sr / oEmbed / optional Data API)"]
+    Spot["Spotify Public oEmbed / Embed"]
+    LRC["LRCLIB Synced Lyrics"]
+    Trans["Translation Cascade (Mozhi → MyMemory → Google GTX)"]
+  end
+
+  subgraph Storage["PostgreSQL"]
+    PG["Neon Postgres (Prod) / PGlite (Local)"]
+  end
+
+  ApiC -->|HTTP + Cookie + X-Requested-With| Express
+  SockC <-->|WebSocket / Polling| SIO
+  Clock <-->|sync:ping / ack| SIO
+  Express --> Routes
+  Routes --> RM
+  Routes --> Prov
+  SIO --> RM
+  SIO --> AP
+  AP --> Prov
+  Stats --> RM
+  RM --> PG
+  Stats --> PG
+  Prov --> PG
+  Prov --> YTS
+  Prov --> Spot
+  Prov --> LRC
+  Prov --> Trans
+```
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Frontend** | React 19, TypeScript, Vite 8, Tailwind CSS v4, Lucide Icons, Motion (`motion/react`), Socket.IO Client |
+| **Backend** | Node.js (ESM + `tsx`), Express 4, Socket.IO 4, Zod 4, Helmet 8, `express-session`, `express-rate-limit`, `bcryptjs` |
+| **Database** | PostgreSQL via `pg` (`Pool` max 5, Neon auto-suspend retry) + `connect-pg-simple`; automatic local fallback to embedded `@electric-sql/pglite` |
+| **Media & Lyrics** | Official YouTube IFrame Player API, `youtube-sr`, YouTube oEmbed, optional YouTube Data API v3, Spotify public oEmbed/embed, LRCLIB, Mozhi / MyMemory / Google GTX translation cascade, offline Devanagari-to-Hinglish transliterator |
+| **Testing** | Node built-in test runner (`node:test` via `tsx --test`), 18 unit test suites covering pure domain logic & server security/parsers |
 
 ---
 
@@ -8,125 +101,168 @@ PulseRoom is a self-hosted, 100% free **Listen Together** web application built 
 
 ```text
 .
-├── migrations/
-│   ├── 001_initial_schema.sql      # Users, connect-pg-simple sessions, rooms, members, queue, history, chat
-│   └── 002_lookup_cache.sql        # TTL metadata & search lookup cache
+├── docs/
+│   ├── ARCHITECTURE.md               # Deep technical architecture, algorithms, schema & security
+│   ├── API_AND_EVENTS.md             # Full REST API & Socket.IO protocol reference
+│   └── FEATURES.md                   # Complete user-facing & functional guide
+├── migrations/                       # Ordered idempotent SQL migrations (auto-run on boot)
+│   ├── 001_initial_schema.sql        # user_sessions, users, rooms, room_members, queue_items, play_history, chat_messages
+│   ├── 002_lookup_cache.sql          # lookup_cache (TTL cache for YouTube, Spotify, lyrics & translations)
+│   ├── 003_chat_replies.sql          # Threaded reply columns on chat_messages
+│   ├── 004_autoplay.sql              # autoplay_json configuration column on rooms
+│   ├── 005_invites_and_likes.sql     # room_invites & track_likes tables
+│   ├── 006_listening_stats.sql       # listening_daily_stats, listening_together_daily, listening_track_events
+│   ├── 007_chat_lyric_tags.sql       # lyric_tag_json column on chat_messages
+│   ├── 008_chat_message_edits.sql    # edited_at column on chat_messages
+│   └── 009_user_nicknames.sql        # user_nicknames bidirectional per-pair table
+├── public/
+│   ├── favicon.svg                   # Custom PulseRoom SVG favicon
+│   └── favicon.jpg                   # Raster favicon / apple-touch-icon
 ├── src/
-│   ├── shared/
-│   │   ├── types.ts                # Shared domain types
-│   │   ├── sync.ts                 # Pure NTP offset, expected position, drift correction, queue transitions
-│   │   └── sync.test.ts            # Unit tests (node:test) for sync & queue math
+│   ├── shared/                       # Pure, isomorphic domain logic (unit-tested with node:test)
+│   │   ├── types.ts                  # Shared TypeScript interfaces across client & server
+│   │   ├── sync.ts                   # NTP clock offset, expected position, drift correction, queue transitions
+│   │   ├── autoPause.ts              # Auto-pause & auto-resume state evaluation
+│   │   ├── autoplay.ts               # Taste profile, mood lexicon, query planner, candidate scoring & dedup
+│   │   ├── lyrics.ts                 # LRC/plain parser, verse grouper, language detection, Hinglish transliterator, UTF-8 batching
+│   │   ├── nicknames.ts              # Pair validation, authorization & display name resolution
+│   │   ├── queueOrder.ts             # Reordering, manual-before-autoplay insertion, history replay normalization
+│   │   ├── chatActions.ts            # Chat edit/delete permissions & validation
+│   │   ├── likesAndInvites.ts        # Like aggregation & invite helper logic
+│   │   ├── listeningStats.ts         # Timeframe windows, streak calculation, timeline filling, buddy pairs
+│   │   ├── playerViewMode.ts         # Audio/Video/Lyrics view mode persistence
+│   │   ├── presence.ts               # Room listener status labels & sorting
+│   │   ├── userStatus.ts             # Availability, custom status & room activity visibility
+│   │   ├── notificationSound.ts      # Notification audio trigger rules
+│   │   ├── validation.ts             # Username & reaction emoji validation
+│   │   └── *.test.ts                 # 14 shared unit test suites
 │   ├── server/
-│   │   ├── config.ts               # Environment variables & operational caps
-│   │   ├── logger.ts               # Structured JSON logger
-│   │   ├── db.ts                   # Neon Postgres pg.Pool (max 5, SSL, auto-suspend retry) + PGlite local fallback
-│   │   ├── sessionStore.ts         # Postgres sessions via connect-pg-simple (never in-memory)
-│   │   ├── auth.ts                 # bcryptjs hashing, admin seeding, CSRF & session middleware
-│   │   ├── permissions.ts          # Server-side RBAC & room permission checks
-│   │   ├── permissions.test.ts     # Unit tests (node:test) for permissions
-│   │   ├── roomManager.ts          # In-memory live room state + Postgres persistence on control events
-│   │   ├── socket.ts               # Socket.IO server, NTP ping/pong, idempotent room events
+│   │   ├── config.ts                 # Env var parsing, DATABASE_URL sanitizer & operational caps
+│   │   ├── db.ts                     # pg.Pool (max 5, SSL, retry) + PGlite fallback + migration runner
+│   │   ├── sessionStore.ts           # Postgres session store (connect-pg-simple / SQL PGlite store)
+│   │   ├── auth.ts                   # bcryptjs, env admin seeding, CSRF verification, requireAuth/requireAdmin
+│   │   ├── permissions.ts            # RBAC for playback, room management, role changes, kicks & cross-room queueing
+│   │   ├── roomManager.ts            # Live in-memory room state + Postgres persistence + presence directory
+│   │   ├── socket.ts                 # Socket.IO server, session handshake, NTP sync, all real-time handlers
+│   │   ├── autoplayService.ts        # Pooled multi-query YouTube search & diverse Autoplay picker
+│   │   ├── statsService.ts           # 5s server-authoritative listening stats sampler & analytics queries
+│   │   ├── logger.ts                 # Structured JSON logger
 │   │   ├── providers/
-│   │   │   ├── types.ts            # Extensible MusicProvider interface
-│   │   │   ├── parsers.ts          # SSRF-safe YouTube/Spotify URL parsers & bulk line parser
-│   │   │   ├── parsers.test.ts     # Unit tests (node:test) for URL parsing & allowlists
-│   │   │   ├── cache.ts            # Postgres TTL lookup cache
-│   │   │   ├── youtube.ts          # Keyless youtube-sr + oEmbed fallback + optional YouTube Data API v3
-│   │   │   ├── spotify.ts          # Keyless Spotify oEmbed + public embed scraper -> YouTube matcher
-│   │   │   └── index.ts            # Provider registry & batch track matcher
+│   │   │   ├── index.ts              # Music input router & batch line resolver
+│   │   │   ├── types.ts              # Provider contracts & ResolvedTrackMetadata
+│   │   │   ├── parsers.ts            # SSRF-safe YouTube & Spotify URL allowlist parsers
+│   │   │   ├── cache.ts              # Postgres TTL lookup cache helpers
+│   │   │   ├── youtube.ts            # Keyless youtube-sr + oEmbed + optional YouTube Data API v3
+│   │   │   ├── youtubeSearchParsers.ts # Search result normalization & thumbnail URL sanitizer
+│   │   │   ├── spotify.ts            # Keyless Spotify oEmbed + embed scraper -> YouTube matcher
+│   │   │   └── lyrics.ts             # LRCLIB lookup + 3-provider translation cascade + Hinglish engine
 │   │   └── routes/
-│   │       ├── authRoutes.ts       # Login, logout, first-run admin bootstrap, session check
-│   │       ├── adminRoutes.ts      # Admin user management & live online/room presence
-│   │       ├── roomRoutes.ts       # Room CRUD, track/playlist import, batch line matcher
-│   │       └── musicRoutes.ts      # YouTube search endpoint
-│   ├── lib/
-│   │   ├── api.ts                  # Typed fetch client with credentials & CSRF header
-│   │   └── socket.ts               # Socket.IO client with exponential backoff
+│   │       ├── authRoutes.ts         # /api/auth/* (setup-status, setup-admin, login, logout, me, username)
+│   │       ├── adminRoutes.ts        # /api/admin/* (CRUD users, reset password, disable, rename)
+│   │       ├── roomRoutes.ts         # /api/rooms/* (list, create, delete, tracks, batch-tracks, invites)
+│   │       ├── inviteRoutes.ts       # /api/invites/* (pending invites, accept/decline)
+│   │       ├── musicRoutes.ts        # /api/music/* (YouTube search, lyrics + translation)
+│   │       ├── statsRoutes.ts        # /api/stats (timeframe & room-scoped listening analytics)
+│   │       └── nicknameRoutes.ts     # /api/nicknames (per-pair editable nicknames)
+│   ├── contexts/
+│   │   └── NicknameContext.tsx       # Client-side nickname map, live socket sync & name resolver
 │   ├── hooks/
-│   │   ├── useTheme.ts             # Dark/light theme hook
-│   │   └── useClockSync.ts         # NTP-style client clock offset estimator
-│   ├── components/                 # Modular React UI components
-│   ├── App.tsx
-│   ├── index.css
-│   └── main.tsx
-├── server.ts                       # Single-service Express + Socket.IO + Vite/dist server + /health + SIGTERM
-├── .env.example
-├── index.html
-└── package.json
+│   │   ├── useClockSync.ts           # Periodic NTP sync sampling hook
+│   │   └── useTheme.ts               # Light/dark theme state
+│   ├── lib/
+│   │   ├── api.ts                    # Typed fetch wrapper with credentials & X-Requested-With CSRF header
+│   │   ├── socket.ts                 # Socket.IO client singleton with exponential backoff
+│   │   └── sound.ts                  # Web Audio API notification chimes
+│   ├── components/                   # 24 modular React components (RoomView, LobbyView, QueuePanel, etc.)
+│   ├── App.tsx                       # Root application shell, routing, socket lifecycle & global banners
+│   ├── index.css                     # Tailwind v4 global stylesheet & theme tokens
+│   └── main.tsx                      # React entrypoint
+├── server.ts                         # Single-service Express + Socket.IO + Vite/dist HTTP server & SIGTERM handler
+├── .env.example                      # Environment variable template
+├── index.html                        # HTML entry point & favicon links
+└── package.json                      # Scripts & dependencies
 ```
 
 ---
 
-## Deploying for Free (Neon Postgres + Render)
+## Local Development
 
-### 1. Create a Free Neon Postgres Database
-1. Sign up for a free account at [neon.tech](https://neon.tech) and create a new project (choose a region close to your Render region, such as US East or Frankfurt).
-2. On the Neon dashboard, open **Connection Details**.
-3. Check the **Pooled connection** toggle (the hostname will include `-pooler`).
-4. Copy the full PostgreSQL connection string (`postgresql://user:password@ep-...-pooler.region.aws.neon.tech/neondb?sslmode=require`).
+### Prerequisites
+- **Node.js 20+**
+- **npm** (or bun)
 
-> SQL migrations in `migrations/` run automatically on startup and are tracked in the `schema_migrations` table. The pool is capped at `max: 5` connections with automatic SSL and retry backoff for Neon's free-tier auto-suspend.
-
-### 2. Push to GitHub
+### Quick Start
 ```bash
-git init
-git add .
-git commit -m "Initial PulseRoom deploy"
-git branch -M main
-git remote add origin https://github.com/<your-username>/pulseroom.git
-git push -u origin main
+git clone <your-repo-url>
+cd pulseroom
+npm install
+cp .env.example .env
+npm run dev
 ```
+Open `http://localhost:3000`.
 
-### 3. Deploy on Render (Free Web Service)
-1. Sign in to [render.com](https://render.com), click **New + -> Web Service**, and connect your GitHub repository.
-2. Configure the service:
+- **Zero-config local database**: Leave `DATABASE_URL` empty in `.env` and PulseRoom automatically boots embedded PostgreSQL (`@electric-sql/pglite`) stored in `.data/pglite`, executing the exact same SQL migrations and queries as production.
+- **First-run Admin setup**: If `ADMIN_USERNAME` and `ADMIN_PASSWORD` are unset on a fresh database, PulseRoom displays a one-time **Initial Admin Setup** screen that locks permanently as soon as the first admin account is created.
+
+### Available Scripts
+
+| Command | Description |
+| --- | --- |
+| `npm run dev` | Runs `server.ts` with `tsx`, mounting Vite middleware alongside Express + Socket.IO on port `3000`. |
+| `npm run build` | Bundles the production React SPA into `dist/`. |
+| `npm start` | Starts `server.ts` (`NODE_ENV=production` serves prebuilt `dist/` statically when present). |
+| `npm run lint` | Runs TypeScript type-checking (`tsc --noEmit`). |
+| `npm test` | Runs all 18 `node:test` suites across shared domain logic, permissions, config, and parsers. |
+| `npm run clean` | Removes `dist/` and compiled artifacts. |
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `PORT` | No | `3000` | HTTP port (`server.ts` binds to `0.0.0.0`). Injected automatically by Render. |
+| `NODE_ENV` | Prod | `development` | Set to `production` to serve static `dist/` and enable production behaviors. |
+| `DATABASE_URL` | Prod | *(empty -> PGlite)* | Pooled Neon/PostgreSQL connection string. Automatically strips accidental `psql '...'` or `DATABASE_URL=` wrappers and enables SSL for remote hosts. |
+| `SESSION_SECRET` | Prod | Ephemeral random hex | Secret for signing `pulseroom.sid` cookies. Use `openssl rand -hex 32` in production. |
+| `ADMIN_USERNAME` | Optional | *(empty)* | Auto-seeds (or restores) the initial Admin account on startup when paired with `ADMIN_PASSWORD`. |
+| `ADMIN_PASSWORD` | Optional | *(empty)* | Initial password for `ADMIN_USERNAME`. |
+| `YOUTUBE_API_KEY` | Optional | *(empty)* | Optional free YouTube Data API v3 key for extra metadata resilience; app runs completely keyless without it. |
+| `MYMEMORY_EMAIL` | Optional | *(empty)* | Optional contact email passed to MyMemory translation API (`de` param) to raise free daily word quota. |
+| `PGLITE_DATA_DIR` | Optional | `.data/pglite` | Custom directory for local embedded PGlite storage (useful for isolated test runs). |
+| `MAX_ROOMS` | Optional | `50` | Maximum concurrent persisted rooms. |
+| `MAX_USERS_PER_ROOM` | Optional | `30` | Maximum simultaneous listeners per room. |
+| `MAX_PLAYLIST_IMPORT` | Optional | `100` | Maximum tracks imported in a single playlist or batch paste. |
+| `MAX_CHAT_MESSAGES` | Optional | `100` | Maximum retained chat messages per room. |
+
+---
+
+## Free Production Deployment (Neon Postgres + Render)
+
+### 1. Provision Neon Postgres (Free Tier)
+1. Create a free project at [neon.tech](https://neon.tech) in a region close to your Render service.
+2. Open **Connection Details**, toggle **Pooled connection** (hostname contains `-pooler`), and copy the URI (`postgresql://...?sslmode=require`).
+3. SQL migrations in `migrations/` run automatically on startup and are recorded in `schema_migrations`. `pg.Pool` is capped at `max: 5` with exponential retry backoff for Neon's free-tier auto-suspend wakeups.
+
+### 2. Deploy on Render (Free Web Service)
+1. Connect your GitHub repository via **New + -> Web Service**.
+2. Set:
    - **Runtime**: `Node` (Node 20+)
    - **Instance Type**: `Free`
-   - **Build Command**: `npm install` (or `npm install && npm run build` to pre-bundle static frontend assets for lowest RAM use on the 512 MB free tier)
+   - **Build Command**: `npm install && npm run build`
    - **Start Command**: `npm start`
    - **Health Check Path**: `/health`
-3. Add the following **Environment Variables** in Render:
-   - `NODE_ENV` = `production`
-   - `DATABASE_URL` = *(paste your pooled Neon connection string)*
-   - `SESSION_SECRET` = *(generate a long random 32+ character string, e.g. `openssl rand -hex 32`)*
-   - `ADMIN_USERNAME` = *(your admin username, e.g. `admin`)*
-   - `ADMIN_PASSWORD` = *(a strong password, 12+ characters)*
-   - *(Optional)* `YOUTUBE_API_KEY` = *(free YouTube Data API v3 key if you want an extra metadata layer; not required)*
-   - *(Optional)* `MAX_ROOMS` (`50`), `MAX_USERS_PER_ROOM` (`30`), `MAX_PLAYLIST_IMPORT` (`100`)
-4. Click **Create Web Service**. Render installs dependencies, runs the SQL migrations on startup, seeds your admin user, and binds automatically to `process.env.PORT`.
+3. Configure environment variables: `NODE_ENV=production`, `DATABASE_URL`, `SESSION_SECRET`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` (plus optional caps/keys).
+4. Sign in as Admin, open the **Admin** tab, and create user accounts for your group.
 
-### 4. Create Your First Users
-1. Open your deployed Render URL and sign in with `ADMIN_USERNAME` and `ADMIN_PASSWORD` (there is no public signup page).
-2. Click **Admin** in the top bar.
-3. Use **Create User Account** to add accounts for your friends and share their credentials privately.
-4. From the Admin console you can also reset passwords, disable or delete accounts (immediately revoking their sessions and sockets), and see who is currently online and in which room.
-
-### 5. Keep the Service Awake (Optional Free Uptime Pinger)
-Render's free Web Service sleeps after ~15 minutes of inactivity. To keep it warm during listening hours, configure a free monitor on **UptimeRobot**, **cron-job.org**, or **Better Stack**:
-- **URL**: `https://<your-service>.onrender.com/health`
-- **Interval**: Every 10–14 minutes
-- **Method**: `GET` (expects HTTP `200`)
-
-`/health` returns immediately from memory without querying Neon, so it keeps your web process responsive while still allowing Neon to auto-suspend when nobody is actively using the app.
-
----
-
-## Local Development & Automated Tests
-
-```bash
-npm install
-npm test          # Runs node:test suites for sync engine, permissions, and URL/SSRF parsers
-npm run dev       # Starts Express + Socket.IO + Vite on http://localhost:3000
-```
-
-> If `DATABASE_URL` is left blank locally, PulseRoom automatically uses embedded PostgreSQL (`@electric-sql/pglite` in `.data/pglite`) executing the exact same SQL migrations and queries. If `ADMIN_USERNAME`/`ADMIN_PASSWORD` are unset on first local run, an inline first-run Admin Setup form appears once and locks permanently after creation.
+### 3. Optional Keep-Awake Pinger
+Render's free tier spins down after ~15 minutes of inactivity. Point a free monitor (UptimeRobot, cron-job.org, Better Stack) at `GET https://<your-service>.onrender.com/health` every 10–14 minutes. `/health` responds immediately from memory without touching Postgres, keeping the web process warm while still allowing Neon to auto-suspend when idle.
 
 ---
 
 ## Known Limitations
 
-- **Render Free Tier Sleep & Cold Starts**: Without an external uptime pinger (or after monthly free hours reset), Render spins the service down after ~15 minutes of inactivity. Waking from sleep takes 20–50 seconds. PulseRoom handles this gracefully by showing a *"Server waking up, reconnecting..."* screen with an automatic retry countdown and restoring all persisted rooms, queues, and playback timestamps from Neon Postgres once awake.
-- **Spotify Matched Through YouTube**: Because no paid APIs or Spotify Premium accounts are used, Spotify track/album/playlist links are resolved via Spotify's public oEmbed/embed metadata and matched to YouTube videos (`"artist - title"`). Occasional mismatches (e.g. live versions or covers) can happen; every Spotify-originated track displays a **"Playing via YouTube"** notice. If Spotify blocks scraping on a playlist, PulseRoom automatically opens a **"Track List"** tab where you can paste song names (one per line) to match on YouTube.
-- **Embed-Blocked YouTube Videos**: Playback strictly uses the official YouTube IFrame Player API. Some music labels disable third-party embedding (`error 101` / `150`). When encountered, PulseRoom automatically skips to the next queued track and displays a toast notification to the room.
-- **Keyless Lookups from Datacenter IPs**: Keyless metadata scraping (`youtube-sr` and Spotify's public embed page) can occasionally be throttled or return different markup from cloud datacenter IPs like Render. All lookups are cached in Postgres with a TTL, use timeouts and retries, fall back to YouTube oEmbed where possible, and optionally accept a free `YOUTUBE_API_KEY` if you want additional resilience.
-- **Mobile Browser Autoplay**: Mobile and desktop browsers block unmuted video/audio autoplay until a user gesture occurs. Every room displays a one-time **"Tap to join the music"** overlay to unlock audio and jump straight to the synchronized timestamp.
+- **Render Free Tier Cold Starts**: Without an external pinger, waking a sleeping service takes 20–50 seconds. PulseRoom displays a *"Server waking up, reconnecting..."* overlay with exponential backoff and restores rooms, queues, and playback timestamps from Postgres once online.
+- **Spotify Matched via YouTube**: Spotify links are resolved via public oEmbed/embed metadata and matched to YouTube (`"artist - title"`). Matched tracks display a **"Playing via YouTube"** badge. If Spotify blocks embed scraping on a playlist, PulseRoom offers a **Track List** fallback tab for batch line matching.
+- **Embed-Restricted YouTube Videos**: Playback strictly uses the official YouTube IFrame Player API. Videos with embedding disabled (`error 101` / `150`) are skipped automatically with a room-wide toast notification.
+- **Browser Autoplay Policies**: Modern desktop and mobile browsers block unmuted audio until a user gesture occurs. Every room shows a one-time **"Tap to join the music"** prompt to unlock audio and jump straight to the synchronized timestamp.

@@ -1,6 +1,7 @@
 import { LogOut, Moon, Sun } from 'lucide-react';
 import type { AuthUser, UserStatusPreference } from '../shared/types';
 import type { Theme } from '../hooks/useTheme';
+import { PWAInstallButton } from './PWAInstallButton';
 import { UserStatusPopover } from './UserStatusPopover';
 
 export type AppView = 'lobby' | 'room' | 'stats' | 'admin';
@@ -104,8 +105,9 @@ export function TopBar({
           <div />
         )}
 
-        {/* Zone 3: Theme switch + Discord-style account/status menu + sign out */}
+        {/* Zone 3: PWA install + Theme switch + Discord-style account/status menu + sign out */}
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          <PWAInstallButton />
           <button
             type="button"
             onClick={onToggleTheme}

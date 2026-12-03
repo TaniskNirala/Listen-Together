@@ -1,13 +1,33 @@
+import { Readable } from 'node:stream';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { requireAuth } from '../auth';
 import { searchYouTube } from '../providers';
+import {
+  invalidateCachedAudioStream,
+  resolveYouTubeAudioStream,
+} from '../providers/audioStream';
 import { lookupTrackLyrics } from '../providers/lyrics';
+import {
+  isAllowedAudioStreamUrl,
+  sanitizeByteRangeHeader,
+} from '../../shared/backgroundPlayback';
 import { LYRICS_LANGUAGE_CODES } from '../../shared/lyrics';
 import { logger } from '../logger';
 
 const router = Router();
 router.use(requireAuth);
+
+const streamRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 160,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many audio stream requests. Please try again shortly.' },
+});
+
+const youtubeIdParamSchema = z.string().regex(/^[a-zA-Z0-9_-]{11}$/);
 
 const searchSchema = z.object({
   q: z.string().trim().min(1).max(160),
@@ -63,6 +83,118 @@ router.get('/lyrics', async (req, res) => {
       message: err instanceof Error ? err.message : String(err),
     });
     res.status(500).json({ error: 'Lyrics lookup is temporarily unavailable.' });
+  }
+});
+
+router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
+  const parsedId = youtubeIdParamSchema.safeParse(req.params.youtubeId);
+  if (!parsedId.success) {
+    res.status(400).json({ error: 'Invalid track ID.' });
+    return;
+  }
+
+  const youtubeId = parsedId.data;
+  const safeRange = sanitizeByteRangeHeader(
+    typeof req.headers.range === 'string' ? req.headers.range : undefined
+  );
+
+  const abortController = new AbortController();
+  const handleClose = () => abortController.abort();
+  req.on('close', handleClose);
+
+  try {
+    let resolved = await resolveYouTubeAudioStream(youtubeId);
+    if (!resolved || !isAllowedAudioStreamUrl(resolved.url)) {
+      res.status(404).json({ error: 'Direct audio stream unavailable for this track.' });
+      return;
+    }
+
+    const fetchUpstream = async (target: NonNullable<typeof resolved>) => {
+      const headers: Record<string, string> = {
+        'User-Agent': target.userAgent,
+      };
+      if (safeRange) {
+        headers.Range = safeRange;
+      }
+      return fetch(target.url, {
+        headers,
+        redirect: 'error',
+        signal: abortController.signal,
+      });
+    };
+
+    let upstream = await fetchUpstream(resolved);
+
+    // Retry once with a freshly resolved URL if a cached signed URL expired
+    if (upstream.status === 403 || upstream.status === 410) {
+      invalidateCachedAudioStream(youtubeId);
+      resolved = await resolveYouTubeAudioStream(youtubeId, { forceRefresh: true });
+      if (!resolved || !isAllowedAudioStreamUrl(resolved.url)) {
+        res.status(404).json({ error: 'Direct audio stream unavailable for this track.' });
+        return;
+      }
+      upstream = await fetchUpstream(resolved);
+    }
+
+    if (!upstream.ok && upstream.status !== 206) {
+      res.status(502).json({ error: 'Audio stream is temporarily unavailable.' });
+      return;
+    }
+
+    const upstreamType = (upstream.headers.get('content-type') || resolved.mimeType)
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (!upstreamType.startsWith('audio/')) {
+      res.status(502).json({ error: 'Unexpected media stream format.' });
+      return;
+    }
+
+    const statusCode = upstream.status === 206 ? 206 : 200;
+    res.status(statusCode);
+    res.setHeader('Content-Type', upstreamType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength && /^\d+$/.test(contentLength)) {
+      res.setHeader('Content-Length', contentLength);
+    }
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange && /^bytes \d+-\d+\/(\d+|\*)$/.test(contentRange)) {
+      res.setHeader('Content-Range', contentRange);
+    }
+
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as import('node:stream/web').ReadableStream
+    );
+    nodeStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.end();
+      }
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    if (abortController.signal.aborted) {
+      return;
+    }
+    logger.warn('music_audio_stream_error', {
+      youtubeId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'Audio stream is temporarily unavailable.' });
+    }
+  } finally {
+    req.off('close', handleClose);
   }
 });
 

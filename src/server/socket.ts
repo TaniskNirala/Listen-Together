@@ -564,8 +564,8 @@ export function attachSocketServer(
       origin: true,
       credentials: true,
     },
-    pingInterval: 20_000,
-    pingTimeout: 20_000,
+    pingInterval: 25_000,
+    pingTimeout: 60_000,
     transports: ['websocket', 'polling'],
   });
 

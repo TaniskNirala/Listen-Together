@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/shared/sync.test.ts src/shared/validation.test.ts src/shared/presence.test.ts src/shared/notificationSound.test.ts src/shared/autoplay.test.ts src/shared/autoPause.test.ts src/shared/nicknames.test.ts src/shared/queueOrder.test.ts src/shared/likesAndInvites.test.ts src/shared/listeningStats.test.ts src/shared/milestones.test.ts src/shared/playerViewMode.test.ts src/shared/userStatus.test.ts src/shared/lyrics.test.ts src/shared/chatActions.test.ts src/server/permissions.test.ts src/server/providers/parsers.test.ts src/server/providers/youtubeSearchParsers.test.ts src/server/config.test.ts"
+    "test": "tsx --test src/shared/sync.test.ts src/shared/validation.test.ts src/shared/presence.test.ts src/shared/notificationSound.test.ts src/shared/autoplay.test.ts src/shared/autoPause.test.ts src/shared/nicknames.test.ts src/shared/queueOrder.test.ts src/shared/likesAndInvites.test.ts src/shared/listeningStats.test.ts src/shared/milestones.test.ts src/shared/playerViewMode.test.ts src/shared/userStatus.test.ts src/shared/lyrics.test.ts src/shared/chatActions.test.ts src/shared/backgroundPlayback.test.ts src/server/permissions.test.ts src/server/providers/parsers.test.ts src/server/providers/youtubeSearchParsers.test.ts src/server/config.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.0",
@@ -47,6 +47,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

@@ -25,6 +25,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
+import { primeAudioElementInGesture } from '../lib/backgroundAudio';
 import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
 import {
   getPlayerViewModeSummary,
@@ -534,6 +535,7 @@ export function RoomView({
             {/* Video / Audio / Lyrics Stage + Floating Emoji Reactions */}
             <div className="relative">
               <YouTubeSyncPlayer
+                roomName={room.name}
                 playback={room.playback}
                 viewMode={playerViewMode}
                 displayPosSec={effectiveSeekVal}
@@ -543,6 +545,9 @@ export function RoomView({
                 audioUnlocked={audioUnlocked}
                 getEstimatedServerNowMs={getEstimatedServerNowMs}
                 onUnlockAudio={() => setAudioUnlocked(true)}
+                onPlay={onPlay}
+                onPause={onPause}
+                onSkip={onSkip}
                 onTrackEnded={onTrackEnded}
                 onEmbedError={onEmbedError}
                 onDurationDiscovered={onDurationDiscovered}
@@ -778,6 +783,9 @@ export function RoomView({
                     if (room.playback.isPlaying) {
                       onPause();
                     } else {
+                      primeAudioElementInGesture(
+                        document.querySelector<HTMLAudioElement>('[data-testid="native-audio-player"]')
+                      );
                       setAudioUnlocked(true);
                       onPlay();
                     }

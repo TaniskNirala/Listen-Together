@@ -98,8 +98,15 @@ function loadYouTubeIframeApi(): Promise<void> {
   return ytApiPromise;
 }
 
-function buildAudioStreamUrl(youtubeId: string): string {
-  return `/api/music/stream/${encodeURIComponent(youtubeId)}`;
+function buildAudioStreamUrl(
+  track: Pick<NonNullable<RoomPlaybackState['currentTrack']>, 'youtubeId' | 'title' | 'artist' | 'durationSec'>
+): string {
+  const params = new URLSearchParams();
+  if (track.title) params.set('title', track.title.slice(0, 180));
+  if (track.artist) params.set('artist', track.artist.slice(0, 120));
+  if (track.durationSec > 0) params.set('durationSec', String(Math.round(track.durationSec)));
+  const qs = params.toString();
+  return `/api/music/stream/${encodeURIComponent(track.youtubeId)}${qs ? `?${qs}` : ''}`;
 }
 
 interface YouTubeSyncPlayerProps {
@@ -155,6 +162,10 @@ export function YouTubeSyncPlayer({
   const pendingAudioSeekRef = useRef<number | null>(null);
   const ytResumeAttemptsRef = useRef(0);
   const ytResumeTimerRef = useRef<number | null>(null);
+  const audioResumeAttemptsRef = useRef(0);
+  const audioResumeTimerRef = useRef<number | null>(null);
+  const manualLocalPauseRef = useRef(false);
+  const failedStreamVideoIdRef = useRef<string | null>(null);
 
   const playbackRef = useRef(playback);
   const audioUnlockedRef = useRef(audioUnlocked);
@@ -181,21 +192,30 @@ export function YouTubeSyncPlayer({
   );
   // Tracks the youtubeId if direct audio streaming failed for the current song so we fall back cleanly
   const [failedStreamVideoId, setFailedStreamVideoId] = useState<string | null>(null);
+  // Tracks the youtubeId if YouTube blocked iframe video embedding (101/150) while native audio works
+  const [embedBlockedVideoId, setEmbedBlockedVideoId] = useState<string | null>(null);
 
   const currentTrack = playback.currentTrack;
   const hasTrack = Boolean(currentTrack);
   const nativeStreamFailed = Boolean(
     currentTrack && failedStreamVideoId === currentTrack.youtubeId
   );
+  const youtubeEmbedBlocked = Boolean(
+    currentTrack && embedBlockedVideoId === currentTrack.youtubeId
+  );
 
-  const activeEngine: PlaybackEngine = choosePlaybackEngine({
-    hasTrack,
-    viewMode,
-    isDocumentHidden,
-    nativeStreamFailed,
-  });
+  const activeEngine: PlaybackEngine =
+    youtubeEmbedBlocked && !nativeStreamFailed
+      ? 'audio'
+      : choosePlaybackEngine({
+          hasTrack,
+          viewMode,
+          isDocumentHidden,
+          nativeStreamFailed,
+        });
   const activeEngineRef = useRef<PlaybackEngine>(activeEngine);
   activeEngineRef.current = activeEngine;
+  failedStreamVideoIdRef.current = failedStreamVideoId;
 
   useEffect(() => {
     setArtworkFailed(false);
@@ -206,7 +226,10 @@ export function YouTubeSyncPlayer({
     if (failedStreamVideoId && currentTrack?.youtubeId !== failedStreamVideoId) {
       setFailedStreamVideoId(null);
     }
-  }, [currentTrack?.youtubeId, failedStreamVideoId]);
+    if (embedBlockedVideoId && currentTrack?.youtubeId !== embedBlockedVideoId) {
+      setEmbedBlockedVideoId(null);
+    }
+  }, [currentTrack?.youtubeId, failedStreamVideoId, embedBlockedVideoId]);
 
   playbackRef.current = playback;
   audioUnlockedRef.current = audioUnlocked;
@@ -237,11 +260,54 @@ export function YouTubeSyncPlayer({
     });
   };
 
-  // Track visibility transitions (minimizing Chrome, switching apps, locking phone screen)
+  // Track visibility transitions and immediately hand off Video -> native <audio> synchronously
+  // inside visibilitychange so mobile Chrome grants background audio focus before suspending the tab
   useEffect(() => {
     const syncVisibility = () => {
       const hidden = document.visibilityState === 'hidden';
       setIsDocumentHidden(hidden);
+
+      if (hidden) {
+        const current = playbackRef.current;
+        const track = current.currentTrack;
+        const audioEl = nativeAudioRef.current;
+        if (
+          track &&
+          current.isPlaying &&
+          audioUnlockedRef.current &&
+          !manualLocalPauseRef.current &&
+          failedStreamVideoIdRef.current !== track.youtubeId &&
+          audioEl
+        ) {
+          // Pause YouTube iframe immediately and start/continue native <audio> synchronously
+          try {
+            playerRef.current?.pauseVideo();
+            playerRef.current?.mute();
+          } catch {
+            // ignore
+          }
+          const expected = computeServerExpectedSec();
+          const streamUrl = buildAudioStreamUrl(track);
+          const needsLoad =
+            loadedAudioTrackIdRef.current !== track.id ||
+            loadedAudioVideoIdRef.current !== track.youtubeId ||
+            !audioEl.getAttribute('src')?.includes(track.youtubeId);
+          if (needsLoad) {
+            loadedAudioTrackIdRef.current = track.id;
+            loadedAudioVideoIdRef.current = track.youtubeId;
+            pendingAudioSeekRef.current = expected;
+            audioEl.volume = Math.min(1, Math.max(0, volumeRef.current / 100));
+            audioEl.muted = mutedRef.current;
+            audioEl.src = streamUrl;
+            audioEl.load();
+          }
+          if (audioEl.paused) {
+            void audioEl.play().catch(() => {
+              // Handled on canplay
+            });
+          }
+        }
+      }
     };
 
     syncVisibility();
@@ -315,6 +381,7 @@ export function YouTubeSyncPlayer({
         return 0;
       },
       onPlay: () => {
+        manualLocalPauseRef.current = false;
         callbacksRef.current.onUnlockAudio();
         callbacksRef.current.onPlay?.();
       },
@@ -328,11 +395,24 @@ export function YouTubeSyncPlayer({
         callbacksRef.current.onSeekToTimestamp(positionSec);
       },
       onLocalResume: () => {
+        manualLocalPauseRef.current = false;
         if (activeEngineRef.current === 'audio') {
           void nativeAudioRef.current?.play().catch(() => {});
         } else {
           try {
             playerRef.current?.playVideo();
+          } catch {
+            // ignore
+          }
+        }
+      },
+      onLocalPause: () => {
+        manualLocalPauseRef.current = true;
+        if (activeEngineRef.current === 'audio') {
+          nativeAudioRef.current?.pause();
+        } else {
+          try {
+            playerRef.current?.pauseVideo();
           } catch {
             // ignore
           }
@@ -491,6 +571,14 @@ export function YouTubeSyncPlayer({
             if (e.data === 100 || e.data === 101 || e.data === 150) {
               const currentTrackNow = playbackRef.current.currentTrack;
               if (currentTrackNow) {
+                if (
+                  (e.data === 101 || e.data === 150) &&
+                  failedStreamVideoIdRef.current !== currentTrackNow.youtubeId
+                ) {
+                  // Video embed is blocked by the owner, but native audio can still play the track
+                  setEmbedBlockedVideoId(currentTrackNow.youtubeId);
+                  return;
+                }
                 callbacksRef.current.onEmbedError(currentTrackNow.id);
               }
             }
@@ -577,9 +665,50 @@ export function YouTubeSyncPlayer({
       }
     };
 
+    const clearAudioResumeTimer = () => {
+      if (audioResumeTimerRef.current !== null) {
+        window.clearTimeout(audioResumeTimerRef.current);
+        audioResumeTimerRef.current = null;
+      }
+    };
+
     const handlePlaying = () => {
       if (activeEngineRef.current === 'audio') {
+        clearAudioResumeTimer();
+        audioResumeAttemptsRef.current = 0;
         setBuffering(false);
+      }
+    };
+
+    const handlePause = () => {
+      if (activeEngineRef.current !== 'audio') return;
+      if (manualLocalPauseRef.current) return;
+      if (audioEl.ended) return;
+      const current = playbackRef.current;
+      const retryDelay = getBackgroundResumeRetryDelayMs({
+        isPlaying: current.isPlaying,
+        audioUnlocked: audioUnlockedRef.current,
+        attemptsSoFar: audioResumeAttemptsRef.current,
+      });
+      if (retryDelay !== null && current.currentTrack) {
+        audioResumeAttemptsRef.current += 1;
+        clearAudioResumeTimer();
+        audioResumeTimerRef.current = window.setTimeout(() => {
+          audioResumeTimerRef.current = null;
+          if (
+            activeEngineRef.current !== 'audio' ||
+            manualLocalPauseRef.current ||
+            !playbackRef.current.isPlaying ||
+            !audioUnlockedRef.current ||
+            !audioEl.paused ||
+            audioEl.ended
+          ) {
+            return;
+          }
+          void audioEl.play().catch(() => {
+            // ignore
+          });
+        }, retryDelay);
       }
     };
 
@@ -605,6 +734,7 @@ export function YouTubeSyncPlayer({
       if (!currentTrackNow) return;
       // Ignore empty src errors during teardown
       if (!audioEl.getAttribute('src')?.includes('/api/music/stream/')) return;
+      clearAudioResumeTimer();
       setBuffering(false);
       loadedAudioTrackIdRef.current = null;
       loadedAudioVideoIdRef.current = null;
@@ -614,14 +744,17 @@ export function YouTubeSyncPlayer({
     audioEl.addEventListener('loadedmetadata', handleLoadedMetadata);
     audioEl.addEventListener('canplay', handleCanPlay);
     audioEl.addEventListener('playing', handlePlaying);
+    audioEl.addEventListener('pause', handlePause);
     audioEl.addEventListener('waiting', handleWaiting);
     audioEl.addEventListener('ended', handleEnded);
     audioEl.addEventListener('error', handleError);
 
     return () => {
+      clearAudioResumeTimer();
       audioEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
       audioEl.removeEventListener('canplay', handleCanPlay);
       audioEl.removeEventListener('playing', handlePlaying);
+      audioEl.removeEventListener('pause', handlePause);
       audioEl.removeEventListener('waiting', handleWaiting);
       audioEl.removeEventListener('ended', handleEnded);
       audioEl.removeEventListener('error', handleError);
@@ -700,7 +833,7 @@ export function YouTubeSyncPlayer({
 
       if (!audioEl) return;
 
-      const streamUrl = buildAudioStreamUrl(track.youtubeId);
+      const streamUrl = buildAudioStreamUrl(track);
       const audioTrackChanged =
         loadedAudioTrackIdRef.current !== track.id ||
         loadedAudioVideoIdRef.current !== track.youtubeId ||
@@ -712,7 +845,15 @@ export function YouTubeSyncPlayer({
         return;
       }
 
+      if (playback.isPlaying && manualLocalPauseRef.current) {
+        return;
+      }
+      if (!playback.isPlaying) {
+        manualLocalPauseRef.current = false;
+      }
+
       if (audioTrackChanged) {
+        manualLocalPauseRef.current = false;
         loadedAudioTrackIdRef.current = track.id;
         loadedAudioVideoIdRef.current = track.youtubeId;
         pendingAudioSeekRef.current = expectedSec;
@@ -954,6 +1095,7 @@ export function YouTubeSyncPlayer({
   }, [playerReady, audioUnlocked]);
 
   const handleTapJoin = () => {
+    manualLocalPauseRef.current = false;
     onUnlockAudio();
     const current = playbackRef.current;
 
@@ -968,7 +1110,7 @@ export function YouTubeSyncPlayer({
         pendingAudioSeekRef.current = expected;
         audioEl.volume = Math.min(1, Math.max(0, volume / 100));
         audioEl.muted = muted;
-        audioEl.src = buildAudioStreamUrl(current.currentTrack.youtubeId);
+        audioEl.src = buildAudioStreamUrl(current.currentTrack);
         audioEl.load();
         if (current.isPlaying) {
           setBuffering(true);
@@ -1026,7 +1168,7 @@ export function YouTubeSyncPlayer({
         data-testid="native-audio-player"
         preload="auto"
         playsInline
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Silent keep-alive <audio> anchor used strictly during YouTube IFrame fallback */}
@@ -1036,7 +1178,7 @@ export function YouTubeSyncPlayer({
         loop
         playsInline
         aria-hidden="true"
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Official YouTube IFrame Player mount (visible in Video mode or automatic fallback) */}
@@ -1121,7 +1263,9 @@ export function YouTubeSyncPlayer({
                 </span>
                 <span className="font-medium text-slate-200">
                   {isActivelyPlaying
-                    ? 'Playing audio · Background ready'
+                    ? activeEngine === 'audio'
+                      ? 'Playing audio · Background ready'
+                      : 'Playing via YouTube'
                     : playback.isPlaying
                     ? 'Ready to listen'
                     : playback.autoPausedReason

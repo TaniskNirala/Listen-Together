@@ -177,8 +177,22 @@ async function bootstrap() {
   const hasBuiltDist = fs.existsSync(path.join(distDir, 'index.html'));
 
   if (config.isProduction && hasBuiltDist) {
-    app.use(express.static(distDir, { maxAge: '1h' }));
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'manifest.webmanifest') {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (base === 'sw.js' || base === 'registerSW.js' || base === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
     logger.info('frontend_mode', { mode: 'static_dist', distDir });

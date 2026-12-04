@@ -86,6 +86,44 @@ router.get('/lyrics', async (req, res) => {
   }
 });
 
+const streamHintSchema = z.object({
+  title: z.string().trim().max(200).optional(),
+  artist: z.string().trim().max(140).optional(),
+  durationSec: z.coerce.number().min(0).max(86_400).optional(),
+});
+
+async function fetchAllowlistedMediaStream(
+  initialUrl: string,
+  headers: Record<string, string>,
+  signal: AbortSignal
+): Promise<globalThis.Response | null> {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop < 3; hop += 1) {
+    if (!isAllowedAudioStreamUrl(currentUrl)) return null;
+    const response = await fetch(currentUrl, {
+      headers,
+      redirect: 'manual',
+      signal,
+    });
+    if (
+      response.status === 301 ||
+      response.status === 302 ||
+      response.status === 303 ||
+      response.status === 307 ||
+      response.status === 308
+    ) {
+      const location = response.headers.get('location');
+      if (!location) return null;
+      const nextUrl = new URL(location, currentUrl).toString();
+      if (!isAllowedAudioStreamUrl(nextUrl)) return null;
+      currentUrl = nextUrl;
+      continue;
+    }
+    return response;
+  }
+  return null;
+}
+
 router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
   const parsedId = youtubeIdParamSchema.safeParse(req.params.youtubeId);
   if (!parsedId.success) {
@@ -94,6 +132,8 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
   }
 
   const youtubeId = parsedId.data;
+  const parsedHint = streamHintSchema.safeParse(req.query);
+  const hint = parsedHint.success ? parsedHint.data : undefined;
   const safeRange = sanitizeByteRangeHeader(
     typeof req.headers.range === 'string' ? req.headers.range : undefined
   );
@@ -103,7 +143,7 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
   req.on('close', handleClose);
 
   try {
-    let resolved = await resolveYouTubeAudioStream(youtubeId);
+    let resolved = await resolveYouTubeAudioStream(youtubeId, { hint });
     if (!resolved || !isAllowedAudioStreamUrl(resolved.url)) {
       res.status(404).json({ error: 'Direct audio stream unavailable for this track.' });
       return;
@@ -116,19 +156,15 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
       if (safeRange) {
         headers.Range = safeRange;
       }
-      return fetch(target.url, {
-        headers,
-        redirect: 'error',
-        signal: abortController.signal,
-      });
+      return fetchAllowlistedMediaStream(target.url, headers, abortController.signal);
     };
 
     let upstream = await fetchUpstream(resolved);
 
     // Retry once with a freshly resolved URL if a cached signed URL expired
-    if (upstream.status === 403 || upstream.status === 410) {
+    if (!upstream || upstream.status === 403 || upstream.status === 410) {
       invalidateCachedAudioStream(youtubeId);
-      resolved = await resolveYouTubeAudioStream(youtubeId, { forceRefresh: true });
+      resolved = await resolveYouTubeAudioStream(youtubeId, { forceRefresh: true, hint });
       if (!resolved || !isAllowedAudioStreamUrl(resolved.url)) {
         res.status(404).json({ error: 'Direct audio stream unavailable for this track.' });
         return;
@@ -136,7 +172,7 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
       upstream = await fetchUpstream(resolved);
     }
 
-    if (!upstream.ok && upstream.status !== 206) {
+    if (!upstream || (!upstream.ok && upstream.status !== 206)) {
       res.status(502).json({ error: 'Audio stream is temporarily unavailable.' });
       return;
     }

@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAudioFallbackSearchQuery,
   buildMediaSessionMetadataInput,
   choosePlaybackEngine,
   computeMediaSessionPositionState,
   getBackgroundResumeRetryDelayMs,
   isAllowedAudioStreamUrl,
+  MIN_FALLBACK_MATCH_SCORE,
   sanitizeByteRangeHeader,
+  scoreAudioFallbackCandidate,
 } from './backgroundPlayback';
 
 test('choosePlaybackEngine prefers native audio in audio and lyrics modes', () => {
@@ -115,11 +118,16 @@ test('getBackgroundResumeRetryDelayMs backs off and stops after max attempts', (
   );
 });
 
-test('isAllowedAudioStreamUrl permits only HTTPS *.googlevideo.com hosts', () => {
+test('isAllowedAudioStreamUrl permits only HTTPS allowlisted media hosts', () => {
   assert.equal(
     isAllowedAudioStreamUrl('https://rr3---sn-ab5l6nzy.googlevideo.com/videoplayback?itag=140'),
     true
   );
+  assert.equal(
+    isAllowedAudioStreamUrl('https://aac.saavncdn.com/017/b351bcdd5a862660b13f2c6fca2f5f0b_160.mp4'),
+    true
+  );
+  assert.equal(isAllowedAudioStreamUrl('http://aac.saavncdn.com/017/file.mp4'), false);
   assert.equal(isAllowedAudioStreamUrl('http://rr3.googlevideo.com/videoplayback'), false);
   assert.equal(isAllowedAudioStreamUrl('https://googlevideo.com/videoplayback'), false);
   assert.equal(isAllowedAudioStreamUrl('https://127.0.0.1/videoplayback'), false);
@@ -135,4 +143,45 @@ test('sanitizeByteRangeHeader allows valid single byte ranges and rejects malfor
   assert.equal(sanitizeByteRangeHeader('bytes=0-10, 20-30'), null);
   assert.equal(sanitizeByteRangeHeader('items=0-5'), null);
   assert.equal(sanitizeByteRangeHeader(undefined), null);
+});
+
+test('buildAudioFallbackSearchQuery strips YouTube noise cleanly', () => {
+  assert.equal(
+    buildAudioFallbackSearchQuery('Ishq Wala Love - Vishal-Shekhar (Lyrics) | 7clouds Hindi', '7clouds Hindi'),
+    'Ishq Wala Love Vishal Shekhar'
+  );
+  assert.equal(
+    buildAudioFallbackSearchQuery('Shape of You (Official Music Video)', 'Ed Sheeran'),
+    'Shape of You Ed Sheeran'
+  );
+});
+
+test('scoreAudioFallbackCandidate accepts exact studio matches and hard-rejects karaoke/remixes', () => {
+  const studioScore = scoreAudioFallbackCandidate(
+    { title: 'Ishq Wala Love', subtitle: 'Vishal-Shekhar, Salim Merchant', durationSec: 258 },
+    { title: 'Ishq Wala Love - Vishal-Shekhar (Lyrics) | 7clouds Hindi', artist: '7clouds Hindi', durationSec: 258 }
+  );
+  assert.ok(studioScore >= MIN_FALLBACK_MATCH_SCORE, `expected >= ${MIN_FALLBACK_MATCH_SCORE}, got ${studioScore}`);
+
+  const karaokeScore = scoreAudioFallbackCandidate(
+    {
+      title: 'Blinding Lights (By The Weeknd) (Melody Karaoke Version)',
+      subtitle: 'ZZang KARAOKE',
+      durationSec: 201,
+    },
+    { title: 'The Weeknd - Blinding Lights (Official Audio)', artist: 'The Weeknd', durationSec: 200 }
+  );
+  assert.equal(karaokeScore, -1);
+
+  const technoScore = scoreAudioFallbackCandidate(
+    { title: 'Blinding Lights (Techno)', subtitle: 'Error404', durationSec: 154 },
+    { title: 'The Weeknd - Blinding Lights (Official Audio)', artist: 'The Weeknd', durationSec: 200 }
+  );
+  assert.equal(technoScore, -1);
+
+  const wrongDurScore = scoreAudioFallbackCandidate(
+    { title: 'Shape Of You', subtitle: 'Ed Sheeran', durationSec: 120 },
+    { title: 'Ed Sheeran - Shape of You (Official Music Video)', artist: 'Ed Sheeran', durationSec: 263 }
+  );
+  assert.equal(wrongDurScore, -1);
 });

@@ -1,4 +1,9 @@
-import { isAllowedAudioStreamUrl } from '../../shared/backgroundPlayback';
+import {
+  buildAudioFallbackSearchQuery,
+  isAllowedAudioStreamUrl,
+  MIN_FALLBACK_MATCH_SCORE,
+  scoreAudioFallbackCandidate,
+} from '../../shared/backgroundPlayback';
 import { logger } from '../logger';
 
 export interface ResolvedAudioStream {
@@ -7,6 +12,13 @@ export interface ResolvedAudioStream {
   contentLength: number | null;
   userAgent: string;
   expiresAtMs: number;
+  source: 'youtube' | 'studio_fallback';
+}
+
+export interface AudioResolveHint {
+  title?: string;
+  artist?: string;
+  durationSec?: number;
 }
 
 interface InnerTubeClientSpec {
@@ -56,8 +68,11 @@ const INNERTUBE_CLIENTS: readonly InnerTubeClientSpec[] = [
 ];
 
 const STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
+const FALLBACK_CACHE_TTL_MS = 60 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 200;
-const RESOLVE_TIMEOUT_MS = 6500;
+const RESOLVE_TIMEOUT_MS = 5500;
+const WEB_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
 const streamCache = new Map<string, ResolvedAudioStream>();
 const inFlightResolutions = new Map<string, Promise<ResolvedAudioStream | null>>();
@@ -79,11 +94,6 @@ function normalizeAudioMimeType(rawMimeType: string): string {
   return 'audio/mp4';
 }
 
-/**
- * Picks the best universally playable audio-only format.
- * Prefers AAC in MP4 (`audio/mp4`, e.g. itag 140 ~128kbps) because iOS Safari,
- * Android Chrome, and all desktop browsers play it natively with seamless Range seeking.
- */
 function pickBestAudioFormat(formats: AdaptiveFormat[]): AdaptiveFormat | null {
   const validAudio = formats.filter((f) => {
     if (!f.url || !f.mimeType) return false;
@@ -97,15 +107,12 @@ function pickBestAudioFormat(formats: AdaptiveFormat[]): AdaptiveFormat | null {
   const scoreFormat = (f: AdaptiveFormat): number => {
     const mime = (f.mimeType || '').toLowerCase();
     let score = 0;
-    // Strongly prefer MP4/AAC for 100% iOS Safari + Android Chrome compatibility
     if (mime.startsWith('audio/mp4')) score += 10_000;
     else if (mime.startsWith('audio/webm')) score += 4_000;
     else score += 1_000;
 
-    // Prefer default audio track if multiple dubbed tracks exist
     if (f.audioTrack?.audioIsDefault) score += 2_000;
 
-    // Prefer crisp ~128kbps-160kbps quality without excessive mobile bandwidth
     const bitrateKbps = Math.round((f.bitrate || 0) / 1000);
     if (bitrateKbps >= 96 && bitrateKbps <= 192) {
       score += 1_500 + bitrateKbps;
@@ -120,7 +127,7 @@ function pickBestAudioFormat(formats: AdaptiveFormat[]): AdaptiveFormat | null {
   return validAudio[0] ?? null;
 }
 
-async function resolveWithClient(
+async function resolveWithInnerTubeClient(
   youtubeId: string,
   spec: InnerTubeClientSpec
 ): Promise<ResolvedAudioStream | null> {
@@ -172,6 +179,110 @@ async function resolveWithClient(
       contentLength: Number.isSafeInteger(parsedLength) && parsedLength > 0 ? parsedLength : null,
       userAgent: spec.userAgent,
       expiresAtMs: Date.now() + ttlMs,
+      source: 'youtube',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+interface SaavnSearchResult {
+  title?: string;
+  subtitle?: string;
+  more_info?: {
+    duration?: string;
+    encrypted_media_url?: string;
+    artistMap?: {
+      primary_artists?: Array<{ name?: string }>;
+    };
+  };
+}
+
+/**
+ * Fallback studio AAC resolver when YouTube blocks datacenter IPs with LOGIN_REQUIRED.
+ * Uses strict title/artist/duration matching and hard-rejects karaoke/remix/cover knockoffs.
+ */
+async function resolveStudioFallbackAudio(
+  hint?: AudioResolveHint
+): Promise<ResolvedAudioStream | null> {
+  if (!hint?.title?.trim()) return null;
+  const query = buildAudioFallbackSearchQuery(hint.title, hint.artist);
+  if (query.length < 2) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS);
+  try {
+    const searchUrl = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=8&p=1&q=${encodeURIComponent(
+      query
+    )}`;
+    const searchRes = await fetch(searchUrl, {
+      headers: { 'User-Agent': WEB_USER_AGENT },
+      signal: controller.signal,
+    });
+    if (!searchRes.ok) return null;
+
+    const searchJson = (await searchRes.json()) as { results?: SaavnSearchResult[] };
+    const results = Array.isArray(searchJson.results) ? searchJson.results : [];
+    if (results.length === 0) return null;
+
+    let bestItem: SaavnSearchResult | null = null;
+    let bestScore = -1;
+    for (const item of results) {
+      if (!item.more_info?.encrypted_media_url) continue;
+      const primaryArtists = (item.more_info.artistMap?.primary_artists || [])
+        .map((a) => a.name || '')
+        .filter(Boolean)
+        .join(' ');
+      const score = scoreAudioFallbackCandidate(
+        {
+          title: item.title || '',
+          subtitle: `${item.subtitle || ''} ${primaryArtists}`.trim(),
+          durationSec: Number(item.more_info.duration || 0),
+        },
+        {
+          title: hint.title,
+          artist: hint.artist,
+          durationSec: hint.durationSec,
+        }
+      );
+      if (score > bestScore) {
+        bestScore = score;
+        bestItem = item;
+      }
+    }
+
+    if (!bestItem?.more_info?.encrypted_media_url || bestScore < MIN_FALLBACK_MATCH_SCORE) {
+      return null;
+    }
+
+    const tokenUrl = `https://www.jiosaavn.com/api.php?__call=song.generateAuthToken&url=${encodeURIComponent(
+      bestItem.more_info.encrypted_media_url
+    )}&bitrate=160&api_version=4&_format=json&ctx=web6dot0&_marker=0`;
+    const tokenRes = await fetch(tokenUrl, {
+      headers: { 'User-Agent': WEB_USER_AGENT },
+      signal: controller.signal,
+    });
+    if (!tokenRes.ok) return null;
+
+    const tokenJson = (await tokenRes.json()) as { status?: string; auth_url?: string };
+    if (tokenJson.status !== 'success' || !tokenJson.auth_url) return null;
+
+    const parsedAuth = new URL(tokenJson.auth_url);
+    const aacPath = parsedAuth.pathname.replace(/_96\.mp4$/i, '_160.mp4');
+    if (!/^\/[a-zA-Z0-9/_-]+\.mp4$/i.test(aacPath)) return null;
+
+    const aacUrl = `https://aac.saavncdn.com${aacPath}`;
+    if (!isAllowedAudioStreamUrl(aacUrl)) return null;
+
+    return {
+      url: aacUrl,
+      mimeType: 'audio/mp4',
+      contentLength: null,
+      userAgent: WEB_USER_AGENT,
+      expiresAtMs: Date.now() + FALLBACK_CACHE_TTL_MS,
+      source: 'studio_fallback',
     };
   } catch {
     return null;
@@ -194,7 +305,7 @@ export function invalidateCachedAudioStream(youtubeId: string): void {
 
 export async function resolveYouTubeAudioStream(
   youtubeId: string,
-  options?: { forceRefresh?: boolean }
+  options?: { forceRefresh?: boolean; hint?: AudioResolveHint }
 ): Promise<ResolvedAudioStream | null> {
   if (!/^[a-zA-Z0-9_-]{11}$/.test(youtubeId)) return null;
 
@@ -214,12 +325,19 @@ export async function resolveYouTubeAudioStream(
 
   const task = (async () => {
     for (const spec of INNERTUBE_CLIENTS) {
-      const resolved = await resolveWithClient(youtubeId, spec);
+      const resolved = await resolveWithInnerTubeClient(youtubeId, spec);
       if (resolved) {
         setCachedStream(youtubeId, resolved);
         return resolved;
       }
     }
+
+    const fallback = await resolveStudioFallbackAudio(options?.hint);
+    if (fallback) {
+      setCachedStream(youtubeId, fallback);
+      return fallback;
+    }
+
     logger.warn('audio_stream_resolve_unavailable', { youtubeId });
     return null;
   })();

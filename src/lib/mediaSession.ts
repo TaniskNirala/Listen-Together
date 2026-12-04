@@ -13,6 +13,7 @@ export interface MediaSessionActionCallbacks {
   onSkip: () => void;
   onSeek: (positionSec: number) => void;
   onLocalResume?: () => void;
+  onLocalPause?: () => void;
 }
 
 function getMediaSession(): MediaSession | null {
@@ -114,6 +115,8 @@ export function bindMediaSessionHandlers(
     const cb = getCallbacks();
     if (cb.canControl) {
       cb.onPause();
+    } else {
+      cb.onLocalPause?.();
     }
   });
 
@@ -121,6 +124,8 @@ export function bindMediaSessionHandlers(
     const cb = getCallbacks();
     if (cb.canControl) {
       cb.onPause();
+    } else {
+      cb.onLocalPause?.();
     }
   });
 

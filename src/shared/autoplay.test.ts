@@ -7,11 +7,13 @@ import {
   buildAutoplayTasteProfile,
   cloneDefaultAutoplayConfig,
   extractSongIdentity,
+  formatLikedAutoplayReason,
   normalizeArtistKey,
   rankAutoplayCandidates,
   sanitizeAutoplayConfig,
+  selectLikedSongsForAutoplay,
 } from './autoplay';
-import type { HistoryItem, Track } from './types';
+import type { HistoryItem, Track, TrackLikeRecord } from './types';
 
 function makeTrack(overrides: Partial<Track> & { youtubeId: string; title: string; artist: string }): Track {
   return {
@@ -584,6 +586,173 @@ test('rankAutoplayCandidates catches 3rd-party mashups mentioning recent artist 
 
   assert.equal(ranked[0].candidate.youtubeId, 'workout1');
 });
+
+test('sanitizeAutoplayConfig accepts liked mode cleanly', () => {
+  const cfg = sanitizeAutoplayConfig({ enabled: true, mode: 'liked' });
+  assert.equal(cfg.enabled, true);
+  assert.equal(cfg.mode, 'liked');
+});
+
+test('formatLikedAutoplayReason formats single, pair, and multi-member likes cleanly', () => {
+  assert.equal(formatLikedAutoplayReason([]), 'Liked songs');
+  assert.equal(formatLikedAutoplayReason(['Alex']), 'Liked by Alex');
+  assert.equal(formatLikedAutoplayReason(['Alex', 'Maya']), 'Liked by Alex & Maya');
+  assert.equal(formatLikedAutoplayReason(['Alex', 'Maya', 'Sam']), 'Liked by Alex +2 more');
+});
+
+test('selectLikedSongsForAutoplay picks unplayed liked songs, excludes current/queued/disliked/blocked, and cycles gracefully', () => {
+  const baseConfig = sanitizeAutoplayConfig({
+    enabled: true,
+    mode: 'liked',
+    blockedArtists: ['Blocked Singer'],
+    dislikedTracks: [
+      {
+        youtubeId: 'yt-disliked1',
+        title: 'Skip Me',
+        artist: 'Some Artist',
+        dislikedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+  });
+
+  const likes: TrackLikeRecord[] = [
+    {
+      youtubeId: 'yt-current01',
+      title: 'Currently Playing',
+      artist: 'Artist A',
+      durationSec: 210,
+      userId: 1,
+      username: 'Alex',
+      createdAt: '2026-12-01T10:00:00.000Z',
+    },
+    {
+      youtubeId: 'yt-queued001',
+      title: 'Already Queued',
+      artist: 'Artist B',
+      durationSec: 205,
+      userId: 1,
+      username: 'Alex',
+      createdAt: '2026-12-01T10:01:00.000Z',
+    },
+    {
+      youtubeId: 'yt-disliked1',
+      title: 'Skip Me',
+      artist: 'Some Artist',
+      durationSec: 195,
+      userId: 2,
+      username: 'Maya',
+      createdAt: '2026-12-01T10:02:00.000Z',
+    },
+    {
+      youtubeId: 'yt-blocked01',
+      title: 'Blocked Song',
+      artist: 'Blocked Singer - Topic',
+      durationSec: 200,
+      userId: 2,
+      username: 'Maya',
+      createdAt: '2026-12-01T10:03:00.000Z',
+    },
+    {
+      youtubeId: 'yt-fresh0001',
+      title: 'Midnight City',
+      artist: 'M83',
+      durationSec: 243,
+      userId: 1,
+      username: 'Alex',
+      createdAt: '2026-12-01T10:04:00.000Z',
+    },
+    {
+      youtubeId: 'yt-fresh0001',
+      title: 'Midnight City',
+      artist: 'M83',
+      durationSec: 243,
+      userId: 2,
+      username: 'Maya',
+      createdAt: '2026-12-01T10:05:00.000Z',
+    },
+    {
+      youtubeId: 'yt-fresh0002',
+      title: 'Resonance',
+      artist: 'HOME',
+      durationSec: 212,
+      userId: 2,
+      username: 'Maya',
+      createdAt: '2026-12-01T10:06:00.000Z',
+    },
+    {
+      youtubeId: 'yt-older0001',
+      title: 'Nightcall',
+      artist: 'Kavinsky',
+      durationSec: 258,
+      userId: 1,
+      username: 'Alex',
+      createdAt: '2026-12-01T10:07:00.000Z',
+    },
+  ];
+
+  const currentTrack = makeTrack({
+    youtubeId: 'yt-current01',
+    title: 'Currently Playing',
+    artist: 'Artist A',
+  });
+  const queue = [
+    makeTrack({
+      youtubeId: 'yt-queued001',
+      title: 'Already Queued',
+      artist: 'Artist B',
+    }),
+  ];
+  const history = makeHistory([
+    makeTrack({
+      youtubeId: 'yt-older0001',
+      title: 'Nightcall',
+      artist: 'Kavinsky',
+    }),
+  ]);
+
+  // Asking for 2 picks -> should choose the 2 fresh unplayed liked songs (yt-fresh0001, yt-fresh0002)
+  const picks2 = selectLikedSongsForAutoplay(likes, {
+    config: baseConfig,
+    currentTrack,
+    queue,
+    history,
+    count: 2,
+    jitterSeed: 42,
+  });
+  assert.equal(picks2.length, 2);
+  assert.deepEqual(
+    new Set(picks2.map((p) => p.youtubeId)),
+    new Set(['yt-fresh0001', 'yt-fresh0002'])
+  );
+  const consensusPick = picks2.find((p) => p.youtubeId === 'yt-fresh0001');
+  assert.equal(consensusPick?.reason, 'Liked by Alex & Maya');
+
+  // Asking for 3 picks -> fills the 3rd slot by cycling gracefully to the historical liked song (yt-older0001)
+  const picks3 = selectLikedSongsForAutoplay(likes, {
+    config: baseConfig,
+    currentTrack,
+    queue,
+    history,
+    count: 3,
+    jitterSeed: 42,
+  });
+  assert.equal(picks3.length, 3);
+  assert.equal(picks3[2].youtubeId, 'yt-older0001');
+  assert.equal(picks3[2].reason, 'Liked by Alex');
+
+  // Empty likes returns []
+  assert.deepEqual(
+    selectLikedSongsForAutoplay([], {
+      config: baseConfig,
+      currentTrack,
+      queue,
+      history,
+      count: 2,
+    }),
+    []
+  );
+});
+
 
 
 

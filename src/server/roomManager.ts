@@ -132,6 +132,7 @@ interface TrackLikeRow {
   youtube_id: string;
   title: string;
   artist: string;
+  duration_sec?: number;
   user_id: number;
   username: string;
   created_at: string;
@@ -1000,7 +1001,7 @@ class RoomManager {
         [row.id]
       ),
       db.query<TrackLikeRow>(
-        `SELECT tl.youtube_id, tl.title, tl.artist, tl.user_id, u.username, tl.created_at
+        `SELECT tl.youtube_id, tl.title, tl.artist, tl.duration_sec, tl.user_id, u.username, tl.created_at
          FROM track_likes tl
          JOIN users u ON u.id = tl.user_id
          WHERE tl.room_id = $1
@@ -1062,6 +1063,7 @@ class RoomManager {
       youtubeId: l.youtube_id,
       title: l.title,
       artist: l.artist,
+      durationSec: Number(l.duration_sec) || 0,
       userId: l.user_id,
       username: l.username,
       createdAt: l.created_at,
@@ -2341,6 +2343,7 @@ class RoomManager {
       youtubeId: input.youtubeId,
       title: input.title.slice(0, 200),
       artist: input.artist.slice(0, 120),
+      durationSec: Math.max(0, Math.round(input.durationSec || 0)),
       userId: user.id,
       username: user.username,
       createdAt: nowIso,
@@ -2360,13 +2363,13 @@ class RoomManager {
 
     if (onlineUserIds.length > 0) {
       const res = await db.query<TrackLikeRow>(
-        `SELECT tl.youtube_id, tl.title, tl.artist, tl.user_id, u.username, tl.created_at
+        `SELECT tl.youtube_id, tl.title, tl.artist, tl.duration_sec, tl.user_id, u.username, tl.created_at
          FROM track_likes tl
          JOIN users u ON u.id = tl.user_id
          WHERE tl.user_id = ANY($1::int[])
            AND tl.room_id <> $2
          ORDER BY tl.created_at DESC
-         LIMIT 80`,
+         LIMIT 150`,
         [onlineUserIds, room.id]
       );
       for (const row of res.rows) {
@@ -2377,6 +2380,7 @@ class RoomManager {
           youtubeId: row.youtube_id,
           title: row.title,
           artist: row.artist,
+          durationSec: Number(row.duration_sec) || 0,
           userId: row.user_id,
           username: row.username,
           createdAt: row.created_at,

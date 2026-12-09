@@ -181,7 +181,7 @@ const autoplayDislikeItemSchema = z.object({
 
 const autoplayUpdateSchema = z.object({
   enabled: z.boolean().optional(),
-  mode: z.enum(['similar', 'discovery', 'familiar']).optional(),
+  mode: z.enum(['similar', 'discovery', 'familiar', 'liked']).optional(),
   moodHint: z.string().max(80).optional(),
   allowRepeats: z.boolean().optional(),
   minDurationSec: z.number().int().min(0).max(300).optional(),
@@ -1324,6 +1324,9 @@ export function attachSocketServer(
           parsed.data
         );
         broadcastRoomLikes(ctx.room);
+        if (result.liked && ctx.room.autoplay.enabled && ctx.room.autoplay.mode === 'liked') {
+          void ensureAutoplayQueueFilled(ctx.room);
+        }
         ack?.({ ok: true, liked: result.liked });
       } catch (err) {
         ack?.({

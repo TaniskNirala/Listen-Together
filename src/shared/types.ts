@@ -18,7 +18,7 @@ export interface AdminUserRecord extends AuthUser {
   currentRoomName: string | null;
 }
 
-export type AutoplayMode = 'similar' | 'discovery' | 'familiar';
+export type AutoplayMode = 'similar' | 'discovery' | 'familiar' | 'liked';
 
 export interface AutoplayDislike {
   youtubeId: string;
@@ -216,6 +216,7 @@ export interface TrackLikeRecord {
   youtubeId: string;
   title: string;
   artist: string;
+  durationSec?: number;
   userId: number;
   username: string;
   createdAt: string;

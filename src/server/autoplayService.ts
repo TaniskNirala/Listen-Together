@@ -9,6 +9,7 @@ import {
   extractSongIdentity,
   normalizeArtistKey,
   rankAutoplayCandidates,
+  selectLikedSongsForAutoplay,
   type AutoplayQuerySource,
   type SongIdentity,
 } from '../shared/autoplay';
@@ -133,6 +134,55 @@ export async function pickAutoplayTracksForRoom(
 
   const rotation = room.autoplayRotationIndex;
   room.autoplayRotationIndex = (room.autoplayRotationIndex + 1) % 1000;
+
+  if (room.autoplay.mode === 'liked') {
+    const likedPicks = selectLikedSongsForAutoplay(memberLikes, {
+      config: room.autoplay,
+      currentTrack: room.playback.currentTrack,
+      queue: room.playback.queue,
+      history: room.history,
+      count: targetCount,
+      extraExcludedYoutubeIds: options?.extraExcludedYoutubeIds,
+      extraExcludedTracks: options?.extraExcludedTracks,
+      avoidArtistKeys,
+      jitterSeed: Date.now() ^ rotation,
+    });
+
+    if (likedPicks.length > 0) {
+      const results: AutoplayPickResult[] = likedPicks.map((pick) => ({
+        metadata: {
+          youtubeId: pick.youtubeId,
+          title: pick.title,
+          artist: pick.artist,
+          durationSec: pick.durationSec,
+          thumbnailUrl: `https://i.ytimg.com/vi/${pick.youtubeId}/hqdefault.jpg`,
+          source: 'youtube',
+          sourceUrl: `https://www.youtube.com/watch?v=${pick.youtubeId}`,
+        },
+        reason: pick.reason,
+      }));
+      logger.info('autoplay_track_selected', {
+        roomCode: room.code,
+        mode: room.autoplay.mode,
+        moodHint: room.autoplay.moodHint || null,
+        poolSize: memberLikes.length,
+        pickedCount: results.length,
+        topTitle: results[0].metadata.title,
+        topArtist: results[0].metadata.artist,
+      });
+      return results;
+    }
+
+    // If all liked songs are already playing or queued (e.g. a small liked library of 1-2 tracks),
+    // do not pad the Liked-songs queue with unrelated YouTube search picks.
+    const likedIds = new Set(memberLikes.map((l) => l.youtubeId));
+    const likedAlreadyActive =
+      (room.playback.currentTrack && likedIds.has(room.playback.currentTrack.youtubeId)) ||
+      room.playback.queue.some((t) => likedIds.has(t.youtubeId));
+    if (likedAlreadyActive) {
+      return [];
+    }
+  }
 
   const queries = buildAutoplaySearchQueries(profile, room.autoplay, rotation).slice(0, 3);
   const mergedById = new Map<string, TaggedCandidate>();

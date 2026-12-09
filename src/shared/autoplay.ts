@@ -493,7 +493,10 @@ export function sanitizeAutoplayConfig(
   }
 
   const mode: AutoplayMode =
-    raw.mode === 'similar' || raw.mode === 'discovery' || raw.mode === 'familiar'
+    raw.mode === 'similar' ||
+    raw.mode === 'discovery' ||
+    raw.mode === 'familiar' ||
+    raw.mode === 'liked'
       ? raw.mode
       : base.mode;
 
@@ -1460,3 +1463,284 @@ export function rankAutoplayCandidates<T extends AutoplayCandidateInput>(
 
   return deduped.map(({ candidate, score }) => ({ candidate, score }));
 }
+
+export interface LikedAutoplayPick {
+  youtubeId: string;
+  title: string;
+  artist: string;
+  durationSec: number;
+  likerUsernames: string[];
+  reason: string;
+}
+
+export function formatLikedAutoplayReason(likerUsernames: string[]): string {
+  const unique = Array.from(new Set(likerUsernames.map((u) => u.trim()).filter(Boolean)));
+  if (unique.length === 0) return 'Liked songs';
+  if (unique.length === 1) return `Liked by ${unique[0]}`;
+  if (unique.length === 2) return `Liked by ${unique[0]} & ${unique[1]}`;
+  return `Liked by ${unique[0]} +${unique.length - 1} more`;
+}
+
+function deterministicHash(input: string, seed: number): number {
+  let h = (seed | 0) ^ 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) / 0xffffffff;
+}
+
+/**
+ * Selects upcoming Autoplay tracks directly from liked songs (room likes + online members' likes).
+ * Prioritizes unplayed liked songs first, respects dislikes/blocked artists/currently queued tracks,
+ * rewards songs liked by multiple members, keeps artists varied across a batch, and cycles gracefully
+ * back to least-recently-played liked songs once every liked song has been heard.
+ */
+export function selectLikedSongsForAutoplay(
+  likes: TrackLikeRecord[],
+  options: {
+    config: AutoplayConfig;
+    currentTrack: Track | null;
+    queue: Track[];
+    history: HistoryItem[];
+    count: number;
+    extraExcludedYoutubeIds?: string[];
+    extraExcludedTracks?: Array<{ youtubeId?: string; title: string; artist: string }>;
+    avoidArtistKeys?: string[];
+    jitterSeed?: number;
+  }
+): LikedAutoplayPick[] {
+  const targetCount = Math.max(0, Math.floor(options.count));
+  if (targetCount === 0 || likes.length === 0) return [];
+
+  const { config, currentTrack, queue, history } = options;
+  const jitterSeed = options.jitterSeed ?? 1;
+
+  // Hard exclusions: currently playing, already queued, disliked, or explicitly excluded
+  const hardExcludedIds = new Set<string>();
+  const hardExcludedIdentities: SongIdentity[] = [];
+
+  if (currentTrack) {
+    hardExcludedIds.add(currentTrack.youtubeId);
+    hardExcludedIdentities.push(extractSongIdentity(currentTrack));
+  }
+  for (const t of queue) {
+    hardExcludedIds.add(t.youtubeId);
+    hardExcludedIdentities.push(extractSongIdentity(t));
+  }
+  for (const d of config.dislikedTracks) {
+    hardExcludedIds.add(d.youtubeId);
+    hardExcludedIdentities.push(extractSongIdentity({ title: d.title, artist: d.artist }));
+  }
+  for (const id of options.extraExcludedYoutubeIds || []) {
+    if (id) hardExcludedIds.add(id);
+  }
+  for (const t of options.extraExcludedTracks || []) {
+    if (t.youtubeId) hardExcludedIds.add(t.youtubeId);
+    hardExcludedIdentities.push(extractSongIdentity(t));
+  }
+
+  const blockedArtistKeys = new Set(
+    config.blockedArtists.map((a) => normalizeArtistKey(a)).filter(Boolean)
+  );
+  const avoidArtists = new Set(
+    (options.avoidArtistKeys || []).map((a) => normalizeArtistKey(a)).filter(Boolean)
+  );
+  if (currentTrack) {
+    const currArtist = normalizeArtistKey(currentTrack.artist);
+    if (currArtist) avoidArtists.add(currArtist);
+  }
+
+  // Track recency index in history (0 = most recently played, higher = played longer ago)
+  const historyIndexById = new Map<string, number>();
+  const historyIdentities: Array<{ identity: SongIdentity; recencyIndex: number }> = [];
+  for (let i = 0; i < history.length; i++) {
+    const ht = history[i].track;
+    if (!historyIndexById.has(ht.youtubeId)) {
+      historyIndexById.set(ht.youtubeId, i);
+    }
+    historyIdentities.push({ identity: extractSongIdentity(ht), recencyIndex: i });
+  }
+
+  // Aggregate likes per youtubeId so multiple likers combine cleanly
+  const grouped = new Map<
+    string,
+    {
+      youtubeId: string;
+      title: string;
+      artist: string;
+      durationSec: number;
+      likerUsernames: string[];
+      likerIds: Set<number>;
+      latestLikedMs: number;
+      identity: SongIdentity;
+      artistKey: string;
+    }
+  >();
+
+  for (const like of likes) {
+    const ytId = (like.youtubeId || '').trim();
+    if (!ytId || hardExcludedIds.has(ytId)) continue;
+
+    const artistKey = normalizeArtistKey(like.artist);
+    if (artistKey && blockedArtistKeys.has(artistKey)) continue;
+
+    const identity = extractSongIdentity({ title: like.title, artist: like.artist });
+    if (hardExcludedIdentities.some((ex) => areSameSong(identity, ex))) continue;
+
+    const existing = grouped.get(ytId);
+    const likedMs = Date.parse(like.createdAt) || 0;
+    const dur =
+      typeof like.durationSec === 'number' && Number.isFinite(like.durationSec) && like.durationSec > 0
+        ? Math.round(like.durationSec)
+        : 0;
+
+    if (existing) {
+      if (!existing.likerIds.has(like.userId)) {
+        existing.likerIds.add(like.userId);
+        if (like.username) existing.likerUsernames.push(like.username);
+      }
+      if (dur > 0 && existing.durationSec === 0) {
+        existing.durationSec = dur;
+      }
+      if (likedMs > existing.latestLikedMs) {
+        existing.latestLikedMs = likedMs;
+      }
+    } else {
+      grouped.set(ytId, {
+        youtubeId: ytId,
+        title: like.title,
+        artist: like.artist,
+        durationSec: dur,
+        likerUsernames: like.username ? [like.username] : [],
+        likerIds: new Set([like.userId]),
+        latestLikedMs: likedMs,
+        identity,
+        artistKey,
+      });
+    }
+  }
+
+  if (grouped.size === 0) return [];
+
+  const moodKeywords = expandMoodKeywords(config.moodHint);
+
+  interface ScoredLike {
+    entry: NonNullable<ReturnType<typeof grouped.get>>;
+    inHistory: boolean;
+    historyRecencyIndex: number; // -1 if never played in history; 0 = most recent
+    withinDurationBounds: boolean;
+    score: number;
+  }
+
+  const scored: ScoredLike[] = [];
+  for (const entry of grouped.values()) {
+    let historyRecencyIndex = historyIndexById.get(entry.youtubeId) ?? -1;
+    if (historyRecencyIndex === -1) {
+      const matchedHist = historyIdentities.find((h) => areSameSong(entry.identity, h.identity));
+      if (matchedHist) historyRecencyIndex = matchedHist.recencyIndex;
+    }
+    const inHistory = historyRecencyIndex !== -1;
+
+    const withinDurationBounds =
+      entry.durationSec === 0 ||
+      (entry.durationSec >= config.minDurationSec && entry.durationSec <= config.maxDurationSec);
+
+    let score = 20;
+    // Consensus boost: songs liked by multiple room members rise naturally
+    score += Math.min(entry.likerIds.size - 1, 4) * 14;
+
+    // Gentle mood boost when moodHint is set
+    if (moodKeywords.length > 0) {
+      const haystack = foldSongText(`${entry.title} ${entry.artist}`);
+      let moodHits = 0;
+      for (const kw of moodKeywords) {
+        if (kw.length >= 3 && haystack.includes(kw)) {
+          moodHits += 1;
+        }
+      }
+      score += Math.min(moodHits, 3) * 10;
+    }
+
+    // Prefer artists not currently playing or queued
+    if (entry.artistKey && avoidArtists.has(entry.artistKey)) {
+      score -= 12;
+    }
+
+    // For songs already in history, strongly prefer least-recently-played ones
+    if (inHistory) {
+      score += Math.min(historyRecencyIndex, 50) * 1.5;
+    }
+
+    // Deterministic shuffle jitter so liked playback feels varied across sessions
+    score += deterministicHash(entry.youtubeId, jitterSeed) * 18;
+
+    scored.push({
+      entry,
+      inHistory,
+      historyRecencyIndex,
+      withinDurationBounds,
+      score,
+    });
+  }
+
+  const chosen: LikedAutoplayPick[] = [];
+  const usedIds = new Set<string>();
+  const usedIdentities: SongIdentity[] = [];
+  const usedArtistKeys = new Set<string>();
+
+  const pickFromPool = (pool: ScoredLike[], enforceDistinctArtist: boolean) => {
+    const sorted = [...pool].sort((a, b) => b.score - a.score);
+    for (const item of sorted) {
+      if (chosen.length >= targetCount) break;
+      const { entry } = item;
+      if (usedIds.has(entry.youtubeId)) continue;
+      if (usedIdentities.some((id) => areSameSong(entry.identity, id))) continue;
+      if (enforceDistinctArtist && entry.artistKey && usedArtistKeys.has(entry.artistKey)) {
+        continue;
+      }
+      usedIds.add(entry.youtubeId);
+      usedIdentities.push(entry.identity);
+      if (entry.artistKey) usedArtistKeys.add(entry.artistKey);
+      chosen.push({
+        youtubeId: entry.youtubeId,
+        title: entry.title,
+        artist: entry.artist,
+        durationSec: entry.durationSec,
+        likerUsernames: [...entry.likerUsernames],
+        reason: formatLikedAutoplayReason(entry.likerUsernames),
+      });
+    }
+  };
+
+  // Tier 1: Unplayed liked songs within duration bounds (distinct artists first, then any)
+  const freshInBounds = scored.filter((s) => !s.inHistory && s.withinDurationBounds);
+  pickFromPool(freshInBounds, true);
+  if (chosen.length < targetCount) pickFromPool(freshInBounds, false);
+
+  // Tier 2: Unplayed liked songs ignoring duration bounds if still needed
+  if (chosen.length < targetCount) {
+    const freshAnyDuration = scored.filter((s) => !s.inHistory);
+    pickFromPool(freshAnyDuration, true);
+    if (chosen.length < targetCount) pickFromPool(freshAnyDuration, false);
+  }
+
+  // Tier 3: Cycle back to least-recently-played liked songs so the liked mix never stalls
+  if (chosen.length < targetCount) {
+    const replayInBounds = scored
+      .filter((s) => s.inHistory && s.withinDurationBounds)
+      .sort((a, b) => b.historyRecencyIndex - a.historyRecencyIndex || b.score - a.score);
+    pickFromPool(replayInBounds, true);
+    if (chosen.length < targetCount) pickFromPool(replayInBounds, false);
+  }
+
+  if (chosen.length < targetCount) {
+    const replayAny = scored
+      .filter((s) => s.inHistory)
+      .sort((a, b) => b.historyRecencyIndex - a.historyRecencyIndex || b.score - a.score);
+    pickFromPool(replayAny, false);
+  }
+
+  return chosen.slice(0, targetCount);
+}
+

@@ -312,7 +312,7 @@ export function QueuePanel({
                   </p>
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                     {autoplay.enabled
-                      ? `Autoplay (${autoplay.mode === 'similar' ? 'Similar vibe' : autoplay.mode === 'discovery' ? 'Explore new' : 'History favorites'}${autoplay.moodHint ? ` · ${autoplay.moodHint}` : ''}) will queue matching songs automatically.`
+                      ? `Autoplay (${autoplay.mode === 'similar' ? 'Similar vibe' : autoplay.mode === 'discovery' ? 'Explore new' : autoplay.mode === 'liked' ? 'Liked songs' : 'History favorites'}${autoplay.moodHint ? ` · ${autoplay.moodHint}` : ''}) will queue matching songs automatically.`
                       : canControl
                       ? 'Add a YouTube link, Spotify URL, or turn on Autoplay.'
                       : 'Waiting for a DJ or host to queue the next track.'}

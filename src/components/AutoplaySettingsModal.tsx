@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Ban, RotateCcw, Sparkles, ThumbsDown, X } from 'lucide-react';
+import { Ban, Heart, RotateCcw, Sparkles, ThumbsDown, X } from 'lucide-react';
 import type { AutoplayConfig, AutoplayMode } from '../shared/types';
 import { normalizeArtistKey } from '../shared/autoplay';
 
@@ -32,6 +32,11 @@ const MODE_OPTIONS: Array<{
     id: 'familiar',
     label: 'History favorites',
     description: 'Stays close to the room’s most-played artists.',
+  },
+  {
+    id: 'liked',
+    label: 'Liked songs',
+    description: 'Plays songs liked by members listening in this room.',
   },
 ];
 
@@ -191,14 +196,16 @@ export function AutoplaySettingsModal({
               <legend className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 Recommendation style
               </legend>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {MODE_OPTIONS.map((opt) => {
                   const active = mode === opt.id;
+                  const isLiked = opt.id === 'liked';
                   return (
                     <button
                       key={opt.id}
                       type="button"
                       data-testid={`autoplay-mode-${opt.id}`}
+                      aria-pressed={active}
                       onClick={() => setMode(opt.id)}
                       className={`flex flex-col items-start rounded-xl border p-3 text-left transition-colors ${
                         active
@@ -206,7 +213,24 @@ export function AutoplaySettingsModal({
                           : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#0B0E14]/50 dark:text-slate-300 dark:hover:bg-[#1A202E]'
                       }`}
                     >
-                      <span className="text-xs font-semibold">{opt.label}</span>
+                      <span className="flex w-full items-center justify-between gap-2 text-xs font-semibold">
+                        <span className="inline-flex items-center gap-1.5">
+                          {isLiked && (
+                            <Heart
+                              className={`h-3.5 w-3.5 ${
+                                active ? 'fill-orange-500 text-orange-500' : 'text-rose-500'
+                              }`}
+                              aria-hidden="true"
+                            />
+                          )}
+                          {opt.label}
+                        </span>
+                        {isLiked && likeCount > 0 && (
+                          <span className="text-[11px] font-medium tabular-nums text-slate-500 dark:text-slate-400">
+                            {likeCount}
+                          </span>
+                        )}
+                      </span>
                       <span className="mt-1 text-[11px] leading-snug text-slate-500 dark:text-slate-400">
                         {opt.description}
                       </span>
@@ -214,6 +238,16 @@ export function AutoplaySettingsModal({
                   );
                 })}
               </div>
+              {mode === 'liked' && (
+                <p
+                  data-testid="autoplay-liked-hint"
+                  className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400"
+                >
+                  {likeCount > 0
+                    ? 'Queues songs liked in this room and online members’ personal favorites, rotating across artists.'
+                    : 'No songs are liked in this room yet — Autoplay will draw from online members’ personal likes, or fall back to similar songs until tracks are liked.'}
+                </p>
+              )}
             </fieldset>
 
             {/* Optional Mood / Genre Steering */}

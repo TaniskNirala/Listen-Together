@@ -849,7 +849,7 @@ export function RoomView({
                   aria-label={room.autoplay.enabled ? 'Disable Autoplay' : 'Enable Autoplay'}
                   title={
                     room.autoplay.enabled
-                      ? `Autoplay on (${room.autoplay.mode}) — click to turn off`
+                      ? `Autoplay on (${room.autoplay.mode === 'similar' ? 'Similar vibe' : room.autoplay.mode === 'discovery' ? 'Explore new' : room.autoplay.mode === 'liked' ? 'Liked songs' : 'History favorites'}) — click to turn off`
                       : 'Turn on Autoplay to play music automatically from room history'
                   }
                   className={`inline-flex h-10 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition-colors disabled:opacity-40 ${

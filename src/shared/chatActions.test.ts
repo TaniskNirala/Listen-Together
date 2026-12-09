@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatMessage } from './types';
 import {
+  appendLiveChatMessage,
   applyChatMessageDelete,
   applyChatMessageEdit,
   canDeleteChatMessage,
   canEditChatMessage,
+  clampChatPageLimit,
+  DEFAULT_CHAT_PAGE_SIZE,
   DELETED_REPLY_PLACEHOLDER,
+  MAX_CHAT_PAGE_SIZE,
+  mergeOlderChatMessages,
   validateEditedChatBody,
 } from './chatActions';
 
@@ -107,3 +112,45 @@ test('applyChatMessageDelete removes the message and marks referencing reply sni
   assert.equal(next[0].id, 'm2');
   assert.equal(next[0].replyTo?.body, DELETED_REPLY_PLACEHOLDER);
 });
+
+test('clampChatPageLimit enforces safe page bounds with sensible fallback', () => {
+  assert.equal(clampChatPageLimit(undefined), DEFAULT_CHAT_PAGE_SIZE);
+  assert.equal(clampChatPageLimit(''), DEFAULT_CHAT_PAGE_SIZE);
+  assert.equal(clampChatPageLimit(-5), DEFAULT_CHAT_PAGE_SIZE);
+  assert.equal(clampChatPageLimit(25), 25);
+  assert.equal(clampChatPageLimit('50'), 50);
+  assert.equal(clampChatPageLimit(9999), MAX_CHAT_PAGE_SIZE);
+});
+
+test('appendLiveChatMessage retains unlimited messages past 100 and deduplicates by id', () => {
+  let list: ChatMessage[] = [];
+  for (let i = 1; i <= 150; i++) {
+    list = appendLiveChatMessage(list, makeMsg({ id: `m-${i}`, body: `Message ${i}` }));
+  }
+  assert.equal(list.length, 150);
+  assert.equal(list[0].id, 'm-1');
+  assert.equal(list[149].id, 'm-150');
+
+  const deduped = appendLiveChatMessage(list, makeMsg({ id: 'm-150', body: 'Message 150' }));
+  assert.equal(deduped.length, 150);
+});
+
+test('mergeOlderChatMessages prepends older pages chronologically without duplicates', () => {
+  const existing = [
+    makeMsg({ id: 'm-3', body: 'third' }),
+    makeMsg({ id: 'm-4', body: 'fourth' }),
+  ];
+  const olderPage = [
+    makeMsg({ id: 'm-1', body: 'first' }),
+    makeMsg({ id: 'm-2', body: 'second' }),
+    makeMsg({ id: 'm-3', body: 'third-dup' }),
+  ];
+
+  const merged = mergeOlderChatMessages(existing, olderPage);
+  assert.deepEqual(
+    merged.map((m) => m.id),
+    ['m-1', 'm-2', 'm-3', 'm-4']
+  );
+  assert.equal(merged[2].body, 'third');
+});
+

@@ -34,6 +34,7 @@ import {
   applyChatMessageEdit,
   canDeleteChatMessage,
   canEditChatMessage,
+  clampChatPageLimit,
   computeMessageReplySnippet,
   DELETED_REPLY_PLACEHOLDER,
   validateEditedChatBody,
@@ -153,6 +154,7 @@ export interface RoomRuntime {
   members: Map<number, { userId: number; username: string; role: RoomRole; kicked: boolean }>;
   onlineSockets: Map<number, Set<string>>;
   chat: ChatMessage[];
+  chatTotalCount: number;
   history: HistoryItem[];
   likes: TrackLikeRecord[];
   recentEventIds: Set<string>;
@@ -912,6 +914,7 @@ class RoomManager {
       ]),
       onlineSockets: new Map(),
       chat: [],
+      chatTotalCount: 0,
       history: [],
       likes: [],
       recentEventIds: new Set(),
@@ -958,7 +961,7 @@ class RoomManager {
     if (roomRes.rows.length === 0) return null;
     const row = roomRes.rows[0];
 
-    const [membersRes, queueRes, historyRes, chatRes, likesRes] = await Promise.all([
+    const [membersRes, queueRes, historyRes, chatRes, chatCountRes, likesRes] = await Promise.all([
       db.query<MemberRow>(
         `SELECT rm.room_id, rm.user_id, u.username, rm.role, rm.kicked
          FROM room_members rm
@@ -986,9 +989,15 @@ class RoomManager {
                 reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
          FROM chat_messages
          WHERE room_id = $1
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT $2`,
-        [row.id, config.maxChatMessages]
+        [row.id, config.chatPageSize]
+      ),
+      db.query<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+         FROM chat_messages
+         WHERE room_id = $1`,
+        [row.id]
       ),
       db.query<TrackLikeRow>(
         `SELECT tl.youtube_id, tl.title, tl.artist, tl.user_id, u.username, tl.created_at
@@ -1097,6 +1106,7 @@ class RoomManager {
       members,
       onlineSockets: new Map(),
       chat,
+      chatTotalCount: Math.max(chat.length, Number(chatCountRes.rows[0]?.total) || 0),
       history,
       likes,
       recentEventIds: new Set(),
@@ -1307,6 +1317,8 @@ class RoomManager {
       },
       listeners: this.getListeners(room),
       chat: [...room.chat],
+      chatHasMore: room.chatTotalCount > room.chat.length,
+      chatTotalCount: room.chatTotalCount,
       history: [...room.history],
       likes: [...room.likes],
     };
@@ -2036,23 +2048,92 @@ class RoomManager {
     };
 
     room.chat.push(msg);
-    if (room.chat.length > config.maxChatMessages) {
-      room.chat.splice(0, room.chat.length - config.maxChatMessages);
-      // Trim oldest rows in Postgres to keep storage bounded on free tier
-      await db.query(
-        `DELETE FROM chat_messages
-         WHERE room_id = $1
-           AND id NOT IN (
-             SELECT id FROM chat_messages
-             WHERE room_id = $1
-             ORDER BY created_at DESC
-             LIMIT $2
-           )`,
-        [room.id, config.maxChatMessages]
-      );
+    room.chatTotalCount += 1;
+    // Keep only the newest page in the room's hot memory window for fast Socket.IO join payloads;
+    // all older messages remain permanently stored in PostgreSQL and load on scroll via pagination.
+    if (room.chat.length > config.chatPageSize) {
+      room.chat.splice(0, room.chat.length - config.chatPageSize);
     }
 
     return msg;
+  }
+
+  async getChatHistoryPage(
+    room: RoomRuntime,
+    options: { beforeCreatedAt?: string; beforeId?: string; limit?: number }
+  ): Promise<{ messages: ChatMessage[]; hasMore: boolean; totalCount: number }> {
+    const limit = clampChatPageLimit(options.limit);
+    const queryLimit = limit + 1;
+
+    let rows: ChatRow[];
+    if (options.beforeCreatedAt && options.beforeId) {
+      const res = await db.query<ChatRow>(
+        `SELECT id, room_id, user_id, username, body,
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
+         FROM chat_messages
+         WHERE room_id = $1
+           AND (
+             created_at < $2::timestamptz
+             OR (created_at = $2::timestamptz AND id < $3)
+           )
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4`,
+        [room.id, options.beforeCreatedAt, options.beforeId, queryLimit]
+      );
+      rows = res.rows;
+    } else if (options.beforeCreatedAt) {
+      const res = await db.query<ChatRow>(
+        `SELECT id, room_id, user_id, username, body,
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
+         FROM chat_messages
+         WHERE room_id = $1
+           AND created_at < $2::timestamptz
+         ORDER BY created_at DESC, id DESC
+         LIMIT $3`,
+        [room.id, options.beforeCreatedAt, queryLimit]
+      );
+      rows = res.rows;
+    } else {
+      const res = await db.query<ChatRow>(
+        `SELECT id, room_id, user_id, username, body,
+                reply_to_id, reply_to_username, reply_to_body, lyric_tag_json, created_at, edited_at
+         FROM chat_messages
+         WHERE room_id = $1
+         ORDER BY created_at DESC, id DESC
+         LIMIT $2`,
+        [room.id, queryLimit]
+      );
+      rows = res.rows;
+    }
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const messages: ChatMessage[] = pageRows
+      .map((c) => ({
+        id: c.id,
+        roomId: c.room_id,
+        userId: c.user_id,
+        username: c.username,
+        body: c.body,
+        createdAt: c.created_at,
+        editedAt: c.edited_at ?? null,
+        replyTo:
+          c.reply_to_id && c.reply_to_username && c.reply_to_body
+            ? {
+                id: c.reply_to_id,
+                username: c.reply_to_username,
+                body: c.reply_to_body,
+              }
+            : null,
+        lyricTag: sanitizeChatLyricTag(parseJsonField<ChatLyricTag>(c.lyric_tag_json ?? null)),
+      }))
+      .reverse();
+
+    return {
+      messages,
+      hasMore,
+      totalCount: room.chatTotalCount,
+    };
   }
 
   async editChatMessage(
@@ -2190,6 +2271,7 @@ class RoomManager {
     );
 
     room.chat = applyChatMessageDelete(room.chat, messageId);
+    room.chatTotalCount = Math.max(0, room.chatTotalCount - 1);
     return messageId;
   }
 

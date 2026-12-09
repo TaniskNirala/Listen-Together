@@ -112,6 +112,8 @@ interface RoomViewProps {
   onSendChat: (body: string, replyToId?: string, lyricTag?: ChatLyricTag | null) => void;
   onEditChat: (messageId: string, body: string) => void;
   onDeleteChat: (messageId: string) => void;
+  loadingOlderChat?: boolean;
+  onLoadOlderChat?: () => void;
   onSendReaction: (emoji: string) => void;
   onPresenceChange: (presence: PresenceSnapshot) => void;
   autoplayLoading: boolean;
@@ -160,6 +162,8 @@ export function RoomView({
   onSendChat,
   onEditChat,
   onDeleteChat,
+  loadingOlderChat = false,
+  onLoadOlderChat,
   onSendReaction,
   onPresenceChange,
   autoplayLoading,
@@ -971,8 +975,11 @@ export function RoomView({
             >
               <MessageSquare className="h-4 w-4" aria-hidden="true" />
               Chat
-              <span className="font-mono text-[11px] tabular-nums opacity-75">
-                {room.chat.length}
+              <span
+                data-testid="room-chat-count"
+                className="font-mono text-[11px] tabular-nums opacity-75"
+              >
+                {Math.max(room.chat.length, room.chatTotalCount ?? 0)}
               </span>
             </button>
             <button
@@ -1024,6 +1031,9 @@ export function RoomView({
             {(mobileTab === 'chat' || (mobileTab === 'player' && sideTab === 'chat')) && (
               <ChatPanel
                 messages={room.chat}
+                hasMoreMessages={Boolean(room.chatHasMore)}
+                loadingOlderMessages={loadingOlderChat}
+                onLoadOlderMessages={onLoadOlderChat}
                 listeners={room.listeners}
                 currentUserId={user.id}
                 currentUsername={user.username}

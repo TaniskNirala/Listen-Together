@@ -460,4 +460,60 @@ router.post('/:code/invites', async (req: AuthedRequest, res) => {
   }
 });
 
+const chatHistoryQuerySchema = z.object({
+  beforeCreatedAt: z
+    .string()
+    .trim()
+    .max(64)
+    .refine((val) => Number.isFinite(Date.parse(val)), 'Invalid timestamp cursor.')
+    .optional(),
+  beforeId: z.string().trim().min(1).max(80).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+router.get('/:code/chat', async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    const member = room.members.get(req.user!.id);
+    const isAllowed =
+      req.user!.role === 'admin' ||
+      req.user!.id === room.hostUserId ||
+      Boolean(member && !member.kicked);
+    if (!isAllowed) {
+      res.status(403).json({ error: 'Join the room to view chat history.' });
+      return;
+    }
+
+    const parsed = chatHistoryQuerySchema.safeParse({
+      beforeCreatedAt:
+        typeof req.query.beforeCreatedAt === 'string' && req.query.beforeCreatedAt.trim()
+          ? req.query.beforeCreatedAt
+          : undefined,
+      beforeId:
+        typeof req.query.beforeId === 'string' && req.query.beforeId.trim()
+          ? req.query.beforeId
+          : undefined,
+      limit: req.query.limit !== undefined ? req.query.limit : undefined,
+    });
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid chat query.' });
+      return;
+    }
+
+    const page = await roomManager.getChatHistoryPage(room, parsed.data);
+    res.json(page);
+  } catch (err) {
+    logger.error('get_chat_history_error', {
+      roomCode: req.params.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Failed to load earlier chat messages.' });
+  }
+});
+
 export default router;

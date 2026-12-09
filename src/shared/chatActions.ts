@@ -3,6 +3,48 @@ import { buildReplySnippet } from './validation';
 
 export const MAX_CHAT_BODY_LENGTH = 500;
 export const DELETED_REPLY_PLACEHOLDER = 'Message deleted';
+export const DEFAULT_CHAT_PAGE_SIZE = 100;
+export const MAX_CHAT_PAGE_SIZE = 100;
+
+export function clampChatPageLimit(rawLimit: unknown): number {
+  const n = typeof rawLimit === 'number' ? rawLimit : Number.parseInt(String(rawLimit ?? ''), 10);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_CHAT_PAGE_SIZE;
+  return Math.min(MAX_CHAT_PAGE_SIZE, Math.max(1, Math.floor(n)));
+}
+
+/**
+ * Appends a live chat message without capping history length, deduplicating by message id.
+ */
+export function appendLiveChatMessage(
+  existing: ChatMessage[],
+  incoming: ChatMessage
+): ChatMessage[] {
+  if (existing.some((m) => m.id === incoming.id)) {
+    return existing;
+  }
+  return [...existing, incoming];
+}
+
+/**
+ * Prepends an older page of messages (in chronological ascending order) ahead of existing messages,
+ * deduplicating any overlapping ids while preserving chronological order.
+ */
+export function mergeOlderChatMessages(
+  existing: ChatMessage[],
+  older: ChatMessage[]
+): ChatMessage[] {
+  if (older.length === 0) return existing;
+  const seen = new Set(existing.map((m) => m.id));
+  const uniqueOlder: ChatMessage[] = [];
+  for (const msg of older) {
+    if (!seen.has(msg.id)) {
+      seen.add(msg.id);
+      uniqueOlder.push(msg);
+    }
+  }
+  if (uniqueOlder.length === 0) return existing;
+  return [...uniqueOlder, ...existing];
+}
 
 export interface ChatPermissionActor {
   userId: number;

@@ -17,7 +17,12 @@ import {
   sanitizeUserStatusPreference,
   USER_STATUS_STORAGE_KEY,
 } from './shared/userStatus';
-import { applyChatMessageDelete, applyChatMessageEdit } from './shared/chatActions';
+import {
+  appendLiveChatMessage,
+  applyChatMessageDelete,
+  applyChatMessageEdit,
+  mergeOlderChatMessages,
+} from './shared/chatActions';
 import { applyNicknameUpdate, resolveDisplayName } from './shared/nicknames';
 import {
   NicknameContext,
@@ -103,6 +108,7 @@ export default function App() {
   const [nicknamePeers, setNicknamePeers] = useState<NicknamePeer[]>([]);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
   const [togglingAllTimeHistory, setTogglingAllTimeHistory] = useState(false);
+  const [loadingOlderChat, setLoadingOlderChat] = useState(false);
   const [pendingInvites, setPendingInvites] = useState<RoomInvite[]>([]);
   const [onlineMembers, setOnlineMembers] = useState<OnlineMemberPresence[]>([]);
   const [outgoingJoinRequestCodes, setOutgoingJoinRequestCodes] = useState<string[]>([]);
@@ -134,6 +140,9 @@ export default function App() {
   const seenChatIdsRef = useRef<Set<string>>(new Set());
   const reactionTimersRef = useRef<Set<number>>(new Set());
   const reactionComboRef = useRef<Map<string, { count: number; lastAt: number }>>(new Map());
+  const loadingOlderChatRef = useRef<boolean>(false);
+  const activeRoomRef = useRef<RoomFullState | null>(null);
+  activeRoomRef.current = activeRoom;
   activeRoomCodeRef.current = activeRoom?.code ?? null;
   currentUserRef.current = user;
   myStatusRef.current = myStatus;
@@ -454,10 +463,13 @@ export default function App() {
 
       setActiveRoom((prev) => {
         if (!prev) return prev;
-        if (prev.chat.some((c) => c.id === msg.id)) return prev;
+        const nextChat = appendLiveChatMessage(prev.chat, msg);
+        if (nextChat === prev.chat) return prev;
+        const nextTotal = Math.max(nextChat.length, (prev.chatTotalCount ?? prev.chat.length) + 1);
         return {
           ...prev,
-          chat: [...prev.chat, msg].slice(-100),
+          chat: nextChat,
+          chatTotalCount: nextTotal,
         };
       });
     };
@@ -478,14 +490,20 @@ export default function App() {
     const onChatMessageDeleted = (payload: { messageId?: string }) => {
       if (!payload?.messageId) return;
       const deletedId = payload.messageId;
-      setActiveRoom((prev) =>
-        prev
-          ? {
-              ...prev,
-              chat: applyChatMessageDelete(prev.chat, deletedId),
-            }
-          : prev
-      );
+      setActiveRoom((prev) => {
+        if (!prev) return prev;
+        const nextChat = applyChatMessageDelete(prev.chat, deletedId);
+        const nextTotal = Math.max(
+          nextChat.length,
+          Math.max(0, (prev.chatTotalCount ?? prev.chat.length) - 1)
+        );
+        return {
+          ...prev,
+          chat: nextChat,
+          chatTotalCount: nextTotal,
+          chatHasMore: prev.chatHasMore ? nextTotal > nextChat.length : false,
+        };
+      });
     };
 
     const onReactionBurst = (event: ReactionEvent) => {
@@ -820,6 +838,45 @@ export default function App() {
     },
     [notify]
   );
+
+  const handleLoadOlderChat = useCallback(async () => {
+    const current = activeRoomRef.current;
+    if (!current || !current.chatHasMore || loadingOlderChatRef.current) return;
+    const oldest = current.chat[0];
+    if (!oldest) return;
+
+    const roomCode = current.code;
+    loadingOlderChatRef.current = true;
+    setLoadingOlderChat(true);
+    try {
+      const params = new URLSearchParams({
+        beforeCreatedAt: oldest.createdAt,
+        beforeId: oldest.id,
+        limit: '100',
+      });
+      const data = await apiFetch<{
+        messages: ChatMessage[];
+        hasMore: boolean;
+        totalCount: number;
+      }>(`/api/rooms/${encodeURIComponent(roomCode)}/chat?${params.toString()}`);
+
+      setActiveRoom((prev) => {
+        if (!prev || prev.code !== roomCode) return prev;
+        const merged = mergeOlderChatMessages(prev.chat, data.messages);
+        return {
+          ...prev,
+          chat: merged,
+          chatHasMore: Boolean(data.hasMore),
+          chatTotalCount: Math.max(merged.length, data.totalCount ?? merged.length),
+        };
+      });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not load earlier messages.', 'error');
+    } finally {
+      loadingOlderChatRef.current = false;
+      setLoadingOlderChat(false);
+    }
+  }, [notify]);
 
   const handlePresenceChange = useCallback(
     (presence: { tabActive: boolean; inChat: boolean; audioJoined?: boolean }) => {
@@ -1288,6 +1345,8 @@ export default function App() {
           }
           onEditChat={(messageId, body) => emitWithAck('chat:edit', { messageId, body })}
           onDeleteChat={(messageId) => emitWithAck('chat:delete', { messageId })}
+          loadingOlderChat={loadingOlderChat}
+          onLoadOlderChat={() => void handleLoadOlderChat()}
           onSendReaction={(emoji) => emitWithAck('reaction:send', { emoji })}
           onPresenceChange={handlePresenceChange}
           autoplayLoading={autoplayLoading}

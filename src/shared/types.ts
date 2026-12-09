@@ -253,6 +253,8 @@ export interface RoomFullState {
   autoplay: AutoplayConfig;
   listeners: RoomListener[];
   chat: ChatMessage[];
+  chatHasMore?: boolean;
+  chatTotalCount?: number;
   history: HistoryItem[];
   likes: TrackLikeRecord[];
 }

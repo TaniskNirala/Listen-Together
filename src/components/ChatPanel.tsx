@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   Bell,
   BellOff,
   Check,
+  ChevronUp,
   CornerDownRight,
+  Loader2,
   MessageSquareQuote,
   Pencil,
   Reply,
@@ -25,6 +27,9 @@ import { ReactionPicker } from './ReactionPicker';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
+  hasMoreMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => void;
   listeners: RoomListener[];
   currentUserId: number;
   currentUsername: string;
@@ -45,6 +50,9 @@ interface ChatPanelProps {
 
 export function ChatPanel({
   messages,
+  hasMoreMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
   listeners,
   currentUserId,
   currentUsername,
@@ -70,11 +78,16 @@ export function ChatPanel({
   const [editError, setEditError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
   const msgRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
+  const prevFirstMsgIdRef = useRef<string | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const prevScrollHeightRef = useRef<number>(0);
+  const didInitialScrollRef = useRef<boolean>(false);
 
   const messagesById = useMemo(() => {
     const map = new Map<string, ChatMessage>();
@@ -110,9 +123,67 @@ export function ChatPanel({
     };
   }, [listeners]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length]);
+  useLayoutEffect(() => {
+    const listEl = listRef.current;
+    const firstId = messages[0]?.id ?? null;
+    const lastId = messages[messages.length - 1]?.id ?? null;
+    const prevFirstId = prevFirstMsgIdRef.current;
+    const prevLastId = prevLastMsgIdRef.current;
+
+    if (!listEl) {
+      prevFirstMsgIdRef.current = firstId;
+      prevLastMsgIdRef.current = lastId;
+      return;
+    }
+
+    if (!didInitialScrollRef.current && messages.length > 0) {
+      didInitialScrollRef.current = true;
+      listEl.scrollTop = listEl.scrollHeight;
+    } else if (
+      prevFirstId &&
+      firstId &&
+      firstId !== prevFirstId &&
+      lastId === prevLastId
+    ) {
+      // Older messages were prepended at the top — keep the user anchored on the same message
+      const delta = listEl.scrollHeight - prevScrollHeightRef.current;
+      if (delta > 0) {
+        listEl.scrollTop += delta;
+      }
+    } else if (lastId && lastId !== prevLastId) {
+      // New message arrived at the bottom — auto-scroll if near the bottom or sent by current user
+      const lastMsg = messages[messages.length - 1];
+      const isMine =
+        Boolean(lastMsg) &&
+        (lastMsg.userId === currentUserId ||
+          lastMsg.username.toLowerCase() === currentUsername.toLowerCase());
+      const distanceFromBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+      if (isMine || distanceFromBottom < 180) {
+        endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }
+    }
+
+    prevFirstMsgIdRef.current = firstId;
+    prevLastMsgIdRef.current = lastId;
+    prevScrollHeightRef.current = listEl.scrollHeight;
+  }, [messages, currentUserId, currentUsername]);
+
+  const handleRequestOlder = () => {
+    if (!hasMoreMessages || loadingOlderMessages || !onLoadOlderMessages) return;
+    if (listRef.current) {
+      prevScrollHeightRef.current = listRef.current.scrollHeight;
+    }
+    onLoadOlderMessages();
+  };
+
+  const handleListScroll = () => {
+    const listEl = listRef.current;
+    if (!listEl) return;
+    if (listEl.scrollTop <= 48 && hasMoreMessages && !loadingOlderMessages && onLoadOlderMessages) {
+      prevScrollHeightRef.current = listEl.scrollHeight;
+      onLoadOlderMessages();
+    }
+  };
 
   useEffect(() => {
     if (pendingLyricTag) {
@@ -312,7 +383,44 @@ export function ChatPanel({
       </div>
 
       {/* Messages */}
-      <div className="flex-1 space-y-2 overflow-y-auto px-3 py-3">
+      <div
+        ref={listRef}
+        data-testid="chat-message-list"
+        onScroll={handleListScroll}
+        className="flex-1 space-y-2 overflow-y-auto px-3 py-3"
+      >
+        {messages.length > 0 && (
+          <div className="flex justify-center pb-1">
+            {hasMoreMessages ? (
+              <button
+                type="button"
+                data-testid="chat-load-older-btn"
+                disabled={loadingOlderMessages}
+                onClick={handleRequestOlder}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:cursor-wait disabled:opacity-60 dark:border-[#242C3D] dark:bg-[#0B0E14] dark:text-slate-300 dark:hover:bg-[#1A202E] dark:hover:text-slate-100"
+              >
+                {loadingOlderMessages ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    Loading earlier messages...
+                  </>
+                ) : (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    Load earlier messages
+                  </>
+                )}
+              </button>
+            ) : (
+              <span
+                data-testid="chat-history-start"
+                className="text-[11px] text-slate-400 dark:text-slate-500"
+              >
+                Beginning of chat history
+              </span>
+            )}
+          </div>
+        )}
         {messages.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
             No messages yet. Say hello to the room.

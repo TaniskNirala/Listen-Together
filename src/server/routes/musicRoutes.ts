@@ -207,8 +207,11 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
       return;
     }
 
+    res.flushHeaders();
+
     const nodeStream = Readable.fromWeb(
-      upstream.body as unknown as import('node:stream/web').ReadableStream
+      upstream.body as unknown as import('node:stream/web').ReadableStream,
+      { highWaterMark: 256 * 1024 }
     );
     nodeStream.on('error', () => {
       if (!res.headersSent) {

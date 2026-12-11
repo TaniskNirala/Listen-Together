@@ -70,7 +70,7 @@ const INNERTUBE_CLIENTS: readonly InnerTubeClientSpec[] = [
 const STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 const FALLBACK_CACHE_TTL_MS = 60 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 200;
-const RESOLVE_TIMEOUT_MS = 5500;
+const RESOLVE_TIMEOUT_MS = 3200;
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
@@ -324,12 +324,30 @@ export async function resolveYouTubeAudioStream(
   }
 
   const task = (async () => {
-    for (const spec of INNERTUBE_CLIENTS) {
-      const resolved = await resolveWithInnerTubeClient(youtubeId, spec);
-      if (resolved) {
-        setCachedStream(youtubeId, resolved);
-        return resolved;
+    // Race all InnerTube clients in parallel so one slow/blocked client never adds 5-15s of delay
+    const innerTubeResolved = await new Promise<ResolvedAudioStream | null>((resolve) => {
+      let settled = false;
+      let remaining = INNERTUBE_CLIENTS.length;
+      for (const spec of INNERTUBE_CLIENTS) {
+        void resolveWithInnerTubeClient(youtubeId, spec).then((res) => {
+          if (settled) return;
+          if (res) {
+            settled = true;
+            resolve(res);
+            return;
+          }
+          remaining -= 1;
+          if (remaining <= 0) {
+            settled = true;
+            resolve(null);
+          }
+        });
       }
+    });
+
+    if (innerTubeResolved) {
+      setCachedStream(youtubeId, innerTubeResolved);
+      return innerTubeResolved;
     }
 
     const fallback = await resolveStudioFallbackAudio(options?.hint);
@@ -350,4 +368,18 @@ export async function resolveYouTubeAudioStream(
       inFlightResolutions.delete(youtubeId);
     }
   }
+}
+
+/**
+ * Warms the resolved audio stream cache in the background for the next queued song
+ * so track transitions start immediately without resolution delay.
+ */
+export function prewarmAudioStream(youtubeId: string, hint?: AudioResolveHint): void {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(youtubeId)) return;
+  const cached = streamCache.get(youtubeId);
+  if (cached && cached.expiresAtMs > Date.now() + 60_000) return;
+  if (inFlightResolutions.has(youtubeId)) return;
+  void resolveYouTubeAudioStream(youtubeId, { hint }).catch(() => {
+    // Best-effort background warm-up
+  });
 }

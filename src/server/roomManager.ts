@@ -4,6 +4,7 @@ import { config } from './config';
 import { logger } from './logger';
 import { hashPassword, verifyPassword } from './auth';
 import { canAddTracksToRoom } from './permissions';
+import { prewarmAudioStream } from './providers/audioStream';
 import {
   computeExpectedPositionSec,
   computeNextTrackTransition,
@@ -187,7 +188,22 @@ function parseJsonField<T>(value: T | string | null): T | null {
   if (typeof value === 'string') {
     try {
       return JSON.parse(value) as T;
-    } catch {
+      if (room.playback.currentTrack && room.playback.currentTrack.source !== 'direct') {
+      prewarmAudioStream(room.playback.currentTrack.youtubeId, {
+        title: room.playback.currentTrack.title,
+        artist: room.playback.currentTrack.artist,
+        durationSec: room.playback.currentTrack.durationSec,
+      });
+    }
+    const nextUp = room.playback.queue[0];
+    if (nextUp && nextUp.source !== 'direct') {
+      prewarmAudioStream(nextUp.youtubeId, {
+        title: nextUp.title,
+        artist: nextUp.artist,
+        durationSec: nextUp.durationSec,
+      });
+    }
+  } catch {
       return null;
     }
   }

@@ -5,6 +5,22 @@ export const DRIFT_HARD_SEEK_THRESHOLD_SEC = 2.0;
 export const GENTLE_RATE_FAST = 1.05;
 export const GENTLE_RATE_SLOW = 0.95;
 
+export const MIN_PLAYBACK_RATE = 0.25;
+export const MAX_PLAYBACK_RATE = 5;
+export const PLAYBACK_SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5] as const;
+
+export function sanitizePlaybackRate(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return 1;
+  const clamped = Math.min(MAX_PLAYBACK_RATE, Math.max(MIN_PLAYBACK_RATE, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function formatPlaybackRate(raw: number | undefined | null): string {
+  const rate = sanitizePlaybackRate(raw ?? 1);
+  return `${Number(rate.toFixed(2))}x`;
+}
+
 /**
  * Computes a single NTP-style clock offset sample:
  * offsetMs = serverTime - (clientSendTime + RTT / 2)
@@ -54,6 +70,7 @@ export function computeExpectedPositionSec(params: {
   serverTimestamp: number;
   estimatedServerNowMs: number;
   durationSec?: number;
+  playbackRate?: number;
 }): number {
   const {
     isPlaying,
@@ -61,6 +78,7 @@ export function computeExpectedPositionSec(params: {
     serverTimestamp,
     estimatedServerNowMs,
     durationSec,
+    playbackRate,
   } = params;
 
   const base = Number.isFinite(positionAtTimestamp) ? Math.max(0, positionAtTimestamp) : 0;
@@ -68,7 +86,8 @@ export function computeExpectedPositionSec(params: {
     return durationSec && durationSec > 0 ? Math.min(base, durationSec) : base;
   }
 
-  const elapsedSec = Math.max(0, (estimatedServerNowMs - serverTimestamp) / 1000);
+  const rate = sanitizePlaybackRate(playbackRate ?? 1);
+  const elapsedSec = Math.max(0, (estimatedServerNowMs - serverTimestamp) / 1000) * rate;
   const expected = base + elapsedSec;
   if (durationSec && durationSec > 0) {
     return Math.min(expected, durationSec);
@@ -78,49 +97,58 @@ export function computeExpectedPositionSec(params: {
 
 /**
  * Decides how a client player should correct drift against authoritative server position:
- * - |drift| < 0.3s: no adjustment, normal 1.0x speed
- * - 0.3s <= |drift| <= 2.0s: gentle playbackRate nudge (0.95x or 1.05x)
- * - |drift| > 2.0s: immediate hard seek + reset to 1.0x
+ * - |drift| < 0.3s * max(1, baseRate): no adjustment, stay at baseRate
+ * - within hard-seek threshold: gentle playbackRate nudge relative to baseRate
+ * - beyond hard-seek threshold: immediate hard seek + reset to baseRate
  */
 export function evaluateDriftCorrection(
   actualPositionSec: number,
   expectedPositionSec: number,
-  isPlaying: boolean
+  isPlaying: boolean,
+  basePlaybackRate = 1
 ): DriftDecision {
+  const baseRate = sanitizePlaybackRate(basePlaybackRate);
   const driftSec = expectedPositionSec - actualPositionSec; // positive = client is behind server
   const absDrift = Math.abs(driftSec);
+  const ignoreThreshold = DRIFT_IGNORE_THRESHOLD_SEC * Math.max(1, Math.min(2, baseRate));
+  const hardSeekThreshold = Math.max(DRIFT_HARD_SEEK_THRESHOLD_SEC, 1.5 * baseRate);
 
   if (!isPlaying) {
     if (absDrift > DRIFT_IGNORE_THRESHOLD_SEC) {
       return {
         driftSec,
         action: 'seek',
-        playbackRate: 1.0,
+        playbackRate: baseRate,
         targetPositionSec: expectedPositionSec,
       };
     }
     return {
       driftSec,
       action: 'none',
-      playbackRate: 1.0,
+      playbackRate: baseRate,
       targetPositionSec: expectedPositionSec,
     };
   }
 
-  if (absDrift < DRIFT_IGNORE_THRESHOLD_SEC) {
+  if (absDrift < ignoreThreshold) {
     return {
       driftSec,
       action: 'none',
-      playbackRate: 1.0,
+      playbackRate: baseRate,
       targetPositionSec: expectedPositionSec,
     };
   }
 
-  if (absDrift <= DRIFT_HARD_SEEK_THRESHOLD_SEC) {
+  if (absDrift <= hardSeekThreshold) {
+    const multiplier = driftSec > 0 ? GENTLE_RATE_FAST : GENTLE_RATE_SLOW;
+    const nudgedRate = Math.min(
+      MAX_PLAYBACK_RATE + 0.25,
+      Math.max(MIN_PLAYBACK_RATE, Math.round(baseRate * multiplier * 100) / 100)
+    );
     return {
       driftSec,
       action: 'gentle',
-      playbackRate: driftSec > 0 ? GENTLE_RATE_FAST : GENTLE_RATE_SLOW,
+      playbackRate: nudgedRate,
       targetPositionSec: expectedPositionSec,
     };
   }
@@ -128,7 +156,7 @@ export function evaluateDriftCorrection(
   return {
     driftSec,
     action: 'seek',
-    playbackRate: 1.0,
+    playbackRate: baseRate,
     targetPositionSec: expectedPositionSec,
   };
 }

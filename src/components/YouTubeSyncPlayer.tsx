@@ -18,12 +18,24 @@ import {
 } from '../shared/backgroundPlayback';
 import { isDirectMediaTrack, isSafeDirectMediaUrl } from '../shared/directMedia';
 import {
+  buildDirectQualityVariantUrl,
+  detectDirectUrlResolution,
+  formatVideoHeightAsQuality,
+  formatYouTubeQualityLabel,
+  mapQualityToYouTubeLevel,
+  type MediaQualityPreference,
+} from '../shared/mediaQuality';
+import {
   shouldShowAudioArtworkStage,
   shouldShowLyricsStage,
   shouldShowVideoSurface,
   type PlayerViewMode,
 } from '../shared/playerViewMode';
-import { computeExpectedPositionSec, evaluateDriftCorrection } from '../shared/sync';
+import {
+  computeExpectedPositionSec,
+  evaluateDriftCorrection,
+  sanitizePlaybackRate,
+} from '../shared/sync';
 import type { ChatLyricTag, RoomPlaybackState } from '../shared/types';
 import { LyricsStage } from './LyricsStage';
 
@@ -71,6 +83,8 @@ interface YTPlayerInstance {
   unMute: () => void;
   setPlaybackRate: (rate: number) => void;
   getPlaybackRate: () => number;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  getPlaybackQuality?: () => string;
   destroy: () => void;
 }
 
@@ -118,6 +132,7 @@ interface YouTubeSyncPlayerProps {
   canSeek: boolean;
   volume: number;
   muted: boolean;
+  quality: MediaQualityPreference;
   audioUnlocked: boolean;
   getEstimatedServerNowMs: () => number;
   onUnlockAudio: () => void;
@@ -129,6 +144,10 @@ interface YouTubeSyncPlayerProps {
   onDurationDiscovered: (trackId: string, durationSec: number) => void;
   onSeekToTimestamp: (positionSec: number) => void;
   onTagVerse: (tag: ChatLyricTag) => void;
+  onQualityStatusChange?: (info: {
+    activeLabel: string | null;
+    fallbackNote: string | null;
+  }) => void;
 }
 
 export function YouTubeSyncPlayer({
@@ -139,6 +158,7 @@ export function YouTubeSyncPlayer({
   canSeek,
   volume,
   muted,
+  quality,
   audioUnlocked,
   getEstimatedServerNowMs,
   onUnlockAudio,
@@ -150,6 +170,7 @@ export function YouTubeSyncPlayer({
   onDurationDiscovered,
   onSeekToTimestamp,
   onTagVerse,
+  onQualityStatusChange,
 }: YouTubeSyncPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
@@ -163,6 +184,10 @@ export function YouTubeSyncPlayer({
   const loadedAudioVideoIdRef = useRef<string | null>(null);
   const loadedDirectTrackIdRef = useRef<string | null>(null);
   const loadedDirectUrlRef = useRef<string | null>(null);
+  const directQualityFallbackRef = useRef<{
+    trackId: string;
+    failedQuality: MediaQualityPreference;
+  } | null>(null);
   const pendingAudioSeekRef = useRef<number | null>(null);
   const pendingDirectSeekRef = useRef<number | null>(null);
   const ytResumeAttemptsRef = useRef(0);
@@ -178,6 +203,7 @@ export function YouTubeSyncPlayer({
   const audioUnlockedRef = useRef(audioUnlocked);
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
+  const qualityRef = useRef<MediaQualityPreference>(quality);
   const canSeekRef = useRef(canSeek);
   const callbacksRef = useRef({
     getEstimatedServerNowMs,
@@ -189,6 +215,7 @@ export function YouTubeSyncPlayer({
     onEmbedError,
     onDurationDiscovered,
     onSeekToTimestamp,
+    onQualityStatusChange,
   });
 
   const [playerReady, setPlayerReady] = useState(false);
@@ -250,6 +277,7 @@ export function YouTubeSyncPlayer({
   audioUnlockedRef.current = audioUnlocked;
   volumeRef.current = volume;
   mutedRef.current = muted;
+  qualityRef.current = quality;
   canSeekRef.current = canSeek;
   callbacksRef.current = {
     getEstimatedServerNowMs,
@@ -261,6 +289,23 @@ export function YouTubeSyncPlayer({
     onEmbedError,
     onDurationDiscovered,
     onSeekToTimestamp,
+    onQualityStatusChange,
+  };
+
+  const resolveDirectMediaUrl = (
+    track: NonNullable<RoomPlaybackState['currentTrack']>,
+    qualityPref: MediaQualityPreference
+  ): string => {
+    const baseUrl = track.sourceUrl || '';
+    if (!baseUrl) return '';
+    if (
+      directQualityFallbackRef.current &&
+      directQualityFallbackRef.current.trackId === track.id &&
+      directQualityFallbackRef.current.failedQuality === qualityPref
+    ) {
+      return baseUrl;
+    }
+    return buildDirectQualityVariantUrl(baseUrl, qualityPref) || baseUrl;
   };
 
   const computeServerExpectedSec = (durationOverride?: number): number => {
@@ -272,6 +317,7 @@ export function YouTubeSyncPlayer({
       serverTimestamp: current.serverTimestamp,
       estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
       durationSec: current.currentTrack.durationSec || durationOverride || 0,
+      playbackRate: current.playbackRate,
     });
   };
 
@@ -314,8 +360,11 @@ export function YouTubeSyncPlayer({
             pendingAudioSeekRef.current = expected;
             audioEl.volume = Math.min(1, Math.max(0, volumeRef.current / 100));
             audioEl.muted = mutedRef.current;
+            audioEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
             audioEl.src = streamUrl;
             audioEl.load();
+          } else {
+            audioEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
           }
           if (audioEl.paused) {
             void audioEl.play().catch(() => {
@@ -378,14 +427,20 @@ export function YouTubeSyncPlayer({
       syncMediaSessionPositionState({
         durationSec: dur,
         positionSec: pos,
-        playbackRate: playbackRef.current.isPlaying ? 1 : 1,
+        playbackRate: sanitizePlaybackRate(playbackRef.current.playbackRate ?? 1),
       });
     };
 
     updatePosition();
     const timer = window.setInterval(updatePosition, 5000);
     return () => window.clearInterval(timer);
-  }, [currentTrack?.id, currentTrack?.durationSec, playback.isPlaying, playback.serverTimestamp]);
+  }, [
+    currentTrack?.id,
+    currentTrack?.durationSec,
+    playback.isPlaying,
+    playback.serverTimestamp,
+    playback.playbackRate,
+  ]);
 
   // Bind lock-screen / notification shade Media Session controls
   useEffect(() => {
@@ -508,6 +563,11 @@ export function YouTubeSyncPlayer({
             if (disposed) return;
             e.target.setVolume(volumeRef.current);
             if (mutedRef.current) e.target.mute();
+            try {
+              e.target.setPlaybackQuality?.(mapQualityToYouTubeLevel(qualityRef.current));
+            } catch {
+              // ignore
+            }
             setPlayerReady(true);
           },
           onStateChange: (e) => {
@@ -527,6 +587,11 @@ export function YouTubeSyncPlayer({
               if (current.currentTrack && dur > 0 && current.currentTrack.durationSec === 0) {
                 callbacksRef.current.onDurationDiscovered(current.currentTrack.id, dur);
               }
+              try {
+                e.target.setPlaybackQuality?.(mapQualityToYouTubeLevel(qualityRef.current));
+              } catch {
+                // ignore
+              }
             }
 
             if (state === YTState.PLAYING) {
@@ -539,15 +604,30 @@ export function YouTubeSyncPlayer({
                 if (dur > 0 && current.currentTrack.durationSec === 0) {
                   callbacksRef.current.onDurationDiscovered(current.currentTrack.id, dur);
                 }
+                const ytTargetRate = Math.min(2, sanitizePlaybackRate(current.playbackRate ?? 1));
+                try {
+                  if (e.target.getPlaybackRate() !== ytTargetRate) {
+                    e.target.setPlaybackRate(ytTargetRate);
+                  }
+                  e.target.setPlaybackQuality?.(mapQualityToYouTubeLevel(qualityRef.current));
+                  const activeLabel = formatYouTubeQualityLabel(e.target.getPlaybackQuality?.());
+                  callbacksRef.current.onQualityStatusChange?.({
+                    activeLabel,
+                    fallbackNote: null,
+                  });
+                } catch {
+                  // ignore
+                }
                 const expected = computeExpectedPositionSec({
                   isPlaying: current.isPlaying,
                   positionAtTimestamp: current.positionAtTimestamp,
                   serverTimestamp: current.serverTimestamp,
                   estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
                   durationSec: current.currentTrack.durationSec || dur,
+                  playbackRate: current.playbackRate,
                 });
                 const actual = e.target.getCurrentTime();
-                if (Math.abs(expected - actual) > 1.5) {
+                if (Math.abs(expected - actual) > Math.max(1.5, 1.2 * ytTargetRate)) {
                   e.target.seekTo(expected, true);
                 }
               }
@@ -660,8 +740,11 @@ export function YouTubeSyncPlayer({
               serverTimestamp: current.serverTimestamp,
               estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
               durationSec: current.currentTrack.durationSec || dur,
+              playbackRate: current.playbackRate,
             });
       pendingAudioSeekRef.current = null;
+
+      audioEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
 
       if (Number.isFinite(targetSec) && targetSec >= 0) {
         const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.25), targetSec) : targetSec;
@@ -826,8 +909,11 @@ export function YouTubeSyncPlayer({
               serverTimestamp: current.serverTimestamp,
               estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
               durationSec: current.currentTrack.durationSec || dur,
+              playbackRate: current.playbackRate,
             });
       pendingDirectSeekRef.current = null;
+
+      videoEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
 
       if (Number.isFinite(targetSec) && targetSec >= 0) {
         const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.25), targetSec) : targetSec;
@@ -849,6 +935,38 @@ export function YouTubeSyncPlayer({
 
     const handleLoadedMetadata = () => {
       setDirectMediaError(null);
+      const current = playbackRef.current;
+      if (current.currentTrack) {
+        const activeLabel =
+          formatVideoHeightAsQuality(videoEl.videoHeight) ||
+          detectDirectUrlResolution(
+            loadedDirectUrlRef.current || current.currentTrack.sourceUrl || ''
+          );
+        const pref = qualityRef.current;
+        const hadFallback =
+          directQualityFallbackRef.current?.trackId === current.currentTrack.id &&
+          directQualityFallbackRef.current.failedQuality === pref;
+        const variantDiffers =
+          pref !== 'auto' &&
+          Boolean(current.currentTrack.sourceUrl) &&
+          buildDirectQualityVariantUrl(current.currentTrack.sourceUrl || '', pref) !==
+            current.currentTrack.sourceUrl;
+        let fallbackNote: string | null = null;
+        if (hadFallback) {
+          fallbackNote = `${pref} unavailable for this link — playing ${activeLabel || 'original'}`;
+        } else if (
+          pref !== 'auto' &&
+          !variantDiffers &&
+          activeLabel &&
+          activeLabel.toLowerCase() !== pref.toLowerCase()
+        ) {
+          fallbackNote = `This direct link provides a single stream (${activeLabel})`;
+        }
+        callbacksRef.current.onQualityStatusChange?.({
+          activeLabel,
+          fallbackNote,
+        });
+      }
       applyPendingSeekAndPlay();
     };
 
@@ -923,6 +1041,38 @@ export function YouTubeSyncPlayer({
     const handleError = () => {
       if (activeEngineRef.current !== 'direct') return;
       if (!videoEl.getAttribute('src')) return;
+      const current = playbackRef.current;
+      const track = current.currentTrack;
+      // If a user-requested quality variant URL (e.g. _480p.mp4) failed, seamlessly fall back to original URL
+      if (
+        track?.sourceUrl &&
+        loadedDirectUrlRef.current &&
+        loadedDirectUrlRef.current !== track.sourceUrl
+      ) {
+        const failedQuality = qualityRef.current;
+        directQualityFallbackRef.current = {
+          trackId: track.id,
+          failedQuality,
+        };
+        const origLabel = detectDirectUrlResolution(track.sourceUrl);
+        callbacksRef.current.onQualityStatusChange?.({
+          activeLabel: origLabel,
+          fallbackNote: `${failedQuality} unavailable for this link — playing ${origLabel || 'original'}`,
+        });
+        const expected = computeServerExpectedSec();
+        loadedDirectUrlRef.current = track.sourceUrl;
+        pendingDirectSeekRef.current = expected;
+        videoEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
+        videoEl.src = track.sourceUrl;
+        videoEl.load();
+        if (current.isPlaying && audioUnlockedRef.current) {
+          void videoEl.play().catch(() => {
+            // handled on canplay
+          });
+        }
+        return;
+      }
+
       clearDirectResumeTimer();
       setBuffering(false);
       setDirectMediaError(
@@ -980,6 +1130,38 @@ export function YouTubeSyncPlayer({
     }
   }, [playerReady, volume, muted, activeEngine]);
 
+  // Apply local quality updates cleanly on YouTube IFrame and Audio engine status
+  useEffect(() => {
+    if (!currentTrack) {
+      callbacksRef.current.onQualityStatusChange?.({ activeLabel: null, fallbackNote: null });
+      return;
+    }
+
+    if (activeEngine === 'audio') {
+      callbacksRef.current.onQualityStatusChange?.({
+        activeLabel: 'Audio',
+        fallbackNote:
+          quality === 'auto'
+            ? null
+            : 'Audio mode streams optimal audio quality automatically. Switch to Video mode to adjust resolution.',
+      });
+      return;
+    }
+
+    if (activeEngine === 'youtube' && playerReady && playerRef.current) {
+      try {
+        playerRef.current.setPlaybackQuality?.(mapQualityToYouTubeLevel(quality));
+        const activeLabel = formatYouTubeQualityLabel(playerRef.current.getPlaybackQuality?.());
+        callbacksRef.current.onQualityStatusChange?.({
+          activeLabel,
+          fallbackNote: null,
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }, [activeEngine, playerReady, quality, currentTrack?.id]);
+
   // Synchronize active playback engine (and guarantee inactive engines are paused so audio never doubles)
   useEffect(() => {
     const audioEl = nativeAudioRef.current;
@@ -994,6 +1176,7 @@ export function YouTubeSyncPlayer({
       loadedAudioVideoIdRef.current = null;
       loadedDirectTrackIdRef.current = null;
       loadedDirectUrlRef.current = null;
+      directQualityFallbackRef.current = null;
       setBuffering(false);
       if (audioEl) {
         audioEl.pause();
@@ -1015,12 +1198,14 @@ export function YouTubeSyncPlayer({
       return;
     }
 
+    const baseRate = sanitizePlaybackRate(playback.playbackRate ?? 1);
     const expectedSec = computeExpectedPositionSec({
       isPlaying: playback.isPlaying,
       positionAtTimestamp: playback.positionAtTimestamp,
       serverTimestamp: playback.serverTimestamp,
       estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
       durationSec: track.durationSec,
+      playbackRate: baseRate,
     });
 
     if (activeEngine === 'direct') {
@@ -1043,9 +1228,15 @@ export function YouTubeSyncPlayer({
         return;
       }
 
+      const resolvedDirectUrl = resolveDirectMediaUrl(track, quality);
+      if (!isSafeDirectMediaUrl(resolvedDirectUrl)) {
+        setDirectMediaError('This media link is not allowed.');
+        return;
+      }
+
       const directTrackChanged =
         loadedDirectTrackIdRef.current !== track.id ||
-        loadedDirectUrlRef.current !== track.sourceUrl;
+        loadedDirectUrlRef.current !== resolvedDirectUrl;
 
       if (playback.isPlaying && manualLocalPauseRef.current) {
         return;
@@ -1055,14 +1246,17 @@ export function YouTubeSyncPlayer({
       }
 
       if (directTrackChanged) {
+        if (loadedDirectTrackIdRef.current !== track.id) {
+          directQualityFallbackRef.current = null;
+        }
         manualLocalPauseRef.current = false;
         loadedDirectTrackIdRef.current = track.id;
-        loadedDirectUrlRef.current = track.sourceUrl;
+        loadedDirectUrlRef.current = resolvedDirectUrl;
         pendingDirectSeekRef.current = expectedSec;
-        videoEl.playbackRate = 1;
+        videoEl.playbackRate = baseRate;
         videoEl.volume = Math.min(1, Math.max(0, volume / 100));
         videoEl.muted = muted;
-        videoEl.src = track.sourceUrl;
+        videoEl.src = resolvedDirectUrl;
         videoEl.load();
         if (playback.isPlaying && audioUnlocked) {
           setBuffering(true);
@@ -1073,17 +1267,45 @@ export function YouTubeSyncPlayer({
         return;
       }
 
+      // If quality changed on a single-stream URL (same URL), refresh the note immediately
+      if (videoEl.readyState >= 1) {
+        const activeLabel =
+          formatVideoHeightAsQuality(videoEl.videoHeight) ||
+          detectDirectUrlResolution(resolvedDirectUrl);
+        const hadFallback =
+          directQualityFallbackRef.current?.trackId === track.id &&
+          directQualityFallbackRef.current.failedQuality === quality;
+        const variantDiffers =
+          quality !== 'auto' &&
+          buildDirectQualityVariantUrl(track.sourceUrl || '', quality) !== track.sourceUrl;
+        let fallbackNote: string | null = null;
+        if (hadFallback) {
+          fallbackNote = `${quality} unavailable for this link — playing ${activeLabel || 'original'}`;
+        } else if (
+          quality !== 'auto' &&
+          !variantDiffers &&
+          activeLabel &&
+          activeLabel.toLowerCase() !== quality.toLowerCase()
+        ) {
+          fallbackNote = `This direct link provides a single stream (${activeLabel})`;
+        }
+        callbacksRef.current.onQualityStatusChange?.({
+          activeLabel,
+          fallbackNote,
+        });
+      }
+
       if (!audioUnlocked) {
         if (!videoEl.paused) videoEl.pause();
         return;
       }
 
       const actual = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
-      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying);
+      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying, baseRate);
 
       if (playback.isPlaying) {
         if (decision.action === 'seek') {
-          videoEl.playbackRate = 1;
+          videoEl.playbackRate = baseRate;
           if (videoEl.readyState >= 1) {
             try {
               videoEl.currentTime = decision.targetPositionSec;
@@ -1102,7 +1324,7 @@ export function YouTubeSyncPlayer({
           });
         }
       } else {
-        videoEl.playbackRate = 1;
+        videoEl.playbackRate = baseRate;
         if (Math.abs(expectedSec - actual) > 0.35 && videoEl.readyState >= 1) {
           try {
             videoEl.currentTime = expectedSec;
@@ -1164,7 +1386,7 @@ export function YouTubeSyncPlayer({
         loadedAudioTrackIdRef.current = track.id;
         loadedAudioVideoIdRef.current = track.youtubeId;
         pendingAudioSeekRef.current = expectedSec;
-        audioEl.playbackRate = 1;
+        audioEl.playbackRate = baseRate;
         audioEl.src = streamUrl;
         audioEl.load();
         if (playback.isPlaying) {
@@ -1177,11 +1399,11 @@ export function YouTubeSyncPlayer({
       }
 
       const actual = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
-      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying);
+      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying, baseRate);
 
       if (playback.isPlaying) {
         if (decision.action === 'seek') {
-          audioEl.playbackRate = 1;
+          audioEl.playbackRate = baseRate;
           if (audioEl.readyState >= 1) {
             try {
               audioEl.currentTime = decision.targetPositionSec;
@@ -1200,7 +1422,7 @@ export function YouTubeSyncPlayer({
           });
         }
       } else {
-        audioEl.playbackRate = 1;
+        audioEl.playbackRate = baseRate;
         if (Math.abs(expectedSec - actual) > 0.35 && audioEl.readyState >= 1) {
           try {
             audioEl.currentTime = expectedSec;
@@ -1225,15 +1447,17 @@ export function YouTubeSyncPlayer({
 
     const ytTrackChanged =
       loadedYtTrackIdRef.current !== track.id || loadedYtVideoIdRef.current !== track.youtubeId;
+    const ytBaseRate = Math.min(2, baseRate);
 
     try {
       if (!muted) ytPlayer.unMute();
       ytPlayer.setVolume(volume);
+      ytPlayer.setPlaybackQuality?.(mapQualityToYouTubeLevel(quality));
 
       if (ytTrackChanged) {
         loadedYtTrackIdRef.current = track.id;
         loadedYtVideoIdRef.current = track.youtubeId;
-        ytPlayer.setPlaybackRate(1);
+        ytPlayer.setPlaybackRate(ytBaseRate);
         if (playback.isPlaying && audioUnlocked) {
           ytPlayer.loadVideoById({ videoId: track.youtubeId, startSeconds: expectedSec });
         } else {
@@ -1248,20 +1472,20 @@ export function YouTubeSyncPlayer({
       }
 
       const actual = ytPlayer.getCurrentTime();
-      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying);
+      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying, ytBaseRate);
 
       if (playback.isPlaying) {
         if (decision.action === 'seek') {
-          ytPlayer.setPlaybackRate(1);
+          ytPlayer.setPlaybackRate(ytBaseRate);
           ytPlayer.seekTo(decision.targetPositionSec, true);
         } else {
-          ytPlayer.setPlaybackRate(decision.playbackRate);
+          ytPlayer.setPlaybackRate(Math.min(2, decision.playbackRate));
         }
         if (ytPlayer.getPlayerState() !== window.YT?.PlayerState.PLAYING) {
           ytPlayer.playVideo();
         }
       } else {
-        ytPlayer.setPlaybackRate(1);
+        ytPlayer.setPlaybackRate(ytBaseRate);
         if (Math.abs(expectedSec - actual) > 0.35) {
           ytPlayer.seekTo(expectedSec, true);
         }
@@ -1270,7 +1494,7 @@ export function YouTubeSyncPlayer({
     } catch {
       // Player might still be initializing
     }
-  }, [playerReady, playback, audioUnlocked, activeEngine, muted, volume]);
+  }, [playerReady, playback, audioUnlocked, activeEngine, muted, volume, quality]);
 
   // Periodic drift correction every 2.5 seconds + immediate resync on foreground/online return
   useEffect(() => {
@@ -1279,6 +1503,7 @@ export function YouTubeSyncPlayer({
     const runDriftCheck = () => {
       const current = playbackRef.current;
       if (!current.currentTrack || !audioUnlockedRef.current) return;
+      const baseRate = sanitizePlaybackRate(current.playbackRate ?? 1);
 
       if (activeEngineRef.current === 'direct') {
         const videoEl = directVideoRef.current;
@@ -1293,9 +1518,10 @@ export function YouTubeSyncPlayer({
           serverTimestamp: current.serverTimestamp,
           estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
           durationSec: dur,
+          playbackRate: baseRate,
         });
         const actual = videoEl.currentTime;
-        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying);
+        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying, baseRate);
 
         if (!current.isPlaying) {
           if (!videoEl.paused) videoEl.pause();
@@ -1310,7 +1536,7 @@ export function YouTubeSyncPlayer({
         }
 
         if (decision.action === 'seek') {
-          if (videoEl.playbackRate !== 1) videoEl.playbackRate = 1;
+          if (videoEl.playbackRate !== baseRate) videoEl.playbackRate = baseRate;
           try {
             videoEl.currentTime = decision.targetPositionSec;
           } catch {
@@ -1320,8 +1546,8 @@ export function YouTubeSyncPlayer({
           if (videoEl.playbackRate !== decision.playbackRate) {
             videoEl.playbackRate = decision.playbackRate;
           }
-        } else if (videoEl.playbackRate !== 1) {
-          videoEl.playbackRate = 1;
+        } else if (videoEl.playbackRate !== baseRate) {
+          videoEl.playbackRate = baseRate;
         }
 
         if (videoEl.paused && !videoEl.ended) {
@@ -1345,9 +1571,10 @@ export function YouTubeSyncPlayer({
           serverTimestamp: current.serverTimestamp,
           estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
           durationSec: dur,
+          playbackRate: baseRate,
         });
         const actual = audioEl.currentTime;
-        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying);
+        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying, baseRate);
 
         if (!current.isPlaying) {
           if (!audioEl.paused) audioEl.pause();
@@ -1362,7 +1589,7 @@ export function YouTubeSyncPlayer({
         }
 
         if (decision.action === 'seek') {
-          if (audioEl.playbackRate !== 1) audioEl.playbackRate = 1;
+          if (audioEl.playbackRate !== baseRate) audioEl.playbackRate = baseRate;
           try {
             audioEl.currentTime = decision.targetPositionSec;
           } catch {
@@ -1372,8 +1599,8 @@ export function YouTubeSyncPlayer({
           if (audioEl.playbackRate !== decision.playbackRate) {
             audioEl.playbackRate = decision.playbackRate;
           }
-        } else if (audioEl.playbackRate !== 1) {
-          audioEl.playbackRate = 1;
+        } else if (audioEl.playbackRate !== baseRate) {
+          audioEl.playbackRate = baseRate;
         }
 
         if (audioEl.paused && !audioEl.ended) {
@@ -1393,6 +1620,7 @@ export function YouTubeSyncPlayer({
         const YTState = window.YT?.PlayerState;
         if (YTState && state === YTState.BUFFERING) return;
 
+        const ytBaseRate = Math.min(2, baseRate);
         const dur = current.currentTrack.durationSec || player.getDuration();
         const expected = computeExpectedPositionSec({
           isPlaying: current.isPlaying,
@@ -1400,10 +1628,11 @@ export function YouTubeSyncPlayer({
           serverTimestamp: current.serverTimestamp,
           estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
           durationSec: dur,
+          playbackRate: baseRate,
         });
 
         const actual = player.getCurrentTime();
-        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying);
+        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying, ytBaseRate);
 
         if (!current.isPlaying) {
           if (YTState && state === YTState.PLAYING) {
@@ -1416,14 +1645,15 @@ export function YouTubeSyncPlayer({
         }
 
         if (decision.action === 'seek') {
-          if (player.getPlaybackRate() !== 1) player.setPlaybackRate(1);
+          if (player.getPlaybackRate() !== ytBaseRate) player.setPlaybackRate(ytBaseRate);
           player.seekTo(decision.targetPositionSec, true);
         } else if (decision.action === 'gentle') {
-          if (player.getPlaybackRate() !== decision.playbackRate) {
-            player.setPlaybackRate(decision.playbackRate);
+          const gentleYtRate = Math.min(2, decision.playbackRate);
+          if (player.getPlaybackRate() !== gentleYtRate) {
+            player.setPlaybackRate(gentleYtRate);
           }
-        } else if (player.getPlaybackRate() !== 1) {
-          player.setPlaybackRate(1);
+        } else if (player.getPlaybackRate() !== ytBaseRate) {
+          player.setPlaybackRate(ytBaseRate);
         }
 
         if (YTState && state !== YTState.PLAYING && state !== YTState.ENDED) {
@@ -1458,6 +1688,8 @@ export function YouTubeSyncPlayer({
     onUnlockAudio();
     const current = playbackRef.current;
 
+    const baseRate = sanitizePlaybackRate(current.playbackRate ?? 1);
+
     // If playing a direct video/audio URL, prime & play <video> synchronously inside the tap gesture
     const videoEl = directVideoRef.current;
     if (
@@ -1466,17 +1698,19 @@ export function YouTubeSyncPlayer({
       activeEngineRef.current === 'direct' &&
       isSafeDirectMediaUrl(current.currentTrack.sourceUrl)
     ) {
+      const targetUrl = resolveDirectMediaUrl(current.currentTrack, qualityRef.current);
       const expected = computeServerExpectedSec();
       const needsLoad =
         loadedDirectTrackIdRef.current !== current.currentTrack.id ||
-        loadedDirectUrlRef.current !== current.currentTrack.sourceUrl;
+        loadedDirectUrlRef.current !== targetUrl;
       videoEl.volume = Math.min(1, Math.max(0, volume / 100));
       videoEl.muted = muted;
-      if (needsLoad) {
+      videoEl.playbackRate = baseRate;
+      if (needsLoad && isSafeDirectMediaUrl(targetUrl)) {
         loadedDirectTrackIdRef.current = current.currentTrack.id;
-        loadedDirectUrlRef.current = current.currentTrack.sourceUrl;
+        loadedDirectUrlRef.current = targetUrl;
         pendingDirectSeekRef.current = expected;
-        videoEl.src = current.currentTrack.sourceUrl;
+        videoEl.src = targetUrl;
         videoEl.load();
       } else if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - expected) > 0.6) {
         try {
@@ -1505,6 +1739,7 @@ export function YouTubeSyncPlayer({
         pendingAudioSeekRef.current = expected;
         audioEl.volume = Math.min(1, Math.max(0, volume / 100));
         audioEl.muted = muted;
+        audioEl.playbackRate = baseRate;
         audioEl.src = buildAudioStreamUrl(current.currentTrack);
         audioEl.load();
         if (current.isPlaying) {
@@ -1527,6 +1762,8 @@ export function YouTubeSyncPlayer({
         const expected = computeServerExpectedSec();
         if (!muted) player.unMute();
         player.setVolume(volume);
+        player.setPlaybackRate(Math.min(2, baseRate));
+        player.setPlaybackQuality?.(mapQualityToYouTubeLevel(qualityRef.current));
         if (current.isPlaying) {
           player.loadVideoById({
             videoId: current.currentTrack.youtubeId,

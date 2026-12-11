@@ -87,6 +87,11 @@ const seekSchema = z.object({
   clientEventId: z.string().max(80).optional(),
 });
 
+const playbackRateSchema = z.object({
+  playbackRate: z.number().min(0.25).max(5),
+  clientEventId: z.string().max(80).optional(),
+});
+
 const trackIdSchema = z.object({
   trackId: z.string().min(1).max(80),
   clientEventId: z.string().max(80).optional(),
@@ -982,6 +987,36 @@ export function attachSocketServer(
         ack?.({ ok: true });
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Seek failed.' });
+      }
+    });
+
+    socket.on('playback:rate', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+        if (
+          !canControlPlayback({
+            globalRole: user.role,
+            roomRole: ctx.roomRole,
+            controlMode: ctx.room.controlMode,
+          })
+        ) {
+          return ack?.({ ok: false, error: 'Only DJs and the host can change playback speed.' });
+        }
+
+        const parsed = playbackRateSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Speed must be between 0.25x and 5x.' });
+        }
+        if (!roomManager.markEventProcessed(ctx.room, parsed.data.clientEventId)) {
+          return ack?.({ ok: true });
+        }
+
+        const rate = await roomManager.setPlaybackRate(ctx.room, parsed.data.playbackRate);
+        broadcastRoomPlayback(ctx.room);
+        ack?.({ ok: true, playbackRate: rate });
+      } catch (err) {
+        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Speed change failed.' });
       }
     });
 

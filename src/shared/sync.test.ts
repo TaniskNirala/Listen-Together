@@ -7,6 +7,8 @@ import {
   evaluateDriftCorrection,
   computeNextTrackTransition,
   formatDuration,
+  formatPlaybackRate,
+  sanitizePlaybackRate,
 } from './sync';
 import type { Track } from './types';
 
@@ -159,4 +161,57 @@ test('formatDuration formats mm:ss and h:mm:ss cleanly', () => {
   assert.equal(formatDuration(0), '0:00');
   assert.equal(formatDuration(65), '1:05');
   assert.equal(formatDuration(3661), '1:01:01');
+});
+
+test('sanitizePlaybackRate and formatPlaybackRate clamp cleanly between 0.25x and 5x', () => {
+  assert.equal(sanitizePlaybackRate(1), 1);
+  assert.equal(sanitizePlaybackRate(3.5), 3.5);
+  assert.equal(sanitizePlaybackRate(5), 5);
+  assert.equal(sanitizePlaybackRate(9), 5);
+  assert.equal(sanitizePlaybackRate(0.05), 0.25);
+  assert.equal(sanitizePlaybackRate(Number.NaN), 1);
+  assert.equal(formatPlaybackRate(1), '1x');
+  assert.equal(formatPlaybackRate(2.5), '2.5x');
+  assert.equal(formatPlaybackRate(5), '5x');
+});
+
+test('computeExpectedPositionSec and evaluateDriftCorrection scale accurately at 3x and 5x', () => {
+  // 10s elapsed at 3x speed from 20s -> 50s
+  assert.equal(
+    computeExpectedPositionSec({
+      isPlaying: true,
+      positionAtTimestamp: 20,
+      serverTimestamp: 10_000,
+      estimatedServerNowMs: 20_000,
+      durationSec: 600,
+      playbackRate: 3,
+    }),
+    50
+  );
+
+  // 10s elapsed at 5x speed from 10s -> 60s
+  assert.equal(
+    computeExpectedPositionSec({
+      isPlaying: true,
+      positionAtTimestamp: 10,
+      serverTimestamp: 10_000,
+      estimatedServerNowMs: 20_000,
+      durationSec: 600,
+      playbackRate: 5,
+    }),
+    60
+  );
+
+  // Gentle drift at 3x nudges relative to 3x (not back down to 1x!)
+  const behind3x = evaluateDriftCorrection(50.0, 51.5, true, 3);
+  assert.equal(behind3x.action, 'gentle');
+  assert.ok(behind3x.playbackRate > 3.0);
+
+  const inSync5x = evaluateDriftCorrection(60.0, 60.2, true, 5);
+  assert.equal(inSync5x.action, 'none');
+  assert.equal(inSync5x.playbackRate, 5);
+
+  const farOff5x = evaluateDriftCorrection(60.0, 75.0, true, 5);
+  assert.equal(farOff5x.action, 'seek');
+  assert.equal(farOff5x.playbackRate, 5);
 });

@@ -1305,6 +1305,9 @@ export default function App() {
           onSeek={(positionSec) =>
             emitWithAck('playback:seek', { positionSec, clientEventId: crypto.randomUUID() })
           }
+          onChangePlaybackRate={(playbackRate) =>
+            emitWithAck('playback:rate', { playbackRate, clientEventId: crypto.randomUUID() })
+          }
           onSkip={() => emitWithAck('playback:skip', { clientEventId: crypto.randomUUID() })}
           onTrackEnded={(trackId) => getSocket().emit('playback:track_ended', { trackId })}
           onEmbedError={(trackId) => getSocket().emit('playback:embed_error', { trackId })}

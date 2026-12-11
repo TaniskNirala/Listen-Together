@@ -209,6 +209,7 @@ export interface RoomPlaybackState {
   queue: Track[];
   repeatMode: RepeatMode;
   shuffleEnabled: boolean;
+  playbackRate?: number;
   version: number;
   autoPausedReason?: AutoPauseReason | null;
 }

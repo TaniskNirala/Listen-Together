@@ -28,6 +28,11 @@ import { useNicknames } from '../contexts/NicknameContext';
 import { primeAudioElementInGesture } from '../lib/backgroundAudio';
 import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
 import {
+  MEDIA_QUALITY_STORAGE_KEY,
+  parseMediaQualityPreference,
+  type MediaQualityPreference,
+} from '../shared/mediaQuality';
+import {
   getPlayerViewModeSummary,
   parsePlayerViewMode,
   PLAYER_VIEW_MODE_STORAGE_KEY,
@@ -54,6 +59,7 @@ import { AutoplaySettingsModal } from './AutoplaySettingsModal';
 import { ChatPanel } from './ChatPanel';
 import { InviteRoomModal } from './InviteRoomModal';
 import { ListenersPanel } from './ListenersPanel';
+import { PlaybackControlsPopover } from './PlaybackControlsPopover';
 import { QueuePanel } from './QueuePanel';
 import { ReactionPicker } from './ReactionPicker';
 import { SendToRoomModal } from './SendToRoomModal';
@@ -91,6 +97,7 @@ interface RoomViewProps {
   onPlay: () => void;
   onPause: () => void;
   onSeek: (positionSec: number) => void;
+  onChangePlaybackRate: (playbackRate: number) => void;
   onSkip: () => void;
   onTrackEnded: (trackId: string) => void;
   onEmbedError: (trackId: string) => void;
@@ -141,6 +148,7 @@ export function RoomView({
   onPlay,
   onPause,
   onSeek,
+  onChangePlaybackRate,
   onSkip,
   onTrackEnded,
   onEmbedError,
@@ -208,6 +216,17 @@ export function RoomView({
       return 'audio';
     }
   });
+  const [quality, setQuality] = useState<MediaQualityPreference>(() => {
+    try {
+      return parseMediaQualityPreference(window.localStorage.getItem(MEDIA_QUALITY_STORAGE_KEY));
+    } catch {
+      return 'auto';
+    }
+  });
+  const [qualityStatus, setQualityStatus] = useState<{
+    activeLabel: string | null;
+    fallbackNote: string | null;
+  }>({ activeLabel: null, fallbackNote: null });
   const [muted, setMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
 
@@ -252,6 +271,14 @@ export function RoomView({
       // ignore
     }
   }, [playerViewMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MEDIA_QUALITY_STORAGE_KEY, quality);
+    } catch {
+      // ignore
+    }
+  }, [quality]);
 
   // Track responsive breakpoint so we know accurately whether Chat is visible on screen
   useEffect(() => {
@@ -316,6 +343,7 @@ export function RoomView({
         serverTimestamp: room.playback.serverTimestamp,
         estimatedServerNowMs: getEstimatedServerNowMs(),
         durationSec: room.playback.currentTrack.durationSec,
+        playbackRate: room.playback.playbackRate,
       });
       setDisplayPos(pos);
     };
@@ -562,6 +590,7 @@ export function RoomView({
                 canSeek={canControl}
                 volume={volume}
                 muted={muted}
+                quality={quality}
                 audioUnlocked={audioUnlocked}
                 getEstimatedServerNowMs={getEstimatedServerNowMs}
                 onUnlockAudio={() => setAudioUnlocked(true)}
@@ -572,6 +601,7 @@ export function RoomView({
                 onEmbedError={onEmbedError}
                 onDurationDiscovered={onDurationDiscovered}
                 onSeekToTimestamp={onSeek}
+                onQualityStatusChange={setQualityStatus}
                 onTagVerse={(tag) => {
                   setPendingLyricTag(tag);
                   setSideTab('chat');
@@ -905,39 +935,57 @@ export function RoomView({
                 </button>
               </div>
 
-              {/* Independent Per-User Local Volume */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMuted((m) => !m)}
-                  aria-label={muted ? 'Unmute local audio' : 'Mute local audio'}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#1A202E]"
-                >
-                  {muted || volume === 0 ? (
-                    <VolumeX className="h-4 w-4" />
-                  ) : (
-                    <Volume2 className="h-4 w-4" />
-                  )}
-                </button>
-                <label htmlFor="local-volume-slider" className="sr-only">
-                  Local volume
-                </label>
-                <input
-                  id="local-volume-slider"
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={muted ? 0 : volume}
-                  onChange={(e) => {
-                    const next = Number(e.target.value);
-                    setVolume(next);
-                    if (next > 0 && muted) setMuted(false);
-                  }}
-                  className="h-1.5 w-24 cursor-pointer accent-orange-600 sm:w-28"
+              {/* Speed, Quality & Independent Per-User Local Volume */}
+              <div className="flex flex-wrap items-center gap-2">
+                <PlaybackControlsPopover
+                  playbackRate={room.playback.playbackRate ?? 1}
+                  canControl={canControl}
+                  isYouTubeVideoMode={playerViewMode === 'video' && currentTrack?.source !== 'direct'}
+                  quality={quality}
+                  activeQualityLabel={qualityStatus.activeLabel}
+                  qualityFallbackNote={qualityStatus.fallbackNote}
+                  onChangePlaybackRate={onChangePlaybackRate}
+                  onChangeQuality={setQuality}
                 />
-                <span className="w-8 text-right font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                  {muted ? 0 : volume}%
-                </span>
+
+                <span
+                  aria-hidden="true"
+                  className="hidden h-5 w-px bg-slate-200 sm:inline-block dark:bg-[#242C3D]"
+                />
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    aria-label={muted ? 'Unmute local audio' : 'Mute local audio'}
+                    className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#1A202E]"
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="h-4 w-4" />
+                    ) : (
+                      <Volume2 className="h-4 w-4" />
+                    )}
+                  </button>
+                  <label htmlFor="local-volume-slider" className="sr-only">
+                    Local volume
+                  </label>
+                  <input
+                    id="local-volume-slider"
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setVolume(next);
+                      if (next > 0 && muted) setMuted(false);
+                    }}
+                    className="h-1.5 w-24 cursor-pointer accent-orange-600 sm:w-28"
+                  />
+                  <span className="w-8 text-right font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                    {muted ? 0 : volume}%
+                  </span>
+                </div>
               </div>
             </div>
 

@@ -4,7 +4,11 @@ import { config } from './config';
 import { logger } from './logger';
 import { hashPassword, verifyPassword } from './auth';
 import { canAddTracksToRoom } from './permissions';
-import { computeExpectedPositionSec, computeNextTrackTransition } from '../shared/sync';
+import {
+  computeExpectedPositionSec,
+  computeNextTrackTransition,
+  sanitizePlaybackRate,
+} from '../shared/sync';
 import { aggregateUserPresence } from '../shared/presence';
 import {
   applyDislikeToAutoplayConfig,
@@ -1594,12 +1598,32 @@ class RoomManager {
       serverTimestamp: room.playback.serverTimestamp,
       estimatedServerNowMs: now,
       durationSec: room.playback.currentTrack.durationSec,
+      playbackRate: room.playback.playbackRate,
     });
     room.playback.positionAtTimestamp = pos;
     room.playback.isPlaying = false;
     room.playback.autoPausedReason = options?.autoPausedReason ?? null;
     room.playback.serverTimestamp = now;
     await this.persistPlaybackState(room);
+  }
+
+  async setPlaybackRate(room: RoomRuntime, rawRate: number): Promise<number> {
+    const nextRate = sanitizePlaybackRate(rawRate);
+    const now = Date.now();
+    if (room.playback.currentTrack && room.playback.isPlaying) {
+      room.playback.positionAtTimestamp = computeExpectedPositionSec({
+        isPlaying: true,
+        positionAtTimestamp: room.playback.positionAtTimestamp,
+        serverTimestamp: room.playback.serverTimestamp,
+        estimatedServerNowMs: now,
+        durationSec: room.playback.currentTrack.durationSec,
+        playbackRate: room.playback.playbackRate,
+      });
+      room.playback.serverTimestamp = now;
+    }
+    room.playback.playbackRate = nextRate;
+    await this.persistPlaybackState(room);
+    return nextRate;
   }
 
   async seek(room: RoomRuntime, positionSec: number): Promise<void> {

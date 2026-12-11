@@ -409,7 +409,7 @@ export function AddMusicModal({
                   autoFocus
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search songs, artists, or paste a YouTube link..."
+                  placeholder="Search songs, artists, or paste a YouTube / MP4 video link..."
                   className="h-11 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
                 />
                 <button
@@ -509,20 +509,21 @@ export function AddMusicModal({
                   htmlFor="music-link-input"
                   className="mb-1.5 block text-xs font-medium text-slate-600 dark:text-slate-400"
                 >
-                  YouTube, YouTube Music, or Spotify URL
+                  YouTube, Spotify, or direct video/audio URL
                 </label>
                 <input
                   id="music-link-input"
+                  data-testid="music-link-input"
                   type="text"
                   required
                   value={linkInput}
                   onChange={(e) => setLinkInput(e.target.value)}
-                  placeholder="https://www.youtube.com/watch?v=... or https://open.spotify.com/track/..."
+                  placeholder="https://www.youtube.com/watch?v=... or https://.../video.mp4"
                   className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
                 />
                 <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  Supports YouTube videos & playlists, music.youtube.com, and Spotify tracks,
-                  albums, or playlists (matched automatically to YouTube, capped at 100 tracks).
+                  Supports YouTube videos & playlists, Spotify tracks/playlists, and direct
+                  video/audio links (.mp4, .webm, .mov, .mp3) to watch & listen together in sync.
                 </p>
               </div>
               <button

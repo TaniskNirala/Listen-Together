@@ -1,17 +1,20 @@
 import type { PlayerViewMode } from './playerViewMode';
 import type { Track } from './types';
 
-export type PlaybackEngine = 'audio' | 'youtube';
+export type PlaybackEngine = 'audio' | 'youtube' | 'direct';
 
 export interface PlaybackEngineSelectionInput {
   hasTrack: boolean;
   viewMode: PlayerViewMode;
   isDocumentHidden: boolean;
   nativeStreamFailed: boolean;
+  isDirectMedia?: boolean;
 }
 
 /**
  * Selects the optimal playback engine for synchronized listening:
+ * - Direct video/audio URLs (MP4/WebM/MP3) always use the native first-party HTML5 <video>
+ *   engine ('direct') so video plays synchronized in the stage and continues seamlessly in background.
  * - Native first-party HTML5 <audio> is used in Audio and Lyrics modes AND whenever
  *   the browser tab is hidden/backgrounded (even from Video mode) so mobile Chrome
  *   and iOS Safari keep playing smoothly with the screen off or in another app.
@@ -21,6 +24,9 @@ export interface PlaybackEngineSelectionInput {
 export function choosePlaybackEngine(input: PlaybackEngineSelectionInput): PlaybackEngine {
   if (!input.hasTrack) {
     return input.viewMode === 'video' ? 'youtube' : 'audio';
+  }
+  if (input.isDirectMedia) {
+    return 'direct';
   }
   if (input.nativeStreamFailed) {
     return 'youtube';

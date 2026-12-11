@@ -8,6 +8,7 @@ export interface ResolvedTrackMetadata {
   thumbnailUrl: string;
   source: TrackSource;
   sourceUrl: string;
+  mediaKind?: 'video' | 'audio';
   matchedVia?: 'youtube';
 }
 

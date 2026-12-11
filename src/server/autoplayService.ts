@@ -136,7 +136,8 @@ export async function pickAutoplayTracksForRoom(
   room.autoplayRotationIndex = (room.autoplayRotationIndex + 1) % 1000;
 
   if (room.autoplay.mode === 'liked') {
-    const likedPicks = selectLikedSongsForAutoplay(memberLikes, {
+    const youtubeMemberLikes = memberLikes.filter((l) => /^[a-zA-Z0-9_-]{11}$/.test(l.youtubeId));
+    const likedPicks = selectLikedSongsForAutoplay(youtubeMemberLikes, {
       config: room.autoplay,
       currentTrack: room.playback.currentTrack,
       queue: room.playback.queue,

@@ -828,7 +828,7 @@ class RoomManager {
             (current.artist || 'Unknown Artist').slice(0, 120),
             Math.max(0, Math.round(current.durationSec || 0)),
             sanitizeThumbnailUrl(current.thumbnailUrl, current.youtubeId),
-            current.source === 'spotify' ? 'spotify' : 'youtube',
+            current.source === 'spotify' ? 'spotify' : current.source === 'direct' ? 'direct' : 'youtube',
             (current.sourceUrl || '').slice(0, 500),
             current.addedByUserId,
             (current.addedByUsername || '').slice(0, 64),
@@ -1431,7 +1431,8 @@ class RoomManager {
       const safeArtist = (track.artist || 'Unknown Artist').slice(0, 120);
       const safeDuration = Math.max(0, Math.round(track.durationSec || 0));
       const safeThumb = sanitizeThumbnailUrl(track.thumbnailUrl, track.youtubeId);
-      const safeSource = track.source === 'spotify' ? 'spotify' : 'youtube';
+      const safeSource =
+        track.source === 'spotify' ? 'spotify' : track.source === 'direct' ? 'direct' : 'youtube';
       const safeSourceUrl = (track.sourceUrl || '').slice(0, 500);
       const safeAddedBy = (track.addedByUsername || '').slice(0, 64);
 
@@ -1510,6 +1511,7 @@ class RoomManager {
       thumbnailUrl: m.thumbnailUrl,
       source: m.source,
       sourceUrl: m.sourceUrl,
+      mediaKind: m.mediaKind,
       matchedVia: m.matchedVia,
       addedByUserId: addedBy.id,
       addedByUsername: addedBy.username,

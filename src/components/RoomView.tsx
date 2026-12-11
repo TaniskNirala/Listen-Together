@@ -222,6 +222,20 @@ export function RoomView({
 
   const canManage = room.myRole === 'host' || user.role === 'admin';
   const currentTrack = room.playback.currentTrack;
+  const lastAutoVideoTrackIdRef = useRef<string | null>(null);
+
+  // Automatically reveal Video mode when a direct video URL (e.g. .mp4/.webm) starts playing
+  useEffect(() => {
+    if (
+      currentTrack &&
+      currentTrack.source === 'direct' &&
+      currentTrack.mediaKind !== 'audio' &&
+      lastAutoVideoTrackIdRef.current !== currentTrack.id
+    ) {
+      lastAutoVideoTrackIdRef.current = currentTrack.id;
+      setPlayerViewMode('video');
+    }
+  }, [currentTrack?.id, currentTrack?.source, currentTrack?.mediaKind]);
 
   useEffect(() => {
     try {
@@ -464,7 +478,9 @@ export function RoomView({
                   ·
                 </span>
                 <span className="hidden truncate sm:inline">
-                  {getPlayerViewModeSummary(playerViewMode).helper}
+                  {playerViewMode === 'video' && currentTrack?.source === 'direct'
+                    ? 'Showing direct video'
+                    : getPlayerViewModeSummary(playerViewMode).helper}
                 </span>
               </div>
 
@@ -643,6 +659,17 @@ export function RoomView({
                       <span aria-hidden="true">·</span>
                       <span className="font-medium text-emerald-600 dark:text-emerald-400">
                         Playing via YouTube
+                      </span>
+                    </>
+                  )}
+                  {currentTrack?.source === 'direct' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        data-testid="direct-media-badge"
+                        className="font-medium text-sky-600 dark:text-sky-400"
+                      >
+                        {currentTrack.mediaKind === 'audio' ? 'Direct audio' : 'Direct video'}
                       </span>
                     </>
                   )}

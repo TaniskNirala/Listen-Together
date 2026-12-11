@@ -2,7 +2,7 @@ export type GlobalRole = 'admin' | 'user';
 export type RoomRole = 'host' | 'dj' | 'listener';
 export type ControlMode = 'everyone' | 'dj_only';
 export type RepeatMode = 'off' | 'one' | 'all';
-export type TrackSource = 'youtube' | 'spotify';
+export type TrackSource = 'youtube' | 'spotify' | 'direct';
 
 export interface AuthUser {
   id: number;
@@ -47,6 +47,7 @@ export interface Track {
   thumbnailUrl: string;
   source: TrackSource;
   sourceUrl: string;
+  mediaKind?: 'video' | 'audio';
   matchedVia?: 'youtube';
   addedByUserId: number | null;
   addedByUsername: string;

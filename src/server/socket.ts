@@ -52,7 +52,9 @@ const joinSchema = z.object({
 });
 
 const trackLikeToggleSchema = z.object({
-  youtubeId: z.string().regex(/^[a-zA-Z0-9_-]{11}$/, 'Invalid track ID.'),
+  youtubeId: z
+    .string()
+    .regex(/^(?:[a-zA-Z0-9_-]{11}|dm_[a-f0-9]{12})$/, 'Invalid track ID.'),
   title: z.string().trim().min(1).max(200),
   artist: z.string().trim().min(1).max(120).default('YouTube'),
   durationSec: z.number().int().min(0).max(86_400).optional(),

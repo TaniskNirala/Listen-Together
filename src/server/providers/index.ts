@@ -1,10 +1,11 @@
 import { config } from '../config';
+import { directMediaProvider } from './directMedia';
 import { parseTrackListLines, safeParseHttpUrl } from './parsers';
 import { spotifyProvider } from './spotify';
 import type { MusicProvider, ResolveOptions, ResolvedTrackMetadata, ResolveResult } from './types';
 import { searchYouTube, youtubeProvider } from './youtube';
 
-const providers: MusicProvider[] = [youtubeProvider, spotifyProvider];
+const providers: MusicProvider[] = [youtubeProvider, spotifyProvider, directMediaProvider];
 
 export async function resolveMusicInput(
   input: string,
@@ -29,7 +30,7 @@ export async function resolveMusicInput(
   // Reject arbitrary unsupported URLs instead of searching them as raw URLs
   if (safeParseHttpUrl(trimmed)) {
     throw new Error(
-      'Unsupported link. Paste a YouTube, YouTube Music, or Spotify track/album/playlist URL, or enter a song title to search.'
+      'Unsupported link. Paste a YouTube, Spotify, or direct video/audio file URL (.mp4, .webm, .mov, .mp3), or enter a song title to search.'
     );
   }
 

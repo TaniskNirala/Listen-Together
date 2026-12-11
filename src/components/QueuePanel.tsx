@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Film,
   GripVertical,
   Heart,
   History,
@@ -198,12 +199,21 @@ export function QueuePanel({
                 </div>
 
                 <div className="flex items-center gap-2.5">
-                  <img
-                    src={currentTrack.thumbnailUrl}
-                    alt={currentTrack.title}
-                    referrerPolicy="no-referrer"
-                    className="h-10 w-14 shrink-0 rounded-lg bg-slate-200 object-cover dark:bg-[#1A202E]"
-                  />
+                  {currentTrack.thumbnailUrl ? (
+                    <img
+                      src={currentTrack.thumbnailUrl}
+                      alt={currentTrack.title}
+                      referrerPolicy="no-referrer"
+                      className="h-10 w-14 shrink-0 rounded-lg bg-slate-200 object-cover dark:bg-[#1A202E]"
+                    />
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="flex h-10 w-14 shrink-0 items-center justify-center rounded-lg bg-slate-200 text-slate-500 dark:bg-[#1A202E] dark:text-slate-400"
+                    >
+                      <Film className="h-4 w-4" />
+                    </div>
+                  )}
 
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -468,12 +478,21 @@ export function QueuePanel({
                             </span>
                           )}
 
-                          <img
-                            src={track.thumbnailUrl}
-                            alt={track.title}
-                            referrerPolicy="no-referrer"
-                            className="h-10 w-14 shrink-0 rounded-lg bg-slate-200 object-cover dark:bg-[#1A202E]"
-                          />
+                          {track.thumbnailUrl ? (
+                            <img
+                              src={track.thumbnailUrl}
+                              alt={track.title}
+                              referrerPolicy="no-referrer"
+                              className="h-10 w-14 shrink-0 rounded-lg bg-slate-200 object-cover dark:bg-[#1A202E]"
+                            />
+                          ) : (
+                            <div
+                              aria-hidden="true"
+                              className="flex h-10 w-14 shrink-0 items-center justify-center rounded-lg bg-slate-200 text-slate-500 dark:bg-[#1A202E] dark:text-slate-400"
+                            >
+                              <Film className="h-4 w-4" />
+                            </div>
+                          )}
 
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -512,6 +531,14 @@ export function QueuePanel({
                                   <span aria-hidden="true">·</span>
                                   <span className="text-emerald-600 dark:text-emerald-400">
                                     Playing via YouTube
+                                  </span>
+                                </>
+                              )}
+                              {track.source === 'direct' && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-sky-600 dark:text-sky-400">
+                                    {track.mediaKind === 'audio' ? 'Direct audio' : 'Direct video'}
                                   </span>
                                 </>
                               )}
@@ -652,12 +679,21 @@ export function QueuePanel({
                   data-testid={`history-item-${item.id}`}
                   className="group flex items-center gap-3 px-2 py-2.5"
                 >
-                  <img
-                    src={item.track.thumbnailUrl}
-                    alt={item.track.title}
-                    referrerPolicy="no-referrer"
-                    className="h-9 w-12 shrink-0 rounded-md bg-slate-200 object-cover opacity-80 dark:bg-[#1A202E]"
-                  />
+                  {item.track.thumbnailUrl ? (
+                    <img
+                      src={item.track.thumbnailUrl}
+                      alt={item.track.title}
+                      referrerPolicy="no-referrer"
+                      className="h-9 w-12 shrink-0 rounded-md bg-slate-200 object-cover opacity-80 dark:bg-[#1A202E]"
+                    />
+                  ) : (
+                    <div
+                      aria-hidden="true"
+                      className="flex h-9 w-12 shrink-0 items-center justify-center rounded-md bg-slate-200 text-slate-500 opacity-80 dark:bg-[#1A202E] dark:text-slate-400"
+                    >
+                      <Film className="h-4 w-4" />
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm text-slate-800 dark:text-slate-200">
                       {item.track.title}

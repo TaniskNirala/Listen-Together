@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Disc3, Headphones, Loader2 } from 'lucide-react';
+import { AlertCircle, Disc3, Headphones, Loader2, Maximize2 } from 'lucide-react';
 import {
   getSilentKeepAliveWavDataUrl,
   primeAudioElementInGesture,
@@ -16,6 +16,7 @@ import {
   getBackgroundResumeRetryDelayMs,
   type PlaybackEngine,
 } from '../shared/backgroundPlayback';
+import { isDirectMediaTrack, isSafeDirectMediaUrl } from '../shared/directMedia';
 import {
   shouldShowAudioArtworkStage,
   shouldShowLyricsStage,
@@ -153,17 +154,23 @@ export function YouTubeSyncPlayer({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const nativeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const directVideoRef = useRef<HTMLVideoElement | null>(null);
   const keepAliveAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const loadedYtTrackIdRef = useRef<string | null>(null);
   const loadedYtVideoIdRef = useRef<string | null>(null);
   const loadedAudioTrackIdRef = useRef<string | null>(null);
   const loadedAudioVideoIdRef = useRef<string | null>(null);
+  const loadedDirectTrackIdRef = useRef<string | null>(null);
+  const loadedDirectUrlRef = useRef<string | null>(null);
   const pendingAudioSeekRef = useRef<number | null>(null);
+  const pendingDirectSeekRef = useRef<number | null>(null);
   const ytResumeAttemptsRef = useRef(0);
   const ytResumeTimerRef = useRef<number | null>(null);
   const audioResumeAttemptsRef = useRef(0);
   const audioResumeTimerRef = useRef<number | null>(null);
+  const directResumeAttemptsRef = useRef(0);
+  const directResumeTimerRef = useRef<number | null>(null);
   const manualLocalPauseRef = useRef(false);
   const failedStreamVideoIdRef = useRef<string | null>(null);
 
@@ -187,6 +194,7 @@ export function YouTubeSyncPlayer({
   const [playerReady, setPlayerReady] = useState(false);
   const [buffering, setBuffering] = useState(false);
   const [artworkFailed, setArtworkFailed] = useState(false);
+  const [directMediaError, setDirectMediaError] = useState<string | null>(null);
   const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
   );
@@ -197,6 +205,7 @@ export function YouTubeSyncPlayer({
 
   const currentTrack = playback.currentTrack;
   const hasTrack = Boolean(currentTrack);
+  const isDirectTrack = isDirectMediaTrack(currentTrack);
   const nativeStreamFailed = Boolean(
     currentTrack && failedStreamVideoId === currentTrack.youtubeId
   );
@@ -204,15 +213,17 @@ export function YouTubeSyncPlayer({
     currentTrack && embedBlockedVideoId === currentTrack.youtubeId
   );
 
-  const activeEngine: PlaybackEngine =
-    youtubeEmbedBlocked && !nativeStreamFailed
-      ? 'audio'
-      : choosePlaybackEngine({
-          hasTrack,
-          viewMode,
-          isDocumentHidden,
-          nativeStreamFailed,
-        });
+  const activeEngine: PlaybackEngine = isDirectTrack
+    ? 'direct'
+    : youtubeEmbedBlocked && !nativeStreamFailed
+    ? 'audio'
+    : choosePlaybackEngine({
+        hasTrack,
+        viewMode,
+        isDocumentHidden,
+        nativeStreamFailed,
+        isDirectMedia: false,
+      });
   const activeEngineRef = useRef<PlaybackEngine>(activeEngine);
   activeEngineRef.current = activeEngine;
   failedStreamVideoIdRef.current = failedStreamVideoId;
@@ -220,6 +231,10 @@ export function YouTubeSyncPlayer({
   useEffect(() => {
     setArtworkFailed(false);
   }, [currentTrack?.thumbnailUrl]);
+
+  useEffect(() => {
+    setDirectMediaError(null);
+  }, [currentTrack?.id, currentTrack?.sourceUrl]);
 
   useEffect(() => {
     // Reset per-track stream failure state when moving to a different video
@@ -273,6 +288,7 @@ export function YouTubeSyncPlayer({
         const audioEl = nativeAudioRef.current;
         if (
           track &&
+          !isDirectMediaTrack(track) &&
           current.isPlaying &&
           audioUnlockedRef.current &&
           !manualLocalPauseRef.current &&
@@ -343,9 +359,12 @@ export function YouTubeSyncPlayer({
     if (!currentTrack) return;
     const updatePosition = () => {
       const audioEl = nativeAudioRef.current;
+      const videoEl = directVideoRef.current;
       const yt = playerRef.current;
       let dur = currentTrack.durationSec || 0;
-      if (!dur && activeEngineRef.current === 'audio' && audioEl && Number.isFinite(audioEl.duration)) {
+      if (!dur && activeEngineRef.current === 'direct' && videoEl && Number.isFinite(videoEl.duration)) {
+        dur = videoEl.duration;
+      } else if (!dur && activeEngineRef.current === 'audio' && audioEl && Number.isFinite(audioEl.duration)) {
         dur = audioEl.duration;
       } else if (!dur && yt) {
         try {
@@ -376,6 +395,10 @@ export function YouTubeSyncPlayer({
       getDurationSec: () => {
         const cur = playbackRef.current.currentTrack;
         if (cur?.durationSec) return cur.durationSec;
+        if (activeEngineRef.current === 'direct') {
+          const videoDur = directVideoRef.current?.duration;
+          if (videoDur && Number.isFinite(videoDur)) return videoDur;
+        }
         const audioDur = nativeAudioRef.current?.duration;
         if (audioDur && Number.isFinite(audioDur)) return audioDur;
         return 0;
@@ -396,7 +419,9 @@ export function YouTubeSyncPlayer({
       },
       onLocalResume: () => {
         manualLocalPauseRef.current = false;
-        if (activeEngineRef.current === 'audio') {
+        if (activeEngineRef.current === 'direct') {
+          void directVideoRef.current?.play().catch(() => {});
+        } else if (activeEngineRef.current === 'audio') {
           void nativeAudioRef.current?.play().catch(() => {});
         } else {
           try {
@@ -408,7 +433,9 @@ export function YouTubeSyncPlayer({
       },
       onLocalPause: () => {
         manualLocalPauseRef.current = true;
-        if (activeEngineRef.current === 'audio') {
+        if (activeEngineRef.current === 'direct') {
+          directVideoRef.current?.pause();
+        } else if (activeEngineRef.current === 'audio') {
           nativeAudioRef.current?.pause();
         } else {
           try {
@@ -761,13 +788,181 @@ export function YouTubeSyncPlayer({
     };
   }, []);
 
-  // Apply local volume & mute independently across both engines
+  // Wire native HTML5 <video> events for direct MP4/WebM/audio URLs
+  useEffect(() => {
+    const videoEl = directVideoRef.current;
+    if (!videoEl) return;
+
+    const videoWithPitch = videoEl as HTMLVideoElement & {
+      preservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    if ('preservesPitch' in videoWithPitch) videoWithPitch.preservesPitch = true;
+    if ('webkitPreservesPitch' in videoWithPitch) videoWithPitch.webkitPreservesPitch = true;
+
+    const clearDirectResumeTimer = () => {
+      if (directResumeTimerRef.current !== null) {
+        window.clearTimeout(directResumeTimerRef.current);
+        directResumeTimerRef.current = null;
+      }
+    };
+
+    const applyPendingSeekAndPlay = () => {
+      if (activeEngineRef.current !== 'direct') return;
+      const current = playbackRef.current;
+      if (!current.currentTrack) return;
+
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      if (dur > 0 && current.currentTrack.durationSec === 0) {
+        callbacksRef.current.onDurationDiscovered(current.currentTrack.id, Math.round(dur));
+      }
+
+      const targetSec =
+        pendingDirectSeekRef.current !== null
+          ? pendingDirectSeekRef.current
+          : computeExpectedPositionSec({
+              isPlaying: current.isPlaying,
+              positionAtTimestamp: current.positionAtTimestamp,
+              serverTimestamp: current.serverTimestamp,
+              estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
+              durationSec: current.currentTrack.durationSec || dur,
+            });
+      pendingDirectSeekRef.current = null;
+
+      if (Number.isFinite(targetSec) && targetSec >= 0) {
+        const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.25), targetSec) : targetSec;
+        if (Math.abs(videoEl.currentTime - clamped) > 0.6) {
+          try {
+            videoEl.currentTime = clamped;
+          } catch {
+            // ignore seek error while not seekable yet
+          }
+        }
+      }
+
+      if (current.isPlaying && audioUnlockedRef.current && videoEl.paused) {
+        void videoEl.play().catch(() => {
+          // Will retry on next sync tick or user gesture
+        });
+      }
+    };
+
+    const handleLoadedMetadata = () => {
+      setDirectMediaError(null);
+      applyPendingSeekAndPlay();
+    };
+
+    const handleCanPlay = () => {
+      if (activeEngineRef.current === 'direct') {
+        setBuffering(false);
+        setDirectMediaError(null);
+        applyPendingSeekAndPlay();
+      }
+    };
+
+    const handlePlaying = () => {
+      if (activeEngineRef.current === 'direct') {
+        clearDirectResumeTimer();
+        directResumeAttemptsRef.current = 0;
+        setBuffering(false);
+        setDirectMediaError(null);
+      }
+    };
+
+    const handlePause = () => {
+      if (activeEngineRef.current !== 'direct') return;
+      if (manualLocalPauseRef.current) return;
+      if (videoEl.ended) return;
+      const current = playbackRef.current;
+      const retryDelay = getBackgroundResumeRetryDelayMs({
+        isPlaying: current.isPlaying,
+        audioUnlocked: audioUnlockedRef.current,
+        attemptsSoFar: directResumeAttemptsRef.current,
+      });
+      if (retryDelay !== null && current.currentTrack) {
+        directResumeAttemptsRef.current += 1;
+        clearDirectResumeTimer();
+        directResumeTimerRef.current = window.setTimeout(() => {
+          directResumeTimerRef.current = null;
+          if (
+            activeEngineRef.current !== 'direct' ||
+            manualLocalPauseRef.current ||
+            !playbackRef.current.isPlaying ||
+            !audioUnlockedRef.current ||
+            !videoEl.paused ||
+            videoEl.ended
+          ) {
+            return;
+          }
+          void videoEl.play().catch(() => {
+            // ignore
+          });
+        }, retryDelay);
+      }
+    };
+
+    const handleWaiting = () => {
+      if (
+        activeEngineRef.current === 'direct' &&
+        playbackRef.current.isPlaying &&
+        audioUnlockedRef.current
+      ) {
+        setBuffering(true);
+      }
+    };
+
+    const handleEnded = () => {
+      if (activeEngineRef.current !== 'direct') return;
+      const currentTrackNow = playbackRef.current.currentTrack;
+      if (!currentTrackNow || !loadedDirectTrackIdRef.current) return;
+      if (playbackRef.current.isPlaying) {
+        callbacksRef.current.onTrackEnded(currentTrackNow.id);
+      }
+    };
+
+    const handleError = () => {
+      if (activeEngineRef.current !== 'direct') return;
+      if (!videoEl.getAttribute('src')) return;
+      clearDirectResumeTimer();
+      setBuffering(false);
+      setDirectMediaError(
+        'Unable to load this video link. The host may be offline, expired, or blocking playback.'
+      );
+    };
+
+    videoEl.addEventListener('loadedmetadata', handleLoadedMetadata);
+    videoEl.addEventListener('canplay', handleCanPlay);
+    videoEl.addEventListener('playing', handlePlaying);
+    videoEl.addEventListener('pause', handlePause);
+    videoEl.addEventListener('waiting', handleWaiting);
+    videoEl.addEventListener('ended', handleEnded);
+    videoEl.addEventListener('error', handleError);
+
+    return () => {
+      clearDirectResumeTimer();
+      videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      videoEl.removeEventListener('canplay', handleCanPlay);
+      videoEl.removeEventListener('playing', handlePlaying);
+      videoEl.removeEventListener('pause', handlePause);
+      videoEl.removeEventListener('waiting', handleWaiting);
+      videoEl.removeEventListener('ended', handleEnded);
+      videoEl.removeEventListener('error', handleError);
+    };
+  }, []);
+
+  // Apply local volume & mute independently across all engines
   useEffect(() => {
     const normalizedVol = Math.min(1, Math.max(0, volume / 100));
     const audioEl = nativeAudioRef.current;
     if (audioEl) {
       audioEl.volume = normalizedVol;
       audioEl.muted = muted;
+    }
+
+    const videoEl = directVideoRef.current;
+    if (videoEl) {
+      videoEl.volume = normalizedVol;
+      videoEl.muted = muted;
     }
 
     const player = playerRef.current;
@@ -785,9 +980,10 @@ export function YouTubeSyncPlayer({
     }
   }, [playerReady, volume, muted, activeEngine]);
 
-  // Synchronize active playback engine (and guarantee the inactive engine is paused so audio never doubles)
+  // Synchronize active playback engine (and guarantee inactive engines are paused so audio never doubles)
   useEffect(() => {
     const audioEl = nativeAudioRef.current;
+    const videoEl = directVideoRef.current;
     const ytPlayer = playerRef.current;
     const track = playback.currentTrack;
 
@@ -796,11 +992,18 @@ export function YouTubeSyncPlayer({
       loadedYtVideoIdRef.current = null;
       loadedAudioTrackIdRef.current = null;
       loadedAudioVideoIdRef.current = null;
+      loadedDirectTrackIdRef.current = null;
+      loadedDirectUrlRef.current = null;
       setBuffering(false);
       if (audioEl) {
         audioEl.pause();
         audioEl.removeAttribute('src');
         audioEl.load();
+      }
+      if (videoEl) {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
       }
       if (playerReady && ytPlayer) {
         try {
@@ -819,6 +1022,110 @@ export function YouTubeSyncPlayer({
       estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
       durationSec: track.durationSec,
     });
+
+    if (activeEngine === 'direct') {
+      // Ensure YouTube IFrame & native audio stay paused while direct HTML5 <video> owns playback
+      if (playerReady && ytPlayer) {
+        try {
+          ytPlayer.pauseVideo();
+          ytPlayer.mute();
+        } catch {
+          // ignore
+        }
+      }
+      if (audioEl && !audioEl.paused) {
+        audioEl.pause();
+      }
+
+      if (!videoEl) return;
+      if (!isSafeDirectMediaUrl(track.sourceUrl)) {
+        setDirectMediaError('This media link is not allowed.');
+        return;
+      }
+
+      const directTrackChanged =
+        loadedDirectTrackIdRef.current !== track.id ||
+        loadedDirectUrlRef.current !== track.sourceUrl;
+
+      if (playback.isPlaying && manualLocalPauseRef.current) {
+        return;
+      }
+      if (!playback.isPlaying) {
+        manualLocalPauseRef.current = false;
+      }
+
+      if (directTrackChanged) {
+        manualLocalPauseRef.current = false;
+        loadedDirectTrackIdRef.current = track.id;
+        loadedDirectUrlRef.current = track.sourceUrl;
+        pendingDirectSeekRef.current = expectedSec;
+        videoEl.playbackRate = 1;
+        videoEl.volume = Math.min(1, Math.max(0, volume / 100));
+        videoEl.muted = muted;
+        videoEl.src = track.sourceUrl;
+        videoEl.load();
+        if (playback.isPlaying && audioUnlocked) {
+          setBuffering(true);
+          void videoEl.play().catch(() => {
+            // Will resume on canplay
+          });
+        }
+        return;
+      }
+
+      if (!audioUnlocked) {
+        if (!videoEl.paused) videoEl.pause();
+        return;
+      }
+
+      const actual = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+      const decision = evaluateDriftCorrection(actual, expectedSec, playback.isPlaying);
+
+      if (playback.isPlaying) {
+        if (decision.action === 'seek') {
+          videoEl.playbackRate = 1;
+          if (videoEl.readyState >= 1) {
+            try {
+              videoEl.currentTime = decision.targetPositionSec;
+            } catch {
+              pendingDirectSeekRef.current = decision.targetPositionSec;
+            }
+          } else {
+            pendingDirectSeekRef.current = decision.targetPositionSec;
+          }
+        } else {
+          videoEl.playbackRate = decision.playbackRate;
+        }
+        if (videoEl.paused) {
+          void videoEl.play().catch(() => {
+            // ignore
+          });
+        }
+      } else {
+        videoEl.playbackRate = 1;
+        if (Math.abs(expectedSec - actual) > 0.35 && videoEl.readyState >= 1) {
+          try {
+            videoEl.currentTime = expectedSec;
+          } catch {
+            // ignore
+          }
+        }
+        if (!videoEl.paused) {
+          videoEl.pause();
+        }
+        setBuffering(false);
+      }
+      return;
+    }
+
+    // Active engine is NOT 'direct': stop and clear direct <video> if previously active
+    if (videoEl && loadedDirectTrackIdRef.current) {
+      loadedDirectTrackIdRef.current = null;
+      loadedDirectUrlRef.current = null;
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    }
 
     if (activeEngine === 'audio') {
       // Ensure YouTube IFrame stays paused & muted while native <audio> owns playback
@@ -973,6 +1280,58 @@ export function YouTubeSyncPlayer({
       const current = playbackRef.current;
       if (!current.currentTrack || !audioUnlockedRef.current) return;
 
+      if (activeEngineRef.current === 'direct') {
+        const videoEl = directVideoRef.current;
+        if (!videoEl || videoEl.readyState < 1) return;
+
+        const dur =
+          current.currentTrack.durationSec ||
+          (Number.isFinite(videoEl.duration) ? videoEl.duration : 0);
+        const expected = computeExpectedPositionSec({
+          isPlaying: current.isPlaying,
+          positionAtTimestamp: current.positionAtTimestamp,
+          serverTimestamp: current.serverTimestamp,
+          estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
+          durationSec: dur,
+        });
+        const actual = videoEl.currentTime;
+        const decision = evaluateDriftCorrection(actual, expected, current.isPlaying);
+
+        if (!current.isPlaying) {
+          if (!videoEl.paused) videoEl.pause();
+          if (decision.action === 'seek') {
+            try {
+              videoEl.currentTime = decision.targetPositionSec;
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
+        if (decision.action === 'seek') {
+          if (videoEl.playbackRate !== 1) videoEl.playbackRate = 1;
+          try {
+            videoEl.currentTime = decision.targetPositionSec;
+          } catch {
+            // ignore
+          }
+        } else if (decision.action === 'gentle') {
+          if (videoEl.playbackRate !== decision.playbackRate) {
+            videoEl.playbackRate = decision.playbackRate;
+          }
+        } else if (videoEl.playbackRate !== 1) {
+          videoEl.playbackRate = 1;
+        }
+
+        if (videoEl.paused && !videoEl.ended) {
+          void videoEl.play().catch(() => {
+            // ignore
+          });
+        }
+        return;
+      }
+
       if (activeEngineRef.current === 'audio') {
         const audioEl = nativeAudioRef.current;
         if (!audioEl || audioEl.readyState < 1) return;
@@ -1099,6 +1458,42 @@ export function YouTubeSyncPlayer({
     onUnlockAudio();
     const current = playbackRef.current;
 
+    // If playing a direct video/audio URL, prime & play <video> synchronously inside the tap gesture
+    const videoEl = directVideoRef.current;
+    if (
+      videoEl &&
+      current.currentTrack &&
+      activeEngineRef.current === 'direct' &&
+      isSafeDirectMediaUrl(current.currentTrack.sourceUrl)
+    ) {
+      const expected = computeServerExpectedSec();
+      const needsLoad =
+        loadedDirectTrackIdRef.current !== current.currentTrack.id ||
+        loadedDirectUrlRef.current !== current.currentTrack.sourceUrl;
+      videoEl.volume = Math.min(1, Math.max(0, volume / 100));
+      videoEl.muted = muted;
+      if (needsLoad) {
+        loadedDirectTrackIdRef.current = current.currentTrack.id;
+        loadedDirectUrlRef.current = current.currentTrack.sourceUrl;
+        pendingDirectSeekRef.current = expected;
+        videoEl.src = current.currentTrack.sourceUrl;
+        videoEl.load();
+      } else if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - expected) > 0.6) {
+        try {
+          videoEl.currentTime = expected;
+        } catch {
+          pendingDirectSeekRef.current = expected;
+        }
+      }
+      if (current.isPlaying) {
+        setBuffering(true);
+        void videoEl.play().catch(() => {
+          // handled by canplay
+        });
+      }
+      return;
+    }
+
     // Prime the native <audio> element synchronously inside the tap gesture so mobile Chrome
     // and iOS Safari allow continuous background playback & track transitions with screen off
     const audioEl = nativeAudioRef.current;
@@ -1144,6 +1539,22 @@ export function YouTubeSyncPlayer({
     }
   };
 
+  const handleToggleDirectFullscreen = () => {
+    const videoEl = directVideoRef.current as
+      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+      | null;
+    if (!videoEl) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (typeof videoEl.requestFullscreen === 'function') {
+      void videoEl.requestFullscreen().catch(() => {});
+    } else if (typeof videoEl.webkitEnterFullscreen === 'function') {
+      videoEl.webkitEnterFullscreen();
+    }
+  };
+
   const showVideoSurface = shouldShowVideoSurface(viewMode, hasTrack);
   const showAudioStage = shouldShowAudioArtworkStage(viewMode, hasTrack);
   const showLyricsStage = shouldShowLyricsStage(viewMode, hasTrack);
@@ -1181,13 +1592,55 @@ export function YouTubeSyncPlayer({
         className="sr-only"
       />
 
-      {/* Official YouTube IFrame Player mount (visible in Video mode or automatic fallback) */}
+      {/* Native HTML5 <video> for synchronized direct MP4/WebM/audio URL playback */}
+      <video
+        ref={directVideoRef}
+        data-testid="direct-video-player"
+        playsInline
+        preload="metadata"
+        aria-hidden={!(showVideoSurface && isDirectTrack)}
+        className={
+          showVideoSurface && isDirectTrack
+            ? 'absolute inset-0 z-10 h-full w-full bg-black object-contain'
+            : 'pointer-events-none sr-only'
+        }
+      />
+
+      {/* Fullscreen button for synchronized direct video viewing */}
+      {showVideoSurface && isDirectTrack && audioUnlocked && !directMediaError && (
+        <button
+          type="button"
+          data-testid="direct-video-fullscreen-btn"
+          onClick={handleToggleDirectFullscreen}
+          aria-label="Fullscreen video"
+          title="Fullscreen video"
+          className="absolute bottom-3 right-3 z-20 flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-slate-950/75 text-slate-100 backdrop-blur-sm transition-colors hover:bg-slate-900"
+        >
+          <Maximize2 className="h-4 w-4" aria-hidden="true" />
+        </button>
+      )}
+
+      {/* Inline error state if a third-party direct media URL fails to load */}
+      {hasTrack && isDirectTrack && directMediaError && (
+        <div
+          data-testid="direct-video-error"
+          className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/90 p-5 text-center"
+        >
+          <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+            <AlertCircle className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <p className="text-sm font-semibold text-slate-100">Could not play video link</p>
+          <p className="mt-1 max-w-sm text-xs text-slate-400">{directMediaError}</p>
+        </div>
+      )}
+
+      {/* Official YouTube IFrame Player mount (visible in Video mode for YouTube tracks) */}
       <div
         ref={containerRef}
         data-testid="youtube-iframe-host"
-        aria-hidden={!showVideoSurface}
+        aria-hidden={!(showVideoSurface && !isDirectTrack)}
         className={`h-full w-full transition-opacity duration-200 ${
-          showVideoSurface ? 'opacity-100' : 'pointer-events-none opacity-0'
+          showVideoSurface && !isDirectTrack ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       />
 
@@ -1263,7 +1716,9 @@ export function YouTubeSyncPlayer({
                 </span>
                 <span className="font-medium text-slate-200">
                   {isActivelyPlaying
-                    ? activeEngine === 'audio'
+                    ? activeEngine === 'direct'
+                      ? 'Playing direct link · Synced'
+                      : activeEngine === 'audio'
                       ? 'Playing audio · Background ready'
                       : 'Playing via YouTube'
                     : playback.isPlaying

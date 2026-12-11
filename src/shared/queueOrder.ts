@@ -1,3 +1,6 @@
+import { isDirectMediaId, isSafeDirectMediaUrl, isValidTrackMediaId } from './directMedia';
+import type { TrackSource } from './types';
+
 /**
  * Pure bounds-checked queue reordering helper.
  * Returns a new array with the item at `fromIndex` moved to `toIndex`,
@@ -62,12 +65,11 @@ export interface ReplayableTrackInput {
   artist: string;
   durationSec: number;
   thumbnailUrl: string;
-  source: 'youtube' | 'spotify';
+  source: TrackSource;
   sourceUrl: string;
+  mediaKind?: 'video' | 'audio';
   matchedVia?: 'youtube';
 }
-
-const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
 /**
  * Builds clean, re-queueable track metadata from a historical track record,
@@ -76,11 +78,16 @@ const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 export function buildReplayTrackMetadata(
   track: Partial<ReplayableTrackInput> | null | undefined
 ): ReplayableTrackInput | null {
-  if (!track || typeof track.youtubeId !== 'string' || !YOUTUBE_ID_RE.test(track.youtubeId)) {
+  if (!track || typeof track.youtubeId !== 'string' || !isValidTrackMediaId(track.youtubeId)) {
     return null;
   }
 
   const youtubeId = track.youtubeId;
+  const isDirect = track.source === 'direct' || isDirectMediaId(youtubeId);
+  if (isDirect && !isSafeDirectMediaUrl(track.sourceUrl)) {
+    return null;
+  }
+
   const title =
     typeof track.title === 'string' && track.title.trim()
       ? track.title.trim().slice(0, 200)
@@ -88,17 +95,24 @@ export function buildReplayTrackMetadata(
   const artist =
     typeof track.artist === 'string' && track.artist.trim()
       ? track.artist.trim().slice(0, 120)
+      : isDirect
+      ? 'Direct Media'
       : 'YouTube';
   const durationSec =
     typeof track.durationSec === 'number' && Number.isFinite(track.durationSec)
       ? Math.max(0, Math.min(86_400, Math.round(track.durationSec)))
       : 0;
-  const source: 'youtube' | 'spotify' = track.source === 'spotify' ? 'spotify' : 'youtube';
+  const source: TrackSource = isDirect
+    ? 'direct'
+    : track.source === 'spotify'
+    ? 'spotify'
+    : 'youtube';
   const safeFallbackUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
-  const sourceUrl =
-    typeof track.sourceUrl === 'string' && /^https:\/\//i.test(track.sourceUrl.trim())
-      ? track.sourceUrl.trim().slice(0, 500)
-      : safeFallbackUrl;
+  const sourceUrl = isDirect
+    ? track.sourceUrl!.trim().slice(0, 2048)
+    : typeof track.sourceUrl === 'string' && /^https:\/\//i.test(track.sourceUrl.trim())
+    ? track.sourceUrl.trim().slice(0, 500)
+    : safeFallbackUrl;
 
   return {
     youtubeId,
@@ -108,9 +122,12 @@ export function buildReplayTrackMetadata(
     thumbnailUrl:
       typeof track.thumbnailUrl === 'string' && track.thumbnailUrl.trim()
         ? track.thumbnailUrl.trim()
+        : isDirect
+        ? ''
         : `https://i.ytimg.com/vi/${youtubeId}/hqdefault.jpg`,
     source,
     sourceUrl,
+    mediaKind: isDirect ? track.mediaKind ?? 'video' : undefined,
     matchedVia: source === 'spotify' ? 'youtube' : track.matchedVia,
   };
 }

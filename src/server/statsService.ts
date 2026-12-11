@@ -876,7 +876,8 @@ class ListeningStatsService {
 
     const items: RoomAllTimeHistoryEntry[] = itemsRes.rows.map((row) => {
       const playNumber = Number(row.play_number) || 0;
-      const source: TrackSource = row.source === 'spotify' ? 'spotify' : 'youtube';
+      const source: TrackSource =
+        row.source === 'spotify' ? 'spotify' : row.source === 'direct' ? 'direct' : 'youtube';
       return {
         id: row.id,
         playNumber,
@@ -884,9 +885,12 @@ class ListeningStatsService {
         title: row.title,
         artist: row.artist,
         durationSec: Number(row.duration_sec) || 0,
-        thumbnailUrl: sanitizeThumbnailUrl(row.thumbnail_url, row.youtube_id),
+        thumbnailUrl:
+          source === 'direct' ? '' : sanitizeThumbnailUrl(row.thumbnail_url, row.youtube_id),
         source,
-        sourceUrl: row.source_url || `https://www.youtube.com/watch?v=${row.youtube_id}`,
+        sourceUrl:
+          row.source_url ||
+          (source === 'direct' ? '' : `https://www.youtube.com/watch?v=${row.youtube_id}`),
         addedByUserId: row.added_by_user_id ?? null,
         addedByUsername: row.added_by_username || '',
         playedAt:

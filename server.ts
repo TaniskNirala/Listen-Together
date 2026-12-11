@@ -97,7 +97,7 @@ async function bootstrap() {
           ],
           'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           'font-src': ["'self'", 'https://fonts.gstatic.com', 'data:'],
-          'media-src': ["'self'", 'data:', 'blob:'],
+          'media-src': ["'self'", 'data:', 'blob:', 'https:', 'http:'],
           'worker-src': ["'self'", 'blob:'],
           'connect-src': ["'self'", 'ws:', 'wss:', 'https:'],
           'frame-ancestors': ['*'],

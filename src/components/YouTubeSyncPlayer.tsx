@@ -31,10 +31,17 @@ import {
 import {
   AUTO_HARD_SEEK_COOLDOWN_MS,
   BUFFERING_INDICATOR_DELAY_MS,
+  computeRebufferResumeThresholdSec,
   decideSmoothSyncAction,
   getBufferedAheadSec,
   type TimeRangeSegment,
 } from '../shared/bufferHealth';
+import {
+  buildExternalProxyStatusUrl,
+  buildExternalProxyStreamUrl,
+  isAllowedExternalProxyUrl,
+  type ExternalCacheStatusPayload,
+} from '../shared/externalMediaProxy';
 import {
   clearLocalUploadedMedia,
   getLocalUploadedMediaEntry,
@@ -45,6 +52,7 @@ import {
   subscribeLocalMediaCache,
 } from '../lib/localMediaCache';
 import {
+  isDirectMediaId,
   isDirectMediaTrack,
   isLocalFileMediaId,
   isSafeDirectMediaUrl,
@@ -313,8 +321,13 @@ export function YouTubeSyncPlayer({
   });
   const [prebufferError, setPrebufferError] = useState<string | null>(null);
   const [localMatchNote, setLocalMatchNote] = useState<LocalFileMatchAssessment | null>(null);
+  const [externalCacheStatus, setExternalCacheStatus] = useState<ExternalCacheStatusPayload | null>(
+    null
+  );
   const prebufferAbortRef = useRef<AbortController | null>(null);
   const attachLocalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const rebufferCushionActiveRef = useRef(false);
+  const rebufferCushionStartedAtRef = useRef(0);
   const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
   );
@@ -334,6 +347,11 @@ export function YouTubeSyncPlayer({
   const isDirectTrack = isDirectMediaTrack(currentTrack);
   const isLocalSyncTrack = Boolean(currentTrack && isLocalFileMediaId(currentTrack.youtubeId));
   const isUploadedTrack = Boolean(currentTrack && isUploadedMediaId(currentTrack.youtubeId));
+  const isExternalDirectTrack = Boolean(
+    currentTrack &&
+      isDirectMediaId(currentTrack.youtubeId) &&
+      isAllowedExternalProxyUrl(currentTrack.sourceUrl)
+  );
   // Reference localMediaRev so this recomputes immediately whenever local cache changes
   const localMediaEntry =
     currentTrack && localMediaRev >= 0
@@ -416,6 +434,22 @@ export function YouTubeSyncPlayer({
     onQualityStatusChange,
   };
 
+  const resolveExternalRemoteUrl = (
+    track: NonNullable<RoomPlaybackState['currentTrack']>,
+    qualityPref: MediaQualityPreference
+  ): string => {
+    const baseUrl = track.sourceUrl || '';
+    if (!baseUrl) return '';
+    if (
+      directQualityFallbackRef.current &&
+      directQualityFallbackRef.current.trackId === track.id &&
+      directQualityFallbackRef.current.failedQuality === qualityPref
+    ) {
+      return baseUrl;
+    }
+    return buildDirectQualityVariantUrl(baseUrl, qualityPref) || baseUrl;
+  };
+
   const resolveDirectMediaUrl = (
     track: NonNullable<RoomPlaybackState['currentTrack']>,
     qualityPref: MediaQualityPreference
@@ -432,15 +466,57 @@ export function YouTubeSyncPlayer({
     if (isUploadedMediaId(track.youtubeId)) {
       return baseUrl;
     }
-    if (
-      directQualityFallbackRef.current &&
-      directQualityFallbackRef.current.trackId === track.id &&
-      directQualityFallbackRef.current.failedQuality === qualityPref
-    ) {
-      return baseUrl;
+
+    const remoteUrl = resolveExternalRemoteUrl(track, qualityPref);
+    // Route public external direct links through our same-origin 8-connection server cache
+    // to multiply download speed and eliminate CORS / single-connection throttling for all friends.
+    if (isAllowedExternalProxyUrl(remoteUrl)) {
+      return buildExternalProxyStreamUrl(remoteUrl);
     }
-    return buildDirectQualityVariantUrl(baseUrl, qualityPref) || baseUrl;
+    return remoteUrl;
   };
+
+  // Poll live 8-connection server cache status for active external direct links
+  useEffect(() => {
+    if (!isExternalDirectTrack || !currentTrack?.sourceUrl) {
+      setExternalCacheStatus(null);
+      return;
+    }
+
+    const activeRemoteUrl = resolveExternalRemoteUrl(currentTrack, quality);
+    if (!isAllowedExternalProxyUrl(activeRemoteUrl)) {
+      setExternalCacheStatus(null);
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(buildExternalProxyStatusUrl(activeRemoteUrl), {
+          credentials: 'include',
+        });
+        if (!res.ok || cancelled) return;
+        const payload = (await res.json()) as ExternalCacheStatusPayload;
+        if (cancelled) return;
+        setExternalCacheStatus(payload);
+        if (payload.state !== 'ready' && payload.state !== 'error') {
+          timerId = window.setTimeout(() => void pollStatus(), 2000);
+        }
+      } catch {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => void pollStatus(), 4000);
+        }
+      }
+    };
+
+    void pollStatus();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isExternalDirectTrack, currentTrack?.id, currentTrack?.sourceUrl, quality]);
 
   const computeServerExpectedSec = (durationOverride?: number): number => {
     const current = playbackRef.current;
@@ -1174,6 +1250,37 @@ export function YouTubeSyncPlayer({
       }
     };
 
+    const maybeReleaseRebufferCushion = () => {
+      if (!rebufferCushionActiveRef.current) return;
+      const current = playbackRef.current;
+      if (!current.isPlaying || !audioUnlockedRef.current || manualLocalPauseRef.current) {
+        rebufferCushionActiveRef.current = false;
+        return;
+      }
+      const baseRate = sanitizePlaybackRate(current.playbackRate ?? 1);
+      const ahead = readMediaBufferedAheadSec(videoEl);
+      const threshold = computeRebufferResumeThresholdSec(baseRate);
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      const nearEnd = dur > 0 && videoEl.currentTime >= Math.max(0, dur - 3);
+      const waitedLongEnough = Date.now() - rebufferCushionStartedAtRef.current >= 7_000;
+
+      if (ahead >= threshold || videoEl.readyState >= 4 || nearEnd || waitedLongEnough) {
+        rebufferCushionActiveRef.current = false;
+        updateBuffering(false, true);
+        if (videoEl.paused) {
+          void videoEl.play().catch(() => {
+            // ignore
+          });
+        }
+      }
+    };
+
+    const handleProgress = () => {
+      if (activeEngineRef.current === 'direct') {
+        maybeReleaseRebufferCushion();
+      }
+    };
+
     const handleWaiting = () => {
       if (
         activeEngineRef.current === 'direct' &&
@@ -1181,11 +1288,26 @@ export function YouTubeSyncPlayer({
         audioUnlockedRef.current
       ) {
         updateBuffering(true);
+        // At 1.25x+ on network streams, hold briefly on a stall to build a forward buffer cushion
+        // instead of micro-stuttering every 0.3s.
+        const baseRate = sanitizePlaybackRate(playbackRef.current.playbackRate ?? 1);
+        const isLocalBlob = loadedDirectUrlRef.current?.startsWith('blob:') ?? false;
+        if (!isLocalBlob && baseRate >= 1.2 && !rebufferCushionActiveRef.current) {
+          rebufferCushionActiveRef.current = true;
+          rebufferCushionStartedAtRef.current = Date.now();
+          if (!videoEl.paused) {
+            videoEl.pause();
+          }
+          window.setTimeout(() => {
+            maybeReleaseRebufferCushion();
+          }, 7_100);
+        }
       }
     };
 
     const handleEnded = () => {
       if (activeEngineRef.current !== 'direct') return;
+      rebufferCushionActiveRef.current = false;
       const currentTrackNow = playbackRef.current.currentTrack;
       if (!currentTrackNow || !loadedDirectTrackIdRef.current) return;
       if (playbackRef.current.isPlaying) {
@@ -1196,15 +1318,22 @@ export function YouTubeSyncPlayer({
     const handleError = () => {
       if (activeEngineRef.current !== 'direct') return;
       if (!videoEl.getAttribute('src')) return;
+      rebufferCushionActiveRef.current = false;
       const current = playbackRef.current;
       const track = current.currentTrack;
-      // If a local blob URL or user-requested quality variant URL failed, seamlessly fall back to original URL
+      // If a local blob URL or user-requested quality variant URL failed, seamlessly fall back to proxied original URL
       if (
         track?.sourceUrl &&
         loadedDirectUrlRef.current &&
         loadedDirectUrlRef.current !== track.sourceUrl
       ) {
         const wasLocalBlob = loadedDirectUrlRef.current.startsWith('blob:');
+        const proxiedBaseUrl = isAllowedExternalProxyUrl(track.sourceUrl)
+          ? buildExternalProxyStreamUrl(track.sourceUrl)
+          : track.sourceUrl;
+        const nextFallbackUrl =
+          loadedDirectUrlRef.current !== proxiedBaseUrl ? proxiedBaseUrl : track.sourceUrl;
+
         if (wasLocalBlob) {
           clearLocalUploadedMedia(track.youtubeId);
           if (isLocalFileMediaId(track.youtubeId)) {
@@ -1218,7 +1347,7 @@ export function YouTubeSyncPlayer({
             );
             return;
           }
-        } else {
+        } else if (loadedDirectUrlRef.current !== proxiedBaseUrl) {
           const failedQuality = qualityRef.current;
           directQualityFallbackRef.current = {
             trackId: track.id,
@@ -1231,11 +1360,11 @@ export function YouTubeSyncPlayer({
           });
         }
         const expected = computeServerExpectedSec();
-        loadedDirectUrlRef.current = track.sourceUrl;
+        loadedDirectUrlRef.current = nextFallbackUrl;
         pendingDirectSeekRef.current = expected;
         lastDirectAutoSeekAtRef.current = Date.now();
         videoEl.playbackRate = sanitizePlaybackRate(current.playbackRate ?? 1);
-        videoEl.src = track.sourceUrl;
+        videoEl.src = nextFallbackUrl;
         videoEl.load();
         if (current.isPlaying && audioUnlockedRef.current) {
           void videoEl.play().catch(() => {
@@ -1257,12 +1386,14 @@ export function YouTubeSyncPlayer({
     videoEl.addEventListener('canplaythrough', handleCanPlayThrough);
     videoEl.addEventListener('playing', handlePlaying);
     videoEl.addEventListener('timeupdate', handleTimeUpdate);
+    videoEl.addEventListener('progress', handleProgress);
     videoEl.addEventListener('pause', handlePause);
     videoEl.addEventListener('waiting', handleWaiting);
     videoEl.addEventListener('ended', handleEnded);
     videoEl.addEventListener('error', handleError);
 
     return () => {
+      videoEl.removeEventListener('progress', handleProgress);
       clearDirectResumeTimer();
       videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
       videoEl.removeEventListener('canplay', handleCanPlay);
@@ -2177,13 +2308,17 @@ export function YouTubeSyncPlayer({
     const track = playbackRef.current.currentTrack;
     if (!track || prebuffering || isLocalFileMediaId(track.youtubeId)) return;
 
-    const remoteUrl = isUploadedMediaId(track.youtubeId)
-      ? track.sourceUrl || ''
-      : buildDirectQualityVariantUrl(track.sourceUrl || '', qualityRef.current) ||
-        track.sourceUrl ||
-        '';
+    let fetchUrl = '';
+    if (isUploadedMediaId(track.youtubeId)) {
+      fetchUrl = track.sourceUrl || '';
+    } else {
+      const remoteUrl = resolveExternalRemoteUrl(track, qualityRef.current);
+      fetchUrl = isAllowedExternalProxyUrl(remoteUrl)
+        ? buildExternalProxyStreamUrl(remoteUrl)
+        : remoteUrl;
+    }
 
-    if (!remoteUrl || !isSafeDirectMediaUrl(remoteUrl)) {
+    if (!fetchUrl || !isSafeDirectMediaUrl(fetchUrl)) {
       setPrebufferError('Unable to pre-buffer this media source.');
       return;
     }
@@ -2195,15 +2330,18 @@ export function YouTubeSyncPlayer({
     prebufferAbortRef.current = controller;
     setPrebuffering(true);
     setPrebufferError(null);
-    setPrebufferProgress({ loaded: 0, total: track.fileSizeBytes || 0 });
+    setPrebufferProgress({
+      loaded: 0,
+      total: track.fileSizeBytes || externalCacheStatus?.totalBytes || 0,
+    });
 
     try {
-      await prebufferMediaUrlToLocalCache(track.youtubeId, remoteUrl, {
+      await prebufferMediaUrlToLocalCache(track.youtubeId, fetchUrl, {
         signal: controller.signal,
         onProgress: (loaded, total) => {
           setPrebufferProgress({
             loaded,
-            total: total || track.fileSizeBytes || 0,
+            total: total || track.fileSizeBytes || externalCacheStatus?.totalBytes || 0,
           });
         },
       });
@@ -2217,7 +2355,7 @@ export function YouTubeSyncPlayer({
           : 'Could not pre-buffer this video. Try Load local copy instead.';
       setPrebufferError(
         /failed to fetch|networkerror|load failed/i.test(message)
-          ? 'Host blocked browser pre-buffer — use Load local copy or Upload instead.'
+          ? 'Could not reach server cache — try Load local copy instead.'
           : message
       );
     } finally {
@@ -2583,9 +2721,44 @@ export function YouTubeSyncPlayer({
               <span className="truncate text-amber-600 dark:text-amber-400">
                 Waiting for your local copy of this movie
               </span>
+            ) : isExternalDirectTrack && externalCacheStatus ? (
+              <div
+                data-testid="external-server-boost-status"
+                className="flex min-w-0 flex-1 items-center gap-2"
+              >
+                {externalCacheStatus.state === 'ready' ? (
+                  <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">100% cached on server · 0% buffer for all friends</span>
+                  </span>
+                ) : externalCacheStatus.state === 'error' ? (
+                  <span className="truncate text-amber-600 dark:text-amber-400">
+                    Server cache fallback · {externalCacheStatus.error || 'streaming direct'}
+                  </span>
+                ) : (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-500" />
+                    <span className="truncate font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                      Turbo 8x ·{' '}
+                      {externalCacheStatus.percent >= 1
+                        ? `${externalCacheStatus.percent}%`
+                        : externalCacheStatus.cachedBytes > 0
+                          ? formatFileSize(externalCacheStatus.cachedBytes)
+                          : 'starting'}
+                      {externalCacheStatus.speedBytesPerSec > 0
+                        ? ` · ${(
+                            (externalCacheStatus.speedBytesPerSec * 8) /
+                            1_000_000
+                          ).toFixed(1)} Mbps`
+                        : ''}
+                      {prebufferError ? ` · ${prebufferError}` : ''}
+                    </span>
+                  </>
+                )}
+              </div>
             ) : (
               <span className="truncate text-slate-500 dark:text-slate-400">
-                {isUploadedTrack ? 'Streaming from room server' : 'Streaming direct link'}
+                {isUploadedTrack ? 'Streaming from room server' : 'Boosting link via server (8x)...'}
                 {prebufferError ? ` · ${prebufferError}` : ''}
               </span>
             )}
@@ -2627,9 +2800,13 @@ export function YouTubeSyncPlayer({
                   {localMediaEntry ? 'Change file' : 'Load local copy'}
                 </button>
 
-                {isUploadedTrack && (
+                {(isUploadedTrack || isExternalDirectTrack) && currentTrack.sourceUrl && (
                   <a
-                    href={`${currentTrack.sourceUrl}?download=1`}
+                    href={
+                      isUploadedTrack
+                        ? `${currentTrack.sourceUrl}?download=1`
+                        : buildExternalProxyStreamUrl(currentTrack.sourceUrl, { download: true })
+                    }
                     download
                     data-testid="download-uploaded-media-link"
                     title="Download a copy to your device"

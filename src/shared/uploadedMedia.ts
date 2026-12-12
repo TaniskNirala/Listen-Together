@@ -9,6 +9,7 @@ export interface UploadedMediaFormat {
 export const UPLOADED_MEDIA_FORMATS: Record<string, UploadedMediaFormat> = {
   mp4: { extension: 'mp4', mimeType: 'video/mp4', mediaKind: 'video' },
   m4v: { extension: 'm4v', mimeType: 'video/mp4', mediaKind: 'video' },
+  mkv: { extension: 'mkv', mimeType: 'video/x-matroska', mediaKind: 'video' },
   webm: { extension: 'webm', mimeType: 'video/webm', mediaKind: 'video' },
   mov: { extension: 'mov', mimeType: 'video/quicktime', mediaKind: 'video' },
   ogv: { extension: 'ogv', mimeType: 'video/ogg', mediaKind: 'video' },
@@ -23,7 +24,7 @@ export const UPLOADED_MEDIA_FORMATS: Record<string, UploadedMediaFormat> = {
 };
 
 export const UPLOAD_ACCEPT_ATTR =
-  '.mp4,.m4v,.webm,.mov,.ogv,.mp3,.m4a,.ogg,.oga,.wav,.flac,.aac,.opus,video/mp4,video/webm,video/quicktime,video/ogg,audio/*';
+  '.mp4,.m4v,.mkv,.webm,.mov,.ogv,.mp3,.m4a,.ogg,.oga,.wav,.flac,.aac,.opus,video/mp4,video/x-matroska,video/webm,video/quicktime,video/ogg,audio/*';
 
 export interface UploadedMediaDescriptor extends UploadedMediaFormat {
   sanitizedFilename: string;
@@ -177,7 +178,7 @@ export function validateMediaMagicBytes(headerBytes: Uint8Array, extension: stri
     );
   }
 
-  if (ext === 'webm') {
+  if (ext === 'webm' || ext === 'mkv') {
     return (
       headerBytes[0] === 0x1a &&
       headerBytes[1] === 0x45 &&

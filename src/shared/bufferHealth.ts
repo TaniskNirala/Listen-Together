@@ -49,6 +49,17 @@ export function getBufferedAheadSec(
   return 0;
 }
 
+/**
+ * Returns how many seconds of forward buffer to accumulate after a network stall
+ * before resuming playback, scaled gently with playback rate (1.5x..5x) so high-speed
+ * watching does not micro-stutter every 0.3 seconds.
+ */
+export function computeRebufferResumeThresholdSec(basePlaybackRate = 1): number {
+  const rate = sanitizePlaybackRate(basePlaybackRate);
+  if (rate <= 1.05) return 3.0;
+  return Math.min(8.0, Math.round(rate * 3.0 * 10) / 10);
+}
+
 export interface SmoothSyncParams {
   actualPositionSec: number;
   expectedPositionSec: number;

@@ -5,6 +5,8 @@ import { logger } from './logger';
 import { hashPassword, verifyPassword } from './auth';
 import { canAddTracksToRoom } from './permissions';
 import { prewarmAudioStream } from './providers/audioStream';
+import { warmExternalMediaUrl } from './externalMediaCache';
+import { isDirectMediaId } from '../shared/directMedia';
 import {
   computeExpectedPositionSec,
   computeNextTrackTransition,
@@ -1550,6 +1552,14 @@ class RoomManager {
     }));
 
     if (created.length === 0) return [];
+
+    // Immediately warm external direct video links (e.g. febspot.com) into our 8-connection
+    // shared server disk cache so playback at 1.5x+ starts ahead of the playhead for all friends.
+    for (const track of created) {
+      if (isDirectMediaId(track.youtubeId) && track.sourceUrl) {
+        warmExternalMediaUrl(track.sourceUrl);
+      }
+    }
 
     // Start immediately if nothing is playing OR caller explicitly requested playNow
     let startedNow = false;

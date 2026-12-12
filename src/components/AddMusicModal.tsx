@@ -10,7 +10,9 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Search,
+  Send,
   Trash2,
   Upload,
   X,
@@ -48,7 +50,35 @@ interface AddMusicModalProps {
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
-type ModalTab = 'search' | 'link' | 'upload' | 'batch';
+type ModalTab = 'search' | 'link' | 'upload' | 'telegram' | 'batch';
+
+interface TelegramVideoItem {
+  id: string;
+  filename: string;
+  title: string;
+  caption: string;
+  sizeBytes: number;
+  durationSec: number;
+  mimeType: string;
+  dateIso: string;
+  status: 'available' | 'downloading' | 'converting' | 'ready' | 'error';
+  progressPercent: number;
+  speedBytesPerSec: number;
+  uploadedMediaId?: string;
+  error?: string;
+}
+
+interface TelegramStatusPayload {
+  configured: boolean;
+  connected: boolean;
+  mode: 'mtproto' | 'unconfigured';
+  channelTitle: string | null;
+  channelId: string | null;
+  maxFileSizeGb: number;
+  error: string | null;
+  missingVars: string[];
+  videos: TelegramVideoItem[];
+}
 
 function looksLikeMusicUrl(value: string): boolean {
   const trimmed = value.trim();
@@ -95,6 +125,11 @@ export function AddMusicModal({
   const [maxUploadBytes, setMaxUploadBytes] = useState(1024 * 1024 * 1024);
   const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Telegram Channel tab state
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStatusPayload | null>(null);
+  const [loadingTelegram, setLoadingTelegram] = useState(false);
+  const [importingTelegramId, setImportingTelegramId] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -158,6 +193,78 @@ export function AddMusicModal({
       cancelled = true;
     };
   }, [tab, targetRoomCode]);
+
+  const fetchTelegramStatus = async (refresh = false) => {
+    setLoadingTelegram(true);
+    try {
+      const data = await apiFetch<TelegramStatusPayload>(
+        `/api/media/telegram/status${refresh ? '?refresh=1' : ''}`
+      );
+      setTelegramStatus(data);
+    } catch (err) {
+      setError(
+        err instanceof ApiError ? err.message : 'Could not check Telegram channel connection.'
+      );
+    } finally {
+      setLoadingTelegram(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== 'telegram') return;
+    void fetchTelegramStatus(true);
+  }, [tab]);
+
+  useEffect(() => {
+    if (tab !== 'telegram') return;
+    const hasActiveJob =
+      Boolean(importingTelegramId) ||
+      Boolean(
+        telegramStatus?.videos.some((v) => v.status === 'downloading' || v.status === 'converting')
+      );
+    if (!hasActiveJob) return;
+    const timer = window.setInterval(() => {
+      void fetchTelegramStatus(false);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [tab, importingTelegramId, telegramStatus]);
+
+  const handleImportTelegramVideo = async (item: TelegramVideoItem, playNow: boolean) => {
+    const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    setImportingTelegramId(item.id);
+    setError(null);
+    try {
+      const data = await apiFetch<{ roomName?: string; media?: UploadedMediaRecord }>(
+        `/api/media/rooms/${encodeURIComponent(targetRoomCode)}/telegram/${encodeURIComponent(
+          item.id
+        )}/import`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ playNow: effectivePlayNow }),
+        }
+      );
+      const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
+      onNotify(
+        effectivePlayNow
+          ? `Loaded "${item.title}" from Telegram — playing buffer-free for everyone!`
+          : `Queued "${item.title}" from Telegram${destSuffix}.`,
+        'success'
+      );
+      if (effectivePlayNow) {
+        onClose();
+      } else {
+        void fetchTelegramStatus(false);
+      }
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not load video from Telegram channel. Please try again.'
+      );
+    } finally {
+      setImportingTelegramId(null);
+    }
+  };
 
   const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;
   const targetRoomLabel = targetRoom?.name || (targetRoomCode === roomCode ? roomName || roomCode : targetRoomCode);
@@ -652,21 +759,21 @@ export function AddMusicModal({
 
         {/* Mode Switcher */}
         <div className="px-5 pt-4">
-          <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#0B0E14]">
+          <div className="grid grid-cols-5 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#0B0E14]">
             <button
               type="button"
               onClick={() => {
                 setTab('search');
                 setError(null);
               }}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+              className={`inline-flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors ${
                 tab === 'search'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              <Search className="h-3.5 w-3.5" aria-hidden="true" />
-              Search
+              <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Search</span>
             </button>
             <button
               type="button"
@@ -674,14 +781,14 @@ export function AddMusicModal({
                 setTab('link');
                 setError(null);
               }}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+              className={`inline-flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors ${
                 tab === 'link'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Paste Link
+              <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Link</span>
             </button>
             <button
               type="button"
@@ -689,14 +796,30 @@ export function AddMusicModal({
                 setTab('upload');
                 setError(null);
               }}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+              className={`inline-flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors ${
                 tab === 'upload'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              Upload
+              <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Upload</span>
+            </button>
+            <button
+              type="button"
+              data-testid="add-music-tab-telegram"
+              onClick={() => {
+                setTab('telegram');
+                setError(null);
+              }}
+              className={`inline-flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors ${
+                tab === 'telegram'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Telegram</span>
             </button>
             <button
               type="button"
@@ -704,14 +827,14 @@ export function AddMusicModal({
                 setTab('batch');
                 setError(null);
               }}
-              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+              className={`inline-flex h-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium transition-colors ${
                 tab === 'batch'
                   ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              <ListMusic className="h-3.5 w-3.5" aria-hidden="true" />
-              Track List
+              <ListMusic className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">List</span>
             </button>
           </div>
         </div>
@@ -990,8 +1113,8 @@ export function AddMusicModal({
                     </p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       {uploadMode === 'local-sync'
-                        ? 'Drag & drop or click to browse · MP4, WebM, MOV, MP3, WAV · Unlimited size (2 GB–10 GB+)'
-                        : `Drag & drop or click to browse · MP4, WebM, MOV, MP3, WAV, M4A · Up to ${formatFileSize(
+                        ? 'Drag & drop or click to browse · MP4, MKV, WebM, MOV, MP3, WAV · Unlimited size (2 GB–10 GB+)'
+                        : `Drag & drop or click to browse · MP4, MKV (auto-converted), WebM, MOV, MP3, WAV · Up to ${formatFileSize(
                             maxUploadBytes
                           )}`}
                     </p>
@@ -1274,6 +1397,179 @@ export function AddMusicModal({
                   </ul>
                 )}
               </div>
+            </div>
+          )}
+
+          {tab === 'telegram' && (
+            <div data-testid="telegram-channel-panel" className="space-y-4">
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50/80 px-4 py-3 dark:border-[#242C3D] dark:bg-[#0B0E14]">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {telegramStatus?.connected
+                      ? telegramStatus.channelTitle || 'Telegram Movie Channel Connected'
+                      : 'Telegram Channel Bridge (Up to 2 GB)'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    {telegramStatus?.connected
+                      ? 'Forward any MP4 or MKV movie to your channel — MKV/HEVC/DDP 5.1 converts automatically for 0% buffering.'
+                      : 'Forward movies (even 420 MB+ MKV/HEVC) to a private Telegram channel and watch together buffer-free.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="telegram-refresh-btn"
+                  disabled={loadingTelegram}
+                  onClick={() => void fetchTelegramStatus(true)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1E2636]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${loadingTelegram ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  Refresh
+                </button>
+              </div>
+
+              {loadingTelegram && !telegramStatus ? (
+                <div className="flex items-center justify-center py-8 text-xs text-slate-500 dark:text-slate-400">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-orange-500" />
+                  Checking Telegram channel connection...
+                </div>
+              ) : telegramStatus && !telegramStatus.configured ? (
+                <div
+                  data-testid="telegram-setup-guide"
+                  className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4 text-xs dark:border-[#242C3D] dark:bg-[#0B0E14]"
+                >
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">
+                    One-time setup (supports up to 2 GB files & automatic MKV/HEVC conversion)
+                  </p>
+                  <ol className="list-decimal space-y-2 pl-4 text-slate-600 dark:text-slate-300">
+                    <li>
+                      Create a free bot with <span className="font-mono font-medium">@BotFather</span> on Telegram to get your bot token, and add the bot as an <span className="font-medium">Admin</span> in your private movie channel.
+                    </li>
+                    <li>
+                      Get a free <span className="font-mono font-medium">API ID</span> &amp; <span className="font-mono font-medium">API Hash</span> at{' '}
+                      <span className="font-mono font-medium">my.telegram.org</span> (this unlocks Telegram&apos;s 2 GB MTProto speed instead of the 20 MB bot limit).
+                    </li>
+                    <li>
+                      Add these environment variables in your server settings and restart:
+                      <div className="mt-1.5 flex flex-wrap gap-1.5 font-mono text-[11px]">
+                        {['TELEGRAM_API_ID', 'TELEGRAM_API_HASH', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHANNEL_ID'].map(
+                          (envName) => (
+                            <span
+                              key={envName}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-slate-800 dark:border-[#2A3347] dark:bg-[#131822] dark:text-emerald-300"
+                            >
+                              {envName}
+                            </span>
+                          )
+                        )}
+                      </div>
+                    </li>
+                  </ol>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Once configured, any video you forward to that channel appears right here for instant 1-click buffer-free room playback at 1.5x–5x.
+                  </p>
+                </div>
+              ) : telegramStatus?.error && telegramStatus.videos.length === 0 ? (
+                <div className="rounded-xl border border-amber-300/70 bg-amber-50 p-3.5 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                  {telegramStatus.error}
+                </div>
+              ) : telegramStatus && telegramStatus.videos.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 p-6 text-center dark:border-[#2A3347]">
+                  <Send className="mx-auto mb-2 h-6 w-6 text-emerald-500" aria-hidden="true" />
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Ready for forwarded movies
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Forward any video or MKV episode into your Telegram channel, then click Refresh.
+                  </p>
+                </div>
+              ) : (
+                <ul
+                  data-testid="telegram-videos-list"
+                  className="divide-y divide-slate-200 dark:divide-[#1E2636]"
+                >
+                  {(telegramStatus?.videos || []).map((item) => {
+                    const isWorking =
+                      importingTelegramId === item.id ||
+                      item.status === 'downloading' ||
+                      item.status === 'converting';
+                    const isBusy = Boolean(importingTelegramId);
+                    const isMkv = item.filename.toLowerCase().endsWith('.mkv');
+
+                    return (
+                      <li key={item.id} className="space-y-2 py-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400">
+                            <Film className="h-4 w-4" aria-hidden="true" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                              {item.title}
+                            </p>
+                            <p className="truncate text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                              {formatFileSize(item.sizeBytes)}
+                              {item.durationSec > 0 ? ` · ${formatDuration(item.durationSec)}` : ''}
+                              {isMkv ? ' · MKV (auto-MP4)' : ''}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {!isTargetingOtherRoom && (
+                              <button
+                                type="button"
+                                disabled={isBusy || isWorking}
+                                onClick={() => void handleImportTelegramVideo(item, true)}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
+                              >
+                                {isWorking ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                                )}
+                                {item.status === 'ready' ? 'Play' : 'Load & Play'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isBusy || isWorking}
+                              onClick={() => void handleImportTelegramVideo(item, false)}
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]"
+                            >
+                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              Queue
+                            </button>
+                          </div>
+                        </div>
+
+                        {isWorking && (
+                          <div className="space-y-1 pl-11">
+                            <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 tabular-nums dark:text-slate-300">
+                              <span>
+                                {item.status === 'converting'
+                                  ? 'Converting MKV/HEVC to browser MP4...'
+                                  : 'Pulling from Telegram CDN...'}
+                              </span>
+                              <span>
+                                {item.progressPercent}%
+                                {item.speedBytesPerSec > 0
+                                  ? ` · ${(item.speedBytesPerSec / 1048576).toFixed(1)} MB/s`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#1E2636]">
+                              <div
+                                className="h-full rounded-full bg-emerald-500 transition-all duration-200"
+                                style={{ width: `${Math.max(4, item.progressPercent)}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
             </div>
           )}
 

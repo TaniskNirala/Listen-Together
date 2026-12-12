@@ -14,6 +14,18 @@ import {
   broadcastRoomToast,
   ensureAutoplayQueueFilled,
 } from '../socket';
+import {
+  getExternalMediaCacheStatus,
+  streamExternalMediaThroughCache,
+  warmExternalMediaUrl,
+} from '../externalMediaCache';
+import {
+  convertToBrowserPlayableMp4,
+  needsBrowserTranscode,
+  probeLocalFileWithFfprobe,
+} from '../mediaRemux';
+import { telegramChannelService } from '../telegramChannelService';
+import { isAllowedExternalProxyUrl } from '../../shared/externalMediaProxy';
 import { isUploadedMediaId, LOCAL_FILE_MEDIA_ID_PREFIX } from '../../shared/directMedia';
 import {
   parseHttpByteRange,
@@ -276,18 +288,49 @@ router.post('/rooms/:code/upload', uploadRateLimiter, async (req: AuthedRequest,
 
   writeStream.on('finish', async () => {
     if (abortedOrFailed) return;
+    let storedFinalPath = finalPath;
+    let storedExt = descriptor.extension;
+    let storedMime = descriptor.mimeType;
+    let storedSize = totalBytes;
+    let storedDuration = durationSec;
+
     try {
       await fs.promises.rename(tempPath, finalPath);
+
+      // Automatically remux/transcode MKV (e.g. x265 HEVC / DDP 5.1) into browser-playable faststart MP4
+      if (descriptor.extension === 'mkv') {
+        const probe = await probeLocalFileWithFfprobe(finalPath);
+        const decision = needsBrowserTranscode(probe, descriptor.extension);
+        const mp4Path = resolveConfinedMediaPath(mediaId, 'mp4');
+        if (decision.needsRemux && mp4Path) {
+          await convertToBrowserPlayableMp4(finalPath, mp4Path, {
+            probe,
+            needsVideoTranscode: decision.needsVideoTranscode,
+            needsAudioTranscode: decision.needsAudioTranscode,
+          });
+          await fs.promises.unlink(finalPath).catch(() => {});
+          const mp4Stat = await fs.promises.stat(mp4Path);
+          storedFinalPath = mp4Path;
+          storedExt = 'mp4';
+          storedMime = 'video/mp4';
+          storedSize = mp4Stat.size;
+          storedDuration = probe?.durationSec || durationSec;
+        }
+      }
+
       const record = await createUploadedMediaRecord({
         id: mediaId,
         roomCode: room.code,
-        originalFilename: descriptor.sanitizedFilename,
+        originalFilename:
+          storedExt === 'mp4' && descriptor.extension === 'mkv'
+            ? `${descriptor.suggestedTitle}.mp4`
+            : descriptor.sanitizedFilename,
         title: descriptor.suggestedTitle,
-        extension: descriptor.extension,
-        mimeType: descriptor.mimeType,
+        extension: storedExt,
+        mimeType: storedMime,
         mediaKind: descriptor.mediaKind,
-        sizeBytes: totalBytes,
-        durationSec,
+        sizeBytes: storedSize,
+        durationSec: storedDuration,
         uploadedByUserId: req.user!.id,
         uploadedByUsername: req.user!.username,
       });
@@ -327,6 +370,9 @@ router.post('/rooms/:code/upload', uploadRateLimiter, async (req: AuthedRequest,
     } catch (err) {
       await fs.promises.unlink(tempPath).catch(() => {});
       await fs.promises.unlink(finalPath).catch(() => {});
+      if (storedFinalPath !== finalPath) {
+        await fs.promises.unlink(storedFinalPath).catch(() => {});
+      }
       logger.error('uploaded_media_finalize_error', {
         mediaId,
         message: err instanceof Error ? err.message : String(err),
@@ -336,6 +382,144 @@ router.post('/rooms/:code/upload', uploadRateLimiter, async (req: AuthedRequest,
       }
     }
   });
+});
+
+/**
+ * Same-origin 8-connection accelerated streaming relay + shared disk cache for external direct links
+ * (e.g. febspot.com .mp4). Bypasses single-connection ISP/CDN throttling and unlocks browser Pre-buffer.
+ */
+router.get('/external/status', streamRateLimiter, (req: AuthedRequest, res) => {
+  const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!url || !isAllowedExternalProxyUrl(url)) {
+    res.status(400).json({ error: 'Invalid external media URL.' });
+    return;
+  }
+  res.json(getExternalMediaCacheStatus(url));
+});
+
+router.post('/external/warm', streamRateLimiter, (req: AuthedRequest, res) => {
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!url || !isAllowedExternalProxyUrl(url)) {
+    res.status(400).json({ error: 'Invalid external media URL.' });
+    return;
+  }
+  warmExternalMediaUrl(url);
+  res.status(202).json(getExternalMediaCacheStatus(url));
+});
+
+router.head('/external/stream', streamRateLimiter, (req: AuthedRequest, res) => {
+  const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const asDownload = req.query.download === '1' || req.query.download === 'true';
+  void streamExternalMediaThroughCache(url, req, res, { headOnly: true, asDownload });
+});
+
+router.get('/external/stream', streamRateLimiter, (req: AuthedRequest, res) => {
+  const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const asDownload = req.query.download === '1' || req.query.download === 'true';
+  void streamExternalMediaThroughCache(url, req, res, { headOnly: false, asDownload });
+});
+
+/**
+ * Telegram Channel movie bridge (MTProto up to 2 GB). Lists forwarded channel videos
+ * and imports any selected video into buffer-free room storage (auto-converting MKV/HEVC/DDP 5.1).
+ */
+router.get('/telegram/status', async (req: AuthedRequest, res) => {
+  try {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const status = await telegramChannelService.getStatus(refresh);
+    res.json(status);
+  } catch (err) {
+    logger.error('telegram_status_error', {
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Could not check Telegram channel status.' });
+  }
+});
+
+router.post('/rooms/:code/telegram/:itemId/import', uploadRateLimiter, async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    const member = room.members.get(req.user!.id);
+    const isCurrentMember = Boolean(
+      member && !member.kicked && (room.onlineSockets.get(req.user!.id)?.size ?? 0) > 0
+    );
+    const queuePerm = canAddTracksToRoom({
+      actorUserId: req.user!.id,
+      actorGlobalRole: req.user!.role,
+      roomHostUserId: room.hostUserId,
+      roomHasPassword: room.hasPassword,
+      roomControlMode: room.controlMode,
+      memberRole: member?.role ?? null,
+      memberKicked: Boolean(member?.kicked),
+      isCurrentMember,
+    });
+    if (!queuePerm.allowed) {
+      res.status(403).json({
+        error: queuePerm.reason || 'You do not have permission to add tracks to this room.',
+      });
+      return;
+    }
+
+    const playNow = Boolean(req.body?.playNow);
+    if (playNow && !queuePerm.canPlayNow) {
+      res.status(403).json({
+        error: 'Join the room (or be a DJ/host) to switch live playback immediately.',
+      });
+      return;
+    }
+
+    const itemId = String(req.params.itemId || '').trim();
+    if (!/^tg_[a-zA-Z0-9_-]{1,32}_\d{1,12}$/.test(itemId)) {
+      res.status(400).json({ error: 'Invalid Telegram video ID.' });
+      return;
+    }
+
+    const record = await telegramChannelService.importVideoToRoom({
+      telegramItemId: itemId,
+      roomCode: room.code,
+      uploadedByUserId: req.user!.id,
+      uploadedByUsername: req.user!.username,
+    });
+
+    const added = await roomManager.enqueueTracks(
+      room,
+      [buildUploadedTrackMetadata(record)],
+      req.user!,
+      { playNow }
+    );
+    broadcastRoomPlayback(room);
+    if (room.autoplay.enabled) {
+      void ensureAutoplayQueueFilled(room);
+    }
+
+    broadcastRoomToast(
+      room.code,
+      `${req.user!.username} loaded "${record.title}" from Telegram for 0% buffer playback.`,
+      'info'
+    );
+
+    res.status(201).json({
+      media: record,
+      track: added[0] ?? null,
+      roomCode: room.code,
+      roomName: room.name,
+      playedNow: playNow,
+    });
+  } catch (err) {
+    logger.error('telegram_import_error', {
+      roomCode: req.params.code,
+      itemId: req.params.itemId,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Could not import Telegram video.',
+    });
+  }
 });
 
 /**
@@ -637,13 +821,15 @@ async function handleStreamMedia(req: AuthedRequest, res: Response, headOnly: bo
       end: parsedRange.end,
       highWaterMark: 512 * 1024,
     });
-    const cleanup = () => stream.destroy();
-    req.on('close', cleanup);
+    const cleanup = () => {
+      if (!res.writableEnded) stream.destroy();
+    };
+    res.on('close', cleanup);
     stream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
       else res.end();
     });
-    stream.on('close', () => req.off('close', cleanup));
+    stream.on('close', () => res.off('close', cleanup));
     stream.pipe(res);
     return;
   }
@@ -658,13 +844,15 @@ async function handleStreamMedia(req: AuthedRequest, res: Response, headOnly: bo
   const stream = fs.createReadStream(filePath, {
     highWaterMark: 512 * 1024,
   });
-  const cleanup = () => stream.destroy();
-  req.on('close', cleanup);
+  const cleanup = () => {
+    if (!res.writableEnded) stream.destroy();
+  };
+  res.on('close', cleanup);
   stream.on('error', () => {
     if (!res.headersSent) res.status(500).end();
     else res.end();
   });
-  stream.on('close', () => req.off('close', cleanup));
+  stream.on('close', () => res.off('close', cleanup));
   stream.pipe(res);
 }
 

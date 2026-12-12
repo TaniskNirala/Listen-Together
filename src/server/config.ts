@@ -60,7 +60,12 @@ export const config = {
   maxPlaylistImport: parsePositiveInt(process.env.MAX_PLAYLIST_IMPORT, 100),
   maxUploadBytes: parsePositiveInt(process.env.MAX_UPLOAD_MB, 1024) * 1024 * 1024,
   maxUploadStorageBytes: parsePositiveInt(process.env.MAX_UPLOAD_STORAGE_MB, 3072) * 1024 * 1024,
+  maxExternalCacheBytes: parsePositiveInt(process.env.MAX_EXTERNAL_CACHE_MB, 3072) * 1024 * 1024,
   uploadDir: (process.env.UPLOAD_DIR || '').trim(),
+  telegramApiId: parsePositiveInt(process.env.TELEGRAM_API_ID, 0),
+  telegramApiHash: (process.env.TELEGRAM_API_HASH || '').trim(),
+  telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
+  telegramChannelId: (process.env.TELEGRAM_CHANNEL_ID || '').trim(),
   chatPageSize: parsePositiveInt(process.env.CHAT_PAGE_SIZE, 100),
   maxHistoryItems: 50,
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 14, // 14 days

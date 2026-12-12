@@ -12,7 +12,7 @@ export const LOCAL_FILE_MEDIA_ID_REGEX = /^lf_[a-f0-9]{12}$/;
 export const LOCAL_FILE_MEDIA_URL_REGEX = /^local-file:\/\/lf_[a-f0-9]{12}$/;
 export const YOUTUBE_ID_STRICT_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 
-const DIRECT_VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
+const DIRECT_VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'mkv', 'webm', 'mov', 'ogv']);
 const DIRECT_AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'ogg', 'oga', 'wav', 'flac', 'aac', 'opus']);
 
 export interface ParsedDirectMediaUrl {
@@ -141,6 +141,17 @@ export function isSafeDirectMediaUrl(raw: string | null | undefined): boolean {
   if (!trimmed || trimmed.length > 2048) return false;
   if (isUploadedMediaUrl(trimmed)) return true;
   if (isLocalFileMediaUrl(trimmed)) return true;
+  if (trimmed.startsWith('/api/media/external/stream?')) {
+    try {
+      const parsedProxy = new URL(trimmed, 'https://pulseroom.local');
+      if (parsedProxy.pathname !== '/api/media/external/stream') return false;
+      const innerUrl = parsedProxy.searchParams.get('url');
+      if (!innerUrl || innerUrl.startsWith('/api/')) return false;
+      return isSafeDirectMediaUrl(innerUrl);
+    } catch {
+      return false;
+    }
+  }
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;

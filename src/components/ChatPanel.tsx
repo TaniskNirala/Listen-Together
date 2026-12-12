@@ -741,11 +741,13 @@ export function ChatPanel({
       </div>
 
       {/* Quick Reactions + Expanded Picker */}
-      <div className="flex items-center justify-between border-t border-slate-200 px-3 py-2 dark:border-[#1E2636]">
-        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+      <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-3 py-2 dark:border-[#1E2636]">
+        <span className="hidden text-[11px] font-medium text-slate-500 sm:inline dark:text-slate-400">
           React
         </span>
-        <ReactionPicker onSendReaction={onSendReaction} align="right" compact />
+        <div className="flex flex-1 justify-end">
+          <ReactionPicker onSendReaction={onSendReaction} align="right" compact />
+        </div>
       </div>
 
       {/* Active Reply Banner */}

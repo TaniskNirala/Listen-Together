@@ -45,6 +45,7 @@ import {
 } from '../shared/playerViewMode';
 import { resolveClientPresence, type PresenceSnapshot } from '../shared/presence';
 import { computeExpectedPositionSec, formatDuration } from '../shared/sync';
+import { getSpecialReaction } from '../shared/validation';
 import type {
   AuthUser,
   AutoplayConfig,
@@ -69,19 +70,18 @@ import { SendToRoomModal } from './SendToRoomModal';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 
 const DESKTOP_REACTION_LANES = [
-  'right-4 reaction-sway-left',
-  'right-16 reaction-sway-right',
-  'right-28 reaction-sway-mid',
-  'right-40 reaction-sway-left',
-  'right-56 reaction-sway-right',
-  'right-72 reaction-sway-mid',
-  'right-88 reaction-sway-left',
+  'right-6 reaction-sway-left',
+  'left-8 reaction-sway-right',
+  'right-44 reaction-sway-mid',
+  'left-44 reaction-sway-left',
+  'right-80 reaction-sway-right',
+  'left-80 reaction-sway-mid',
 ] as const;
 
 const MOBILE_REACTION_LANES = [
-  'right-3 reaction-sway-left',
-  'right-14 reaction-sway-right',
-  'right-24 reaction-sway-mid',
+  'right-2 reaction-sway-left',
+  'right-28 reaction-sway-right',
+  'right-14 reaction-sway-mid',
 ] as const;
 
 function reactionLaneIndex(id: string, totalLanes: number): number {
@@ -673,9 +673,43 @@ export function RoomView({
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 z-20 hidden overflow-hidden lg:block"
               >
-                {reactions.map((r) => {
+                {reactions.map((r, idx) => {
                   const laneClass =
-                    DESKTOP_REACTION_LANES[reactionLaneIndex(r.id, DESKTOP_REACTION_LANES.length)];
+                    DESKTOP_REACTION_LANES[
+                      (reactionLaneIndex(r.id, DESKTOP_REACTION_LANES.length) + idx) %
+                        DESKTOP_REACTION_LANES.length
+                    ];
+                  const special = getSpecialReaction(r.emoji);
+                  if (special) {
+                    const isLove = special.id === 'love_you';
+                    return (
+                      <div
+                        key={r.id}
+                        data-testid={`reaction-burst-special-${special.id}`}
+                        className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${
+                          isLove
+                            ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_12px_32px_rgba(244,63,94,0.45)]'
+                            : 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_12px_32px_rgba(217,70,239,0.4)]'
+                        } ${laneClass}`}
+                      >
+                        {r.comboCount && r.comboCount >= 2 && (
+                          <span className="absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-rose-600 shadow-sm tabular-nums">
+                            ×{r.comboCount}
+                          </span>
+                        )}
+                        <div className="flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
+                          <span className="animate-pulse">{special.emoji}</span>
+                          <span className="text-xl">{special.accentEmoji}</span>
+                        </div>
+                        <span className="mt-1 font-display text-xs font-bold tracking-wide text-white drop-shadow-sm">
+                          {special.label}
+                        </span>
+                        <span className="mt-0.5 max-w-[116px] truncate text-[10px] font-medium text-white/90">
+                          {r.username}
+                        </span>
+                      </div>
+                    );
+                  }
                   return (
                     <div
                       key={r.id}
@@ -1269,11 +1303,45 @@ export function RoomView({
       {/* Floating Reaction Bursts (Mobile: staggered lanes visible over all room tabs) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed bottom-28 right-0 z-40 h-60 w-44 lg:hidden"
+        className="pointer-events-none fixed bottom-28 right-0 z-40 h-72 w-64 lg:hidden"
       >
-        {reactions.map((r) => {
+        {reactions.map((r, idx) => {
           const laneClass =
-            MOBILE_REACTION_LANES[reactionLaneIndex(r.id, MOBILE_REACTION_LANES.length)];
+            MOBILE_REACTION_LANES[
+              (reactionLaneIndex(r.id, MOBILE_REACTION_LANES.length) + idx) %
+                MOBILE_REACTION_LANES.length
+            ];
+          const special = getSpecialReaction(r.emoji);
+          if (special) {
+            const isLove = special.id === 'love_you';
+            return (
+              <div
+                key={r.id}
+                data-testid={`reaction-burst-mobile-special-${special.id}`}
+                className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${
+                  isLove
+                    ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_10px_28px_rgba(244,63,94,0.45)]'
+                    : 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_10px_28px_rgba(217,70,239,0.4)]'
+                } ${laneClass}`}
+              >
+                {r.comboCount && r.comboCount >= 2 && (
+                  <span className="absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-rose-600 shadow-sm tabular-nums">
+                    ×{r.comboCount}
+                  </span>
+                )}
+                <div className="flex items-center gap-1 text-xl leading-none">
+                  <span className="animate-pulse">{special.emoji}</span>
+                  <span className="text-base">{special.accentEmoji}</span>
+                </div>
+                <span className="mt-1 font-display text-[11px] font-bold tracking-wide text-white">
+                  {special.label}
+                </span>
+                <span className="mt-0.5 max-w-[96px] truncate text-[10px] font-medium text-white/90">
+                  {r.username}
+                </span>
+              </div>
+            );
+          }
           return (
             <div
               key={r.id}

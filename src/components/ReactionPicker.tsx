@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { SmilePlus, X } from 'lucide-react';
+import { SmilePlus, Sparkles, X } from 'lucide-react';
 import {
   QUICK_REACTION_EMOJIS,
   REACTION_EMOJIS,
   REACTION_GROUPS,
+  SPECIAL_REACTIONS,
+  getSpecialReaction,
   normalizeReactionEmoji,
+  type SpecialReactionDefinition,
 } from '../shared/validation';
 
 const RECENT_REACTIONS_STORAGE_KEY = 'pulseroom-recent-reactions';
@@ -14,6 +17,52 @@ interface ReactionPickerProps {
   onSendReaction: (emoji: string) => void;
   align?: 'left' | 'right';
   compact?: boolean;
+}
+
+function SpecialReactionCard({
+  special,
+  popped,
+  onSelect,
+}: {
+  special: SpecialReactionDefinition;
+  popped: boolean;
+  onSelect: () => void;
+}) {
+  const isLove = special.id === 'love_you';
+  return (
+    <button
+      type="button"
+      data-testid={`special-reaction-${special.id}`}
+      onClick={onSelect}
+      aria-label={`Send special ${special.label} reaction`}
+      className={`group relative flex items-center gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-95 ${
+        isLove
+          ? 'border-rose-400/40 bg-gradient-to-br from-rose-500/15 via-pink-500/15 to-red-500/15 hover:border-rose-400/70 hover:from-rose-500/25 hover:to-red-500/25 dark:border-rose-400/35'
+          : 'border-fuchsia-400/40 bg-gradient-to-br from-fuchsia-500/15 via-rose-500/15 to-amber-500/15 hover:border-amber-400/70 hover:from-fuchsia-500/25 hover:to-amber-500/25 dark:border-amber-400/35'
+      } ${popped ? 'scale-105 ring-2 ring-rose-400/60' : ''}`}
+    >
+      <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/75 text-lg shadow-sm dark:bg-slate-950/60">
+        {special.emoji}
+        <span className="absolute -right-1 -top-1 text-[11px] leading-none">
+          {special.accentEmoji}
+        </span>
+      </span>
+      <span className="min-w-0 flex-1">
+        <span
+          className={`block truncate text-xs font-bold ${
+            isLove
+              ? 'text-rose-700 dark:text-rose-200'
+              : 'text-fuchsia-700 dark:text-amber-200'
+          }`}
+        >
+          {special.label}
+        </span>
+        <span className="block truncate text-[10px] text-slate-600 dark:text-slate-400">
+          {special.subtitle}
+        </span>
+      </span>
+    </button>
+  );
 }
 
 export function ReactionPicker({
@@ -86,9 +135,12 @@ export function ReactionPicker({
   };
 
   const visibleGroups = useMemo(() => {
+    if (activeGroupId === 'special') return [];
     if (activeGroupId === 'all') return REACTION_GROUPS;
     return REACTION_GROUPS.filter((g) => g.id === activeGroupId);
   }, [activeGroupId]);
+
+  const showSpecialSpotlight = activeGroupId === 'all' || activeGroupId === 'special';
 
   const buttonSize = compact ? 'h-7 w-7 text-[15px] sm:h-8 sm:w-8 sm:text-base' : 'h-8 w-8 text-base';
 
@@ -113,6 +165,30 @@ export function ReactionPicker({
         </button>
       ))}
 
+      {SPECIAL_REACTIONS.map((special) => {
+        const isLove = special.id === 'love_you';
+        return (
+          <button
+            key={special.id}
+            type="button"
+            data-testid={`quick-special-${special.id}`}
+            onClick={() => triggerReaction(special.token)}
+            aria-label={`Send special ${special.label} reaction`}
+            title={`Send special "${special.label}" reaction`}
+            className={`flex items-center gap-1 rounded-lg border px-1.5 font-semibold transition-all active:scale-110 ${
+              compact ? 'h-7 text-[11px] sm:h-8 sm:px-2' : 'h-8 px-2 text-xs'
+            } ${
+              isLove
+                ? 'border-rose-400/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:border-rose-400/30 dark:text-rose-300'
+                : 'border-amber-400/35 bg-gradient-to-r from-fuchsia-500/10 to-amber-500/10 text-fuchsia-700 hover:from-fuchsia-500/20 hover:to-amber-500/20 dark:border-amber-400/30 dark:text-amber-200'
+            } ${lastPopped === special.token ? 'scale-110 ring-1 ring-rose-400/60' : ''}`}
+          >
+            <span className="leading-none">{special.accentEmoji}</span>
+            <span>{compact ? special.shortLabel : special.label}</span>
+          </button>
+        );
+      })}
+
       <button
         type="button"
         data-testid="more-reactions-btn"
@@ -134,7 +210,7 @@ export function ReactionPicker({
           role="dialog"
           aria-label="All reactions"
           data-testid="reactions-popover"
-          className={`absolute bottom-full z-40 mb-2 w-[328px] max-w-[calc(100vw-3rem)] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-[#2A3347] dark:bg-[#131822] ${
+          className={`absolute bottom-full z-40 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl sm:w-[368px] dark:border-[#2A3347] dark:bg-[#131822] ${
             align === 'right' ? 'right-0' : 'left-0'
           }`}
         >
@@ -176,6 +252,20 @@ export function ReactionPicker({
             >
               All
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeGroupId === 'special'}
+              onClick={() => setActiveGroupId('special')}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                activeGroupId === 'special'
+                  ? 'bg-gradient-to-r from-rose-600 to-fuchsia-600 text-white'
+                  : 'bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:text-rose-300'
+              }`}
+            >
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              Special
+            </button>
             {REACTION_GROUPS.map((group) => (
               <button
                 key={group.id}
@@ -194,26 +284,67 @@ export function ReactionPicker({
             ))}
           </div>
 
-          <div className="max-h-64 space-y-2.5 overflow-y-auto pr-1">
+          <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+            {showSpecialSpotlight && (
+              <div>
+                <p className="mb-1.5 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-rose-500 dark:text-rose-300">
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  Special Reactions
+                </p>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {SPECIAL_REACTIONS.map((special) => (
+                    <SpecialReactionCard
+                      key={special.id}
+                      special={special}
+                      popped={lastPopped === special.token}
+                      onSelect={() => triggerReaction(special.token)}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
             {activeGroupId === 'all' && recentEmojis.length > 0 && (
               <div>
                 <p className="mb-1 text-[10px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
                   Recent
                 </p>
                 <div className="grid grid-cols-6 gap-1">
-                  {recentEmojis.map((emoji) => (
-                    <button
-                      key={`recent-${emoji}`}
-                      type="button"
-                      onClick={() => triggerReaction(emoji)}
-                      aria-label={`React with recent ${emoji}`}
-                      className={`flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
-                        lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
-                      }`}
-                    >
-                      {emoji}
-                    </button>
-                  ))}
+                  {recentEmojis.map((emoji) => {
+                    const special = getSpecialReaction(emoji);
+                    if (special) {
+                      return (
+                        <button
+                          key={`recent-${emoji}`}
+                          type="button"
+                          onClick={() => triggerReaction(emoji)}
+                          aria-label={`React with recent ${special.label}`}
+                          title={special.label}
+                          className={`flex h-10 w-10 flex-col items-center justify-center rounded-lg border border-rose-400/35 bg-rose-500/10 text-rose-600 transition-transform hover:scale-105 active:scale-115 dark:text-rose-300 ${
+                            lastPopped === emoji ? 'scale-110 ring-1 ring-rose-400' : ''
+                          }`}
+                        >
+                          <span className="text-sm leading-none">{special.accentEmoji}</span>
+                          <span className="mt-0.5 text-[9px] font-bold leading-none">
+                            {special.shortLabel}
+                          </span>
+                        </button>
+                      );
+                    }
+                    return (
+                      <button
+                        key={`recent-${emoji}`}
+                        type="button"
+                        onClick={() => triggerReaction(emoji)}
+                        aria-label={`React with recent ${emoji}`}
+                        className={`flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
+                          lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
+                        }`}
+                      >
+                        {emoji}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}

@@ -171,7 +171,7 @@ const chatDeleteSchema = z.object({
 });
 
 const reactionSchema = z.object({
-  emoji: z.string().min(1).max(16),
+  emoji: z.string().min(1).max(32),
 });
 
 const durationReportSchema = z.object({

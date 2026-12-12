@@ -24,6 +24,7 @@ import {
   mergeOlderChatMessages,
 } from './shared/chatActions';
 import { applyNicknameUpdate, resolveDisplayName } from './shared/nicknames';
+import { getSpecialReaction } from './shared/validation';
 import {
   NicknameContext,
   type NicknameModalTab,
@@ -523,10 +524,11 @@ export default function App() {
         comboCount: nextCount >= 2 ? nextCount : undefined,
       };
       setReactions((prev) => [...prev.slice(-15), enriched]);
+      const holdMs = getSpecialReaction(event.emoji) ? 3850 : 2650;
       const timerId = window.setTimeout(() => {
         reactionTimersRef.current.delete(timerId);
         setReactions((prev) => prev.filter((r) => r.id !== event.id));
-      }, 2650);
+      }, holdMs);
       reactionTimersRef.current.add(timerId);
     };
 

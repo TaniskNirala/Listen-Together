@@ -33,119 +33,110 @@ export function validateUsername(raw: string): UsernameValidationResult {
   };
 }
 
-export const QUICK_REACTION_EMOJIS = ['🔥', '❤️', '😂', '👏', '🎵', '😭', '😮'] as const;
+export const QUICK_REACTION_EMOJIS = ['🔥', '❤️', '😂', '👏', '🎵', '😭'] as const;
+
+export interface SpecialReactionDefinition {
+  id: 'love_you' | 'us';
+  token: '❤️ I Love You' | '🫶 Us';
+  label: string;
+  shortLabel: string;
+  emoji: string;
+  accentEmoji: string;
+  subtitle: string;
+}
+
+export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
+  {
+    id: 'love_you',
+    token: '❤️ I Love You',
+    label: 'I Love You',
+    shortLabel: 'ILY',
+    emoji: '❤️',
+    accentEmoji: '💘',
+    subtitle: 'Glowing love',
+  },
+  {
+    id: 'us',
+    token: '🫶 Us',
+    label: 'Us',
+    shortLabel: 'Us',
+    emoji: '🫶',
+    accentEmoji: '♾️',
+    subtitle: 'Just the two of us',
+  },
+] as const;
 
 export const REACTION_GROUPS = [
   {
     id: 'hype',
     label: 'Hype',
-    emojis: ['🔥', '🎉', '🚀', '⚡', '💯', '🙌', '🤩', '🥳', '💥', '👑', '🫡', '🤌'],
+    emojis: [
+      '🔥', '🎉', '🚀', '⚡', '💯', '🙌',
+      '🤩', '🥳', '💥', '👑', '🫡', '🤌',
+      '🏆', '🥇', '🧨', '🪄', '📢', '😤',
+    ],
   },
   {
     id: 'vibe',
     label: 'Vibe',
-    emojis: ['🎵', '🎶', '🎧', '💃', '🕺', '✨', '🌙', '👏', '🎸', '🥁', '🪩', '🫶'],
+    emojis: [
+      '🎵', '🎶', '🎧', '💃', '🕺', '✨',
+      '🌙', '👏', '🎸', '🥁', '🪩', '🎹',
+      '🎤', '🎷', '🌊', '🌌', '🕯️', '🌈',
+    ],
   },
   {
     id: 'laugh',
     label: 'Laugh & Shock',
-    emojis: ['😂', '🤣', '😭', '💀', '🤯', '😱', '😮', '😳', '🫣', '👀', '🤭', '🤨'],
+    emojis: [
+      '😂', '🤣', '😭', '💀', '🤯', '😱',
+      '😮', '😳', '🫣', '👀', '🤭', '🤨',
+      '😜', '🤪', '😝', '🙃', '🤠', '😵‍💫',
+    ],
   },
   {
     id: 'feels',
-    label: 'Feels',
-    emojis: ['❤️', '🩷', '🧡', '💜', '❤️‍🔥', '😍', '🥹', '🥰', '😘', '🥺', '💔', '🫂'],
+    label: 'Love & Feels',
+    emojis: [
+      '❤️', '🩷', '🧡', '💜', '💙', '🩵',
+      '🤍', '❤️‍🔥', '💖', '💘', '💝', '😍',
+      '🥹', '🥰', '😘', '🥺', '💔', '🫂',
+    ],
+  },
+  {
+    id: 'cute',
+    label: 'Mood & Cute',
+    emojis: [
+      '😊', '😌', '🤗', '🫶', '🤝', '🌸',
+      '🌹', '🦋', '🐣', '🧸', '🍓', '☁️',
+      '🫧', '🫠', '😴', '🤔', '🙄', '😈',
+    ],
   },
   {
     id: 'cinema',
-    label: 'Cinema & Mood',
-    emojis: ['🍿', '🎬', '😎', '🫠', '😈', '🥶', '🥵', '🤡', '😴', '🤔', '🙄', '😤'],
-  },
-  {
-    id: 'cheers',
-    label: 'Cheers',
-    emojis: ['👍', '👎', '✌️', '🤞', '🤙', '🥂', '☕', '🍕', '🌟', '💎', '💫', '🏆'],
+    label: 'Cinema & Chill',
+    emojis: [
+      '🍿', '🎬', '📽️', '🎟️', '😎', '🥶',
+      '🥵', '🤡', '👍', '👎', '✌️', '🤞',
+      '🤙', '🥂', '☕', '🍕', '🌟', '💎',
+    ],
   },
 ] as const;
 
 export const REACTION_EMOJIS = [
-  '🔥',
-  '🎉',
-  '🚀',
-  '⚡',
-  '💯',
-  '🙌',
-  '🤩',
-  '🥳',
-  '💥',
-  '👑',
-  '🫡',
-  '🤌',
-  '🎵',
-  '🎶',
-  '🎧',
-  '💃',
-  '🕺',
-  '✨',
-  '🌙',
-  '👏',
-  '🎸',
-  '🥁',
-  '🪩',
-  '🫶',
-  '😂',
-  '🤣',
-  '😭',
-  '💀',
-  '🤯',
-  '😱',
-  '😮',
-  '😳',
-  '🫣',
-  '👀',
-  '🤭',
-  '🤨',
-  '❤️',
-  '🩷',
-  '🧡',
-  '💜',
-  '❤️‍🔥',
-  '😍',
-  '🥹',
-  '🥰',
-  '😘',
-  '🥺',
-  '💔',
-  '🫂',
-  '🍿',
-  '🎬',
-  '😎',
-  '🫠',
-  '😈',
-  '🥶',
-  '🥵',
-  '🤡',
-  '😴',
-  '🤔',
-  '🙄',
-  '😤',
-  '👍',
-  '👎',
-  '✌️',
-  '🤞',
-  '🤙',
-  '🥂',
-  '☕',
-  '🍕',
-  '🌟',
-  '💎',
-  '💫',
-  '🏆',
+  ...REACTION_GROUPS.flatMap((group) => [...group.emojis]),
+  ...SPECIAL_REACTIONS.map((special) => special.token),
 ] as const;
 
-export type ReactionEmoji = (typeof REACTION_EMOJIS)[number];
+export type ReactionEmoji =
+  | (typeof REACTION_GROUPS)[number]['emojis'][number]
+  | SpecialReactionDefinition['token'];
 
 const ALLOWED_REACTION_SET = new Set<string>(REACTION_EMOJIS);
+
+const SPECIAL_REACTION_BY_TOKEN = new Map<string, SpecialReactionDefinition>(
+  SPECIAL_REACTIONS.map((special) => [special.token, special])
+);
 
 const REACTION_ALIAS_MAP: Record<string, ReactionEmoji> = {
   '❤': '❤️',
@@ -158,15 +149,30 @@ const REACTION_ALIAS_MAP: Record<string, ReactionEmoji> = {
   '✌️': '✌️',
   '☕️': '☕',
   '☠️': '💀',
+  '☁': '☁️',
+  '📽': '📽️',
+  '🎟': '🎟️',
+  '🕯': '🕯️',
+  'i love you': '❤️ I Love You',
+  'ily': '❤️ I Love You',
+  '❤ i love you': '❤️ I Love You',
+  '❤️ i love you': '❤️ I Love You',
+  'us': '🫶 Us',
+  '🫶 us': '🫶 Us',
 };
 
+export function getSpecialReaction(raw: string): SpecialReactionDefinition | null {
+  return SPECIAL_REACTION_BY_TOKEN.get(raw) ?? null;
+}
+
 /**
- * Normalizes variation selectors (e.g., plain ❤ -> ❤️) and validates against the allowed emoji set.
+ * Normalizes variation selectors (e.g., plain ❤ -> ❤️) and validates against the allowed reaction set.
  */
 export function normalizeReactionEmoji(raw: string): ReactionEmoji | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const canonical = REACTION_ALIAS_MAP[trimmed] || trimmed;
+  const canonical =
+    REACTION_ALIAS_MAP[trimmed] || REACTION_ALIAS_MAP[trimmed.toLowerCase()] || trimmed;
   return ALLOWED_REACTION_SET.has(canonical) ? (canonical as ReactionEmoji) : null;
 }
 

@@ -82,6 +82,38 @@
   animation: reaction-float 2.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes reaction-float-special {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.7);
+  }
+  12% {
+    opacity: 1;
+    transform: translate3d(calc(var(--reaction-sway, 0px) * 0.45), -24px, 0) scale(1.14);
+  }
+  26% {
+    opacity: 1;
+    transform: translate3d(var(--reaction-sway, 0px), -54px, 0) scale(1.03);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(calc(var(--reaction-sway, 0px) * -0.35), -92px, 0) scale(1.08);
+  }
+  80% {
+    opacity: 0.95;
+    transform: translate3d(calc(var(--reaction-sway, 0px) * 0.2), -142px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--reaction-sway, 0px) * 0.35), -190px, 0) scale(0.92);
+  }
+}
+
+.animate-reaction-float-special {
+  will-change: transform, opacity;
+  animation: reaction-float-special 3.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 .reaction-sway-left {
   --reaction-sway: -14px;
 }
@@ -114,7 +146,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-reaction-float {
+  .animate-reaction-float,
+  .animate-reaction-float-special {
     animation: reaction-fade 1.8s ease-out forwards;
   }
 

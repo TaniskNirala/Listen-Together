@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildReplySnippet,
+  getSpecialReaction,
   normalizeReactionEmoji,
   REACTION_EMOJIS,
   REACTION_GROUPS,
+  SPECIAL_REACTIONS,
   validateUsername,
 } from './validation';
 
@@ -26,21 +28,39 @@ test('validateUsername rejects short, overly long, or invalid-character username
   assert.equal(validateUsername('<script>').ok, false);
 });
 
-test('normalizeReactionEmoji accepts all expanded emojis, canonicalizes aliases, and rejects unsupported inputs', () => {
-  assert.equal(REACTION_EMOJIS.length >= 70, true);
-  const groupEmojis = REACTION_GROUPS.flatMap((g) => [...g.emojis]);
-  assert.deepEqual(groupEmojis, [...REACTION_EMOJIS]);
+test('normalizeReactionEmoji accepts 100+ unique emojis, special I Love You & Us reactions, and aliases', () => {
+  assert.equal(REACTION_EMOJIS.length >= 105, true);
+  assert.equal(new Set(REACTION_EMOJIS).size, REACTION_EMOJIS.length);
+
+  const expected = [
+    ...REACTION_GROUPS.flatMap((g) => [...g.emojis]),
+    ...SPECIAL_REACTIONS.map((s) => s.token),
+  ];
+  assert.deepEqual([...REACTION_EMOJIS], expected);
+
   for (const emoji of REACTION_EMOJIS) {
     assert.equal(normalizeReactionEmoji(emoji), emoji);
   }
+
   assert.equal(normalizeReactionEmoji('❤'), '❤️');
   assert.equal(normalizeReactionEmoji('❤‍🔥'), '❤️‍🔥');
   assert.equal(normalizeReactionEmoji('✌'), '✌️');
   assert.equal(normalizeReactionEmoji('⚡️'), '⚡');
   assert.equal(normalizeReactionEmoji(' 🎧 '), '🎧');
-  assert.equal(normalizeReactionEmoji('🍿'), '🍿');
-  assert.equal(normalizeReactionEmoji('💀'), '💀');
-  assert.equal(normalizeReactionEmoji('🚀'), '🚀');
+  assert.equal(normalizeReactionEmoji('🧸'), '🧸');
+  assert.equal(normalizeReactionEmoji('🫧'), '🫧');
+  assert.equal(normalizeReactionEmoji('💖'), '💖');
+
+  assert.equal(normalizeReactionEmoji('❤️ I Love You'), '❤️ I Love You');
+  assert.equal(normalizeReactionEmoji('i love you'), '❤️ I Love You');
+  assert.equal(normalizeReactionEmoji('ILY'), '❤️ I Love You');
+  assert.equal(normalizeReactionEmoji('🫶 Us'), '🫶 Us');
+  assert.equal(normalizeReactionEmoji('us'), '🫶 Us');
+
+  assert.equal(getSpecialReaction('❤️ I Love You')?.id, 'love_you');
+  assert.equal(getSpecialReaction('🫶 Us')?.id, 'us');
+  assert.equal(getSpecialReaction('🔥'), null);
+
   assert.equal(normalizeReactionEmoji('💩'), null);
   assert.equal(normalizeReactionEmoji(''), null);
 });

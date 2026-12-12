@@ -4,6 +4,7 @@ import {
   buildReplySnippet,
   normalizeReactionEmoji,
   REACTION_EMOJIS,
+  REACTION_GROUPS,
   validateUsername,
 } from './validation';
 
@@ -26,12 +27,19 @@ test('validateUsername rejects short, overly long, or invalid-character username
 });
 
 test('normalizeReactionEmoji accepts all expanded emojis, canonicalizes aliases, and rejects unsupported inputs', () => {
+  assert.equal(REACTION_EMOJIS.length >= 70, true);
+  const groupEmojis = REACTION_GROUPS.flatMap((g) => [...g.emojis]);
+  assert.deepEqual(groupEmojis, [...REACTION_EMOJIS]);
   for (const emoji of REACTION_EMOJIS) {
     assert.equal(normalizeReactionEmoji(emoji), emoji);
   }
   assert.equal(normalizeReactionEmoji('❤'), '❤️');
+  assert.equal(normalizeReactionEmoji('❤‍🔥'), '❤️‍🔥');
+  assert.equal(normalizeReactionEmoji('✌'), '✌️');
   assert.equal(normalizeReactionEmoji('⚡️'), '⚡');
   assert.equal(normalizeReactionEmoji(' 🎧 '), '🎧');
+  assert.equal(normalizeReactionEmoji('🍿'), '🍿');
+  assert.equal(normalizeReactionEmoji('💀'), '💀');
   assert.equal(normalizeReactionEmoji('🚀'), '🚀');
   assert.equal(normalizeReactionEmoji('💩'), null);
   assert.equal(normalizeReactionEmoji(''), null);

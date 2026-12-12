@@ -198,6 +198,7 @@ interface YouTubeSyncPlayerProps {
   roomName?: string;
   playback: RoomPlaybackState;
   viewMode: PlayerViewMode;
+  theaterMode?: boolean;
   displayPosSec: number;
   canSeek: boolean;
   volume: number;
@@ -224,6 +225,7 @@ export function YouTubeSyncPlayer({
   roomName,
   playback,
   viewMode,
+  theaterMode = false,
   displayPosSec,
   canSeek,
   volume,
@@ -2706,10 +2708,12 @@ export function YouTubeSyncPlayer({
         data-active-engine={activeEngine}
         className={`relative w-full overflow-hidden rounded-xl bg-[#0B0E14] ${
           viewMode === 'video'
-            ? 'aspect-video'
+            ? theaterMode
+              ? 'aspect-video max-h-[78dvh]'
+              : 'aspect-video'
             : viewMode === 'lyrics'
-            ? 'h-[320px] sm:h-[368px]'
-            : 'h-[236px] sm:h-[268px]'
+            ? 'h-[340px] sm:h-[420px]'
+            : 'h-[240px] sm:h-[290px]'
         }`}
       >
       {/* First-party native HTML5 <audio> for uninterrupted mobile background & screen-off playback */}
@@ -3081,7 +3085,7 @@ export function YouTubeSyncPlayer({
             )}
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {prebuffering ? (
               <button
                 type="button"

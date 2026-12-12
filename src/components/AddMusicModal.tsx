@@ -64,6 +64,8 @@ interface TelegramVideoItem {
   status: 'available' | 'downloading' | 'converting' | 'ready' | 'error';
   progressPercent: number;
   speedBytesPerSec: number;
+  activeLanes?: number;
+  activeSessions?: number;
   uploadedMediaId?: string;
   error?: string;
 }
@@ -1547,8 +1549,14 @@ export function AddMusicModal({
                             <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 tabular-nums dark:text-slate-300">
                               <span>
                                 {item.status === 'converting'
-                                  ? 'Fast-remuxing MKV → MP4 (audio to AAC)...'
-                                  : 'Pulling from Telegram (turbo 6x)...'}
+                                  ? 'Fast-remuxing MKV → MP4 (video copy · fast AAC)...'
+                                  : item.activeLanes && item.activeLanes > 1
+                                    ? `Pulling from Telegram (${item.activeLanes} lanes${
+                                        item.activeSessions && item.activeSessions > 1
+                                          ? ` · ${item.activeSessions} sessions`
+                                          : ''
+                                      })...`
+                                    : 'Pulling from Telegram (turbo multi-session)...'}
                               </span>
                               <span>
                                 {item.progressPercent}%

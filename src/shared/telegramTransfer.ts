@@ -1,32 +1,54 @@
 /**
- * Pure planning & telemetry helpers for multi-connection parallel Telegram MTProto downloads.
- * Keeps chunk alignment (4 KB / 512 KB MTProto rules), worker scaling, and rolling throughput
- * math deterministic and unit-testable.
+ * Pure planning & telemetry helpers for multi-session, multi-connection parallel Telegram MTProto downloads.
+ * Keeps chunk alignment (1 MB / 512 KB MTProto rules), multi-auth-key worker scaling, LIMIT_INVALID fallback,
+ * and rolling throughput math deterministic and unit-testable.
  */
 
-export const TELEGRAM_MTPROTO_CHUNK_BYTES = 512 * 1024; // 512 KB max universally supported by Telegram upload.getFile
+export const TELEGRAM_MTPROTO_CHUNK_BYTES = 1024 * 1024; // 1 MB max supported by modern MTProto upload.getFile
+export const TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES = 512 * 1024; // 512 KB universal fallback if DC returns LIMIT_INVALID
+export const TELEGRAM_DEFAULT_WORKER_SESSIONS = 4; // 4 independent MTProto auth_keys bypass ~2 MB/s per-auth-key DC throttling
+export const TELEGRAM_SOCKETS_PER_SESSION = 2; // 2 TCP sockets per auth_key (8 sockets across 4 independent auth_keys)
 export const TELEGRAM_MAX_PARALLEL_SENDERS = 10;
-export const TELEGRAM_PIPELINE_PER_SENDER = 3; // 10 senders x 3 pipelined requests = 30 concurrent 512 KB chunks (15 MB in flight)
+export const TELEGRAM_PIPELINE_PER_SENDER = 3; // 4 sessions x 2 sockets x 3 pipelined 1 MB chunks = 24 concurrent lanes
 
 export interface TelegramChunkPlan {
   chunkSize: number;
   totalChunks: number;
+  sessionCount: number;
+  socketsPerSession: number;
   senderCount: number;
   workersPerSender: number;
   totalWorkers: number;
 }
 
 /**
- * Computes optimal MTProto parallel sender and pipelined worker counts for a given file size.
- * Small files use fewer connections to avoid connection-setup overhead; large movies (>=24 MB)
- * open the full 10-connection / 30-worker turbo pipeline.
+ * Computes optimal MTProto multi-session auth-key, socket, and pipelined worker counts for a given file size.
+ * Small files use a single session to avoid connection overhead; movies (>=24 MB) open multiple independent
+ * bot auth-key sessions so Telegram's per-auth-key rate cap doesn't bottleneck throughput at ~2 MB/s.
  */
 export function computeTelegramChunkPlan(
   fileSizeBytes: number,
-  options: { maxSenders?: number; pipelinePerSender?: number; chunkSize?: number } = {}
+  options: {
+    maxSessions?: number;
+    socketsPerSession?: number;
+    maxSenders?: number;
+    pipelinePerSender?: number;
+    chunkSize?: number;
+  } = {}
 ): TelegramChunkPlan {
   const chunkSize = options.chunkSize ?? TELEGRAM_MTPROTO_CHUNK_BYTES;
-  const maxSenders = Math.max(1, Math.min(16, options.maxSenders ?? TELEGRAM_MAX_PARALLEL_SENDERS));
+  const maxSessions = Math.max(
+    1,
+    Math.min(8, options.maxSessions ?? TELEGRAM_DEFAULT_WORKER_SESSIONS)
+  );
+  const socketsPerSession = Math.max(
+    1,
+    Math.min(4, options.socketsPerSession ?? TELEGRAM_SOCKETS_PER_SESSION)
+  );
+  const maxSenders = Math.max(
+    1,
+    Math.min(16, options.maxSenders ?? TELEGRAM_MAX_PARALLEL_SENDERS)
+  );
   const pipelinePerSender = Math.max(
     1,
     Math.min(6, options.pipelinePerSender ?? TELEGRAM_PIPELINE_PER_SENDER)
@@ -36,6 +58,8 @@ export function computeTelegramChunkPlan(
     return {
       chunkSize,
       totalChunks: 0,
+      sessionCount: 1,
+      socketsPerSession: 1,
       senderCount: 1,
       workersPerSender: 1,
       totalWorkers: 1,
@@ -44,27 +68,66 @@ export function computeTelegramChunkPlan(
 
   const totalChunks = Math.ceil(fileSizeBytes / chunkSize);
 
-  let senderCount = 1;
-  if (totalChunks >= 48) {
-    senderCount = maxSenders; // >= 24 MB: full multi-DC-socket turbo pool (default 10 senders)
-  } else if (totalChunks >= 20) {
-    senderCount = Math.min(maxSenders, 6);
-  } else if (totalChunks >= 8) {
-    senderCount = Math.min(maxSenders, 4);
+  let sessionCount = 1;
+  let desiredSockets = 1;
+  if (fileSizeBytes >= 24 * 1024 * 1024) {
+    sessionCount = maxSessions;
+    desiredSockets = Math.min(maxSenders, sessionCount * socketsPerSession);
+  } else if (fileSizeBytes >= 10 * 1024 * 1024) {
+    sessionCount = Math.min(maxSessions, 3);
+    desiredSockets = Math.min(maxSenders, sessionCount * socketsPerSession);
+  } else if (fileSizeBytes >= 4 * 1024 * 1024) {
+    sessionCount = Math.min(maxSessions, 2);
+    desiredSockets = Math.min(maxSenders, 4);
   } else if (totalChunks >= 3) {
-    senderCount = Math.min(maxSenders, 2);
+    sessionCount = 1;
+    desiredSockets = Math.min(maxSenders, 2);
   }
 
   const workersPerSender = totalChunks <= 2 ? 1 : pipelinePerSender;
-  const totalWorkers = Math.min(totalChunks, senderCount * workersPerSender);
+  const totalWorkers = Math.min(totalChunks, desiredSockets * workersPerSender);
+  const senderCount = Math.min(desiredSockets, totalWorkers);
+  const finalSessionCount = Math.min(sessionCount, senderCount);
+  const finalSocketsPerSession = Math.max(1, Math.ceil(senderCount / finalSessionCount));
 
   return {
     chunkSize,
     totalChunks,
-    senderCount: Math.min(senderCount, totalWorkers),
+    sessionCount: finalSessionCount,
+    socketsPerSession: finalSocketsPerSession,
+    senderCount,
     workersPerSender,
     totalWorkers,
   };
+}
+
+/**
+ * Detects Telegram MTProto LIMIT_INVALID / OFFSET_INVALID errors when probing 1 MB chunks,
+ * signaling an immediate lossless step-down to 512 KB chunks.
+ */
+export function isTelegramChunkLimitError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /LIMIT_INVALID|OFFSET_INVALID/i.test(msg);
+}
+
+/**
+ * Parses comma-separated optional extra bot tokens (deduplicated, preserving primary token first).
+ */
+export function buildTelegramBotTokenList(primaryToken: string, extraTokensCsv = ''): string[] {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  const add = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    tokens.push(trimmed);
+  };
+  add(primaryToken);
+  for (const part of extraTokensCsv.split(/[\s,;]+/)) {
+    add(part);
+  }
+  return tokens;
 }
 
 export interface SpeedSample {

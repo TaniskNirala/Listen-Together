@@ -128,7 +128,24 @@ function getOrStartCompatSession(params: {
   if (params.sourceExtension.toLowerCase() === 'mp4') {
     args.push('-c:a', 'copy');
   } else {
-    args.push('-c:a', 'aac', '-ac', '2', '-b:a', '128k');
+    args.push(
+      '-c:a',
+      'aac',
+      '-aac_coder',
+      'fast',
+      '-aac_is',
+      '0',
+      '-aac_pns',
+      '0',
+      '-aac_tns',
+      '0',
+      '-aac_ms',
+      '0',
+      '-ac',
+      '2',
+      '-b:a',
+      '128k'
+    );
   }
 
   args.push(

@@ -1,6 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SmilePlus, X } from 'lucide-react';
-import { QUICK_REACTION_EMOJIS, REACTION_GROUPS } from '../shared/validation';
+import {
+  QUICK_REACTION_EMOJIS,
+  REACTION_EMOJIS,
+  REACTION_GROUPS,
+  normalizeReactionEmoji,
+} from '../shared/validation';
+
+const RECENT_REACTIONS_STORAGE_KEY = 'pulseroom-recent-reactions';
+const MAX_RECENT_REACTIONS = 6;
 
 interface ReactionPickerProps {
   onSendReaction: (emoji: string) => void;
@@ -14,7 +22,22 @@ export function ReactionPicker({
   compact = false,
 }: ReactionPickerProps) {
   const [open, setOpen] = useState(false);
+  const [activeGroupId, setActiveGroupId] = useState<string>('all');
   const [lastPopped, setLastPopped] = useState<string | null>(null);
+  const [recentEmojis, setRecentEmojis] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(RECENT_REACTIONS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .map((item) => (typeof item === 'string' ? normalizeReactionEmoji(item) : null))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .slice(0, MAX_RECENT_REACTIONS);
+    } catch {
+      return [];
+    }
+  });
   const rootRef = useRef<HTMLDivElement | null>(null);
   const popTimerRef = useRef<number | null>(null);
 
@@ -49,14 +72,33 @@ export function ReactionPicker({
   const triggerReaction = (emoji: string) => {
     onSendReaction(emoji);
     setLastPopped(emoji);
+    setRecentEmojis((prev) => {
+      const next = [emoji, ...prev.filter((e) => e !== emoji)].slice(0, MAX_RECENT_REACTIONS);
+      try {
+        window.localStorage.setItem(RECENT_REACTIONS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
     if (popTimerRef.current) window.clearTimeout(popTimerRef.current);
     popTimerRef.current = window.setTimeout(() => setLastPopped(null), 220);
   };
 
-  const buttonSize = compact ? 'h-8 w-8 text-base' : 'h-8 w-8 text-base';
+  const visibleGroups = useMemo(() => {
+    if (activeGroupId === 'all') return REACTION_GROUPS;
+    return REACTION_GROUPS.filter((g) => g.id === activeGroupId);
+  }, [activeGroupId]);
+
+  const buttonSize = compact ? 'h-7 w-7 text-[15px] sm:h-8 sm:w-8 sm:text-base' : 'h-8 w-8 text-base';
 
   return (
-    <div ref={rootRef} className="relative flex items-center gap-0.5 sm:gap-1" role="group" aria-label="Quick reactions">
+    <div
+      ref={rootRef}
+      className="relative flex flex-wrap items-center gap-0.5 sm:gap-1"
+      role="group"
+      aria-label="Quick reactions"
+    >
       {QUICK_REACTION_EMOJIS.map((emoji) => (
         <button
           key={emoji}
@@ -73,10 +115,11 @@ export function ReactionPicker({
 
       <button
         type="button"
+        data-testid="more-reactions-btn"
         onClick={() => setOpen((prev) => !prev)}
         aria-label={open ? 'Close more reactions' : 'More reactions'}
         aria-expanded={open}
-        title="More reactions"
+        title={`More reactions (${REACTION_EMOJIS.length})`}
         className={`flex ${buttonSize} items-center justify-center rounded-lg transition-colors ${
           open
             ? 'bg-orange-500/15 text-orange-600 dark:text-orange-400'
@@ -90,14 +133,20 @@ export function ReactionPicker({
         <div
           role="dialog"
           aria-label="All reactions"
-          className={`absolute bottom-full z-40 mb-2 w-64 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-[#2A3347] dark:bg-[#131822] ${
+          data-testid="reactions-popover"
+          className={`absolute bottom-full z-40 mb-2 w-[328px] max-w-[calc(100vw-3rem)] rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-[#2A3347] dark:bg-[#131822] ${
             align === 'right' ? 'right-0' : 'left-0'
           }`}
         >
           <div className="mb-2 flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Reactions
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Reactions
+              </span>
+              <span className="font-mono text-[10px] font-medium text-slate-400 tabular-nums dark:text-slate-500">
+                {REACTION_EMOJIS.length}
+              </span>
+            </div>
             <button
               type="button"
               onClick={() => setOpen(false)}
@@ -108,8 +157,68 @@ export function ReactionPicker({
             </button>
           </div>
 
-          <div className="space-y-2.5">
+          {/* Category filter bar */}
+          <div
+            role="tablist"
+            aria-label="Reaction categories"
+            className="mb-2.5 flex flex-wrap items-center gap-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeGroupId === 'all'}
+              onClick={() => setActiveGroupId('all')}
+              className={`shrink-0 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                activeGroupId === 'all'
+                  ? 'bg-orange-600 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-[#1A202E] dark:text-slate-300 dark:hover:bg-[#232B3D]'
+              }`}
+            >
+              All
+            </button>
             {REACTION_GROUPS.map((group) => (
+              <button
+                key={group.id}
+                type="button"
+                role="tab"
+                aria-selected={activeGroupId === group.id}
+                onClick={() => setActiveGroupId(group.id)}
+                className={`shrink-0 rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                  activeGroupId === group.id
+                    ? 'bg-orange-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-[#1A202E] dark:text-slate-300 dark:hover:bg-[#232B3D]'
+                }`}
+              >
+                {group.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="max-h-64 space-y-2.5 overflow-y-auto pr-1">
+            {activeGroupId === 'all' && recentEmojis.length > 0 && (
+              <div>
+                <p className="mb-1 text-[10px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  Recent
+                </p>
+                <div className="grid grid-cols-6 gap-1">
+                  {recentEmojis.map((emoji) => (
+                    <button
+                      key={`recent-${emoji}`}
+                      type="button"
+                      onClick={() => triggerReaction(emoji)}
+                      aria-label={`React with recent ${emoji}`}
+                      className={`flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
+                        lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {visibleGroups.map((group) => (
               <div key={group.id}>
                 <p className="mb-1 text-[10px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
                   {group.label}
@@ -121,7 +230,7 @@ export function ReactionPicker({
                       type="button"
                       onClick={() => triggerReaction(emoji)}
                       aria-label={`React with ${emoji}`}
-                      className={`flex h-9 w-9 items-center justify-center rounded-lg text-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
+                      className={`flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
                         lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
                       }`}
                     >

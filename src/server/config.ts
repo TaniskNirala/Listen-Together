@@ -65,7 +65,12 @@ export const config = {
   telegramApiId: parsePositiveInt(process.env.TELEGRAM_API_ID, 0),
   telegramApiHash: (process.env.TELEGRAM_API_HASH || '').trim(),
   telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
+  telegramExtraBotTokens: (process.env.TELEGRAM_EXTRA_BOT_TOKENS || '').trim(),
   telegramChannelId: (process.env.TELEGRAM_CHANNEL_ID || '').trim(),
+  telegramWorkerSessions: Math.max(
+    1,
+    Math.min(8, parsePositiveInt(process.env.TELEGRAM_WORKER_SESSIONS, 4))
+  ),
   telegramParallelSenders: Math.min(16, parsePositiveInt(process.env.TELEGRAM_PARALLEL_SENDERS, 10)),
   telegramPipelineDepth: Math.min(6, parsePositiveInt(process.env.TELEGRAM_PIPELINE_DEPTH, 3)),
   externalCacheConcurrency: Math.max(

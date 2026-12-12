@@ -6,7 +6,9 @@ import {
   Heart,
   ListMusic,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Pause,
   Play,
   Plus,
@@ -71,7 +73,9 @@ const DESKTOP_REACTION_LANES = [
   'right-16 reaction-sway-right',
   'right-28 reaction-sway-mid',
   'right-40 reaction-sway-left',
-  'right-52 reaction-sway-right',
+  'right-56 reaction-sway-right',
+  'right-72 reaction-sway-mid',
+  'right-88 reaction-sway-left',
 ] as const;
 
 const MOBILE_REACTION_LANES = [
@@ -230,6 +234,13 @@ export function RoomView({
   }>({ activeLabel: null, fallbackNote: null });
   const [muted, setMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [theaterMode, setTheaterMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('pulseroom-theater-mode') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Smooth local seek bar display derived from server clock
   const [displayPos, setDisplayPos] = useState(0);
@@ -280,6 +291,14 @@ export function RoomView({
       // ignore
     }
   }, [quality]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('pulseroom-theater-mode', theaterMode ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [theaterMode]);
 
   // Track responsive breakpoint so we know accurately whether Chat is visible on screen
   useEffect(() => {
@@ -381,6 +400,12 @@ export function RoomView({
         return;
       }
 
+      if ((e.key === 't' || e.key === 'T') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setTheaterMode((prev) => !prev);
+        return;
+      }
+
       if (!canControl) return;
 
       if (e.code === 'Space') {
@@ -435,9 +460,9 @@ export function RoomView({
   const effectiveSeekVal = draggingSeek !== null ? draggingSeek : displayPos;
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-4 sm:px-6 lg:pb-8 lg:pt-6">
+    <main className="mx-auto max-w-[1680px] px-2.5 pb-20 pt-3 sm:px-5 lg:pb-6 lg:pt-5">
       {/* Room Header Strip */}
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
@@ -489,15 +514,21 @@ export function RoomView({
         </div>
       </div>
 
-      {/* Main 2-Column Studio Grid on Desktop, Tabbed Views on Mobile */}
-      <div className="grid gap-6 lg:grid-cols-12 lg:items-stretch">
-        {/* Left: Now Playing Stage & Controls */}
+      {/* Main 2-Column Studio Grid on Desktop (or Cinema Theater Stack), Tabbed Views on Mobile */}
+      <div
+        className={`grid gap-4 lg:gap-5 ${
+          theaterMode
+            ? 'lg:grid-cols-1'
+            : 'lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_400px] lg:items-stretch'
+        }`}
+      >
+        {/* Left / Main: Now Playing Stage & Controls */}
         <section
           aria-label="Now playing"
-          className={`min-w-0 lg:col-span-7 ${mobileTab === 'player' ? 'block' : 'hidden lg:block'}`}
+          className={`min-w-0 ${mobileTab === 'player' ? 'block' : 'hidden lg:block'}`}
         >
-          <div className="h-full rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-[#242C3D] dark:bg-[#131822]">
-            {/* Player Display Mode Toolbar (Audio / Video / Lyrics) */}
+          <div className="h-full rounded-2xl border border-slate-200 bg-white p-2.5 sm:p-4 dark:border-[#242C3D] dark:bg-[#131822]">
+            {/* Player Display Mode Toolbar (Audio / Video / Lyrics + Theater Expand) */}
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                 <span className="truncate font-medium text-slate-700 dark:text-slate-200">
@@ -517,71 +548,93 @@ export function RoomView({
                 </span>
               </div>
 
-              <div
-                role="group"
-                aria-label="Player display mode"
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-slate-200/80 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#0B0E14]"
-              >
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
-                  data-testid="player-mode-audio"
-                  aria-pressed={playerViewMode === 'audio'}
-                  onClick={() => setPlayerViewMode('audio')}
-                  title="Play audio without showing video (V)"
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
-                    playerViewMode === 'audio'
-                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  data-testid="toggle-theater-view-btn"
+                  aria-pressed={theaterMode}
+                  onClick={() => setTheaterMode((prev) => !prev)}
+                  title={theaterMode ? 'Return to split view (T)' : 'Expand video viewing area (T)'}
+                  className={`hidden h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-xs font-semibold transition-colors lg:inline-flex ${
+                    theaterMode
+                      ? 'border-orange-500/40 bg-orange-500/15 text-orange-600 hover:bg-orange-500/20 dark:text-orange-400'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:border-[#242C3D] dark:bg-[#0B0E14] dark:text-slate-300 dark:hover:bg-[#1A202E] dark:hover:text-slate-100'
                   }`}
                 >
-                  <Headphones
-                    className={`h-3.5 w-3.5 ${
-                      playerViewMode === 'audio' ? 'text-orange-600 dark:text-orange-400' : ''
-                    }`}
-                    aria-hidden="true"
-                  />
-                  Audio
+                  {theaterMode ? (
+                    <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{theaterMode ? 'Split view' : 'Expand'}</span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="player-mode-video"
-                  aria-pressed={playerViewMode === 'video'}
-                  onClick={() => setPlayerViewMode('video')}
-                  title="Show YouTube video (V)"
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
-                    playerViewMode === 'video'
-                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                  }`}
+
+                <div
+                  role="group"
+                  aria-label="Player display mode"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-slate-200/80 bg-slate-100 p-1 dark:border-[#242C3D] dark:bg-[#0B0E14]"
                 >
-                  <Video
-                    className={`h-3.5 w-3.5 ${
-                      playerViewMode === 'video' ? 'text-orange-600 dark:text-orange-400' : ''
+                  <button
+                    type="button"
+                    data-testid="player-mode-audio"
+                    aria-pressed={playerViewMode === 'audio'}
+                    onClick={() => setPlayerViewMode('audio')}
+                    title="Play audio without showing video (V)"
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
+                      playerViewMode === 'audio'
+                        ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
-                    aria-hidden="true"
-                  />
-                  Video
-                </button>
-                <button
-                  type="button"
-                  data-testid="player-mode-lyrics"
-                  aria-pressed={playerViewMode === 'lyrics'}
-                  onClick={() => setPlayerViewMode('lyrics')}
-                  title="Show song lyrics and tag verses in chat (L)"
-                  className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
-                    playerViewMode === 'lyrics'
-                      ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                  }`}
-                >
-                  <AlignLeft
-                    className={`h-3.5 w-3.5 ${
-                      playerViewMode === 'lyrics' ? 'text-orange-600 dark:text-orange-400' : ''
+                  >
+                    <Headphones
+                      className={`h-3.5 w-3.5 ${
+                        playerViewMode === 'audio' ? 'text-orange-600 dark:text-orange-400' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    Audio
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="player-mode-video"
+                    aria-pressed={playerViewMode === 'video'}
+                    onClick={() => setPlayerViewMode('video')}
+                    title="Show YouTube video (V)"
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
+                      playerViewMode === 'video'
+                        ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
-                    aria-hidden="true"
-                  />
-                  Lyrics
-                </button>
+                  >
+                    <Video
+                      className={`h-3.5 w-3.5 ${
+                        playerViewMode === 'video' ? 'text-orange-600 dark:text-orange-400' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    Video
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="player-mode-lyrics"
+                    aria-pressed={playerViewMode === 'lyrics'}
+                    onClick={() => setPlayerViewMode('lyrics')}
+                    title="Show song lyrics and tag verses in chat (L)"
+                    className={`inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-semibold transition-colors sm:h-8 sm:px-3 ${
+                      playerViewMode === 'lyrics'
+                        ? 'bg-white text-slate-900 shadow-sm ring-1 ring-slate-200/70 dark:bg-[#232C3F] dark:text-white dark:ring-white/10'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <AlignLeft
+                      className={`h-3.5 w-3.5 ${
+                        playerViewMode === 'lyrics' ? 'text-orange-600 dark:text-orange-400' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    Lyrics
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -591,6 +644,7 @@ export function RoomView({
                 roomName={room.name}
                 playback={room.playback}
                 viewMode={playerViewMode}
+                theaterMode={theaterMode}
                 displayPosSec={effectiveSeekVal}
                 canSeek={canControl}
                 volume={volume}
@@ -1018,26 +1072,33 @@ export function RoomView({
 
               <p className="hidden text-[11px] text-slate-400 lg:block dark:text-slate-500">
                 {canControl
-                  ? 'Space: play/pause · N: skip · V: video · L: lyrics'
-                  : 'V: video · L: lyrics'}
+                  ? 'Space: play/pause · N: skip · V: video · L: lyrics · T: expand'
+                  : 'V: video · L: lyrics · T: expand'}
               </p>
             </div>
           </div>
         </section>
 
-        {/* Right: Tabbed Queue / Chat / Listeners Panel */}
+        {/* Right / Bottom: Tabbed Queue / Chat / Listeners Panel */}
         <aside
           aria-label="Room queue, chat, and listeners"
-          className={`min-w-0 flex h-[calc(100dvh-16.5rem)] min-h-[380px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white lg:col-span-5 lg:h-full lg:max-h-[680px] dark:border-[#242C3D] dark:bg-[#131822] ${
-            mobileTab !== 'player' ? 'flex' : 'hidden lg:flex'
-          }`}
+          className={`min-w-0 h-[calc(100dvh-16.5rem)] min-h-[380px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-[#242C3D] dark:bg-[#131822] ${
+            theaterMode
+              ? 'lg:h-[520px]'
+              : 'lg:relative lg:h-auto lg:min-h-[560px]'
+          } ${mobileTab !== 'player' ? 'flex' : 'hidden lg:flex'}`}
         >
-          {/* Desktop Panel Tabs */}
           <div
-            role="tablist"
-            aria-label="Room sidebar sections"
-            className="hidden grid-cols-3 border-b border-slate-200 p-1.5 lg:grid dark:border-[#1E2636]"
+            className={`flex min-h-0 flex-1 flex-col ${
+              theaterMode ? '' : 'lg:absolute lg:inset-0'
+            }`}
           >
+            {/* Desktop Panel Tabs */}
+            <div
+              role="tablist"
+              aria-label="Room sidebar sections"
+              className="hidden grid-cols-3 border-b border-slate-200 p-1.5 lg:grid dark:border-[#1E2636]"
+            >
             <button
               type="button"
               role="tab"
@@ -1164,6 +1225,7 @@ export function RoomView({
                 onKickMember={onKickMember}
               />
             )}
+            </div>
           </div>
         </aside>
       </div>

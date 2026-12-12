@@ -35,7 +35,11 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur-md dark:border-[#1E2636] dark:bg-[#0B0E14]/90">
-      <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-1.5 px-2 sm:gap-8 sm:px-6">
+      <div
+        className={`mx-auto flex h-14 items-center justify-between gap-1.5 px-2.5 sm:gap-8 sm:px-5 ${
+          activeView === 'room' ? 'max-w-[1680px]' : 'max-w-7xl'
+        }`}
+      >
         {/* Zone 1: Single-line brand wordmark */}
         <button
           type="button"

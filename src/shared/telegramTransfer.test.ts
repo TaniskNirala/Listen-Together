@@ -1,60 +1,94 @@
-import assert from 'node:assert/strict';
 import test from 'node:test';
+import assert from 'node:assert/strict';
 import {
+  buildTelegramBotTokenList,
   computeRollingDownloadSpeed,
   computeTelegramChunkPlan,
+  isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
+  TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
 } from './telegramTransfer';
 
-test('computeTelegramChunkPlan scales senders and pipelined workers cleanly by file size', () => {
-  // Tiny 400 KB clip: 1 chunk, 1 sender, 1 worker
+test('computeTelegramChunkPlan scales independent auth sessions, sockets, and 1 MB chunks cleanly by file size', () => {
+  // Small file (<1 MB) -> single session, single worker
   const tiny = computeTelegramChunkPlan(400 * 1024);
   assert.equal(tiny.totalChunks, 1);
+  assert.equal(tiny.sessionCount, 1);
   assert.equal(tiny.senderCount, 1);
   assert.equal(tiny.totalWorkers, 1);
 
-  // Medium 6 MB clip: 12 chunks, 4 senders x 3 pipeline -> capped at 12 chunks
+  // Medium clip (6 MB) -> 2 sessions, 4 sockets, 6 chunks -> 6 workers capped by chunk count
   const medium = computeTelegramChunkPlan(6 * 1024 * 1024);
-  assert.equal(medium.totalChunks, 12);
+  assert.equal(medium.chunkSize, TELEGRAM_MTPROTO_CHUNK_BYTES);
+  assert.equal(medium.totalChunks, 6);
+  assert.equal(medium.sessionCount, 2);
   assert.equal(medium.senderCount, 4);
-  assert.equal(medium.workersPerSender, 3);
-  assert.equal(medium.totalWorkers, 12);
+  assert.equal(medium.totalWorkers, 6);
 
-  // Large 421 MB movie (like Panchayat S05E05 MKV): full 10 senders x 3 pipeline = 30 workers
+  // Full movie (421 MB) -> 4 independent auth sessions x 2 sockets x 3 pipelined = 24 concurrent 1 MB lanes
   const movieBytes = 421 * 1024 * 1024;
   const movie = computeTelegramChunkPlan(movieBytes);
   assert.equal(movie.chunkSize, TELEGRAM_MTPROTO_CHUNK_BYTES);
-  assert.equal(movie.totalChunks, Math.ceil(movieBytes / TELEGRAM_MTPROTO_CHUNK_BYTES));
-  assert.equal(movie.senderCount, 10);
+  assert.equal(movie.totalChunks, 421);
+  assert.equal(movie.sessionCount, 4);
+  assert.equal(movie.socketsPerSession, 2);
+  assert.equal(movie.senderCount, 8);
   assert.equal(movie.workersPerSender, 3);
-  assert.equal(movie.totalWorkers, 30);
+  assert.equal(movie.totalWorkers, 24);
 
-  // Custom env overrides clamp safely up to 16 senders x 6 pipeline
-  const boosted = computeTelegramChunkPlan(movieBytes, { maxSenders: 20, pipelinePerSender: 8 });
+  // Fallback to 512 KB chunks preserves multi-session parallelism
+  const fallback512 = computeTelegramChunkPlan(movieBytes, {
+    chunkSize: TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
+  });
+  assert.equal(fallback512.chunkSize, 512 * 1024);
+  assert.equal(fallback512.totalChunks, 842);
+  assert.equal(fallback512.sessionCount, 4);
+  assert.equal(fallback512.totalWorkers, 24);
+
+  // Custom env bounds clamp safely
+  const boosted = computeTelegramChunkPlan(movieBytes, {
+    maxSessions: 12,
+    socketsPerSession: 4,
+    maxSenders: 20,
+    pipelinePerSender: 8,
+  });
+  assert.equal(boosted.sessionCount, 8);
   assert.equal(boosted.senderCount, 16);
   assert.equal(boosted.workersPerSender, 6);
   assert.equal(boosted.totalWorkers, 96);
 });
 
+test('isTelegramChunkLimitError and buildTelegramBotTokenList handle fallback and multi-bot configs safely', () => {
+  assert.equal(isTelegramChunkLimitError(new Error('400: LIMIT_INVALID (caused by upload.GetFile)')), true);
+  assert.equal(isTelegramChunkLimitError(new Error('OFFSET_INVALID')), true);
+  assert.equal(isTelegramChunkLimitError(new Error('FLOOD_WAIT_5')), false);
+  assert.equal(isTelegramChunkLimitError(null), false);
+
+  assert.deepEqual(
+    buildTelegramBotTokenList('111:AAA', '222:BBB, 111:AAA ; 333:CCC  '),
+    ['111:AAA', '222:BBB', '333:CCC']
+  );
+  assert.deepEqual(buildTelegramBotTokenList('111:AAA', ''), ['111:AAA']);
+});
+
 test('computeRollingDownloadSpeed measures sliding-window throughput and ignores stale samples', () => {
   const now = 20_000;
   const samples = [
-    { ts: 10_000, bytes: 512 * 1024 }, // stale (> 4s old), must be ignored
-    { ts: 17_000, bytes: 4 * 1024 * 1024 },
-    { ts: 18_500, bytes: 4 * 1024 * 1024 },
-    { ts: 19_500, bytes: 4 * 1024 * 1024 },
+    { ts: 10_000, bytes: 10_000_000 }, // stale (outside 4s window)
+    { ts: 17_000, bytes: 2_000_000 },
+    { ts: 18_500, bytes: 2_000_000 },
+    { ts: 19_500, bytes: 2_000_000 },
   ];
-
-  // 12 MB over 3 seconds (17_000 -> 20_000) = 4 MB/s
-  const speed = computeRollingDownloadSpeed(samples, now, 4_000);
-  assert.equal(speed, 4 * 1024 * 1024);
+  // 6 MB over (20_000 - 17_000) = 3s -> 2,000,000 B/s
+  assert.equal(computeRollingDownloadSpeed(samples, now, 4_000), 2_000_000);
   assert.equal(computeRollingDownloadSpeed([], now), 0);
 });
 
 test('parseTelegramFloodWaitSec detects GramJS FloodWaitError objects and message strings', () => {
-  assert.equal(parseTelegramFloodWaitSec({ seconds: 7 }), 7);
-  assert.equal(parseTelegramFloodWaitSec(new Error('420: FLOOD_WAIT_12')), 12);
-  assert.equal(parseTelegramFloodWaitSec(new Error('A wait of 5 seconds is required')), 5);
-  assert.equal(parseTelegramFloodWaitSec(new Error('TIMEOUT')), null);
+  assert.equal(parseTelegramFloodWaitSec({ seconds: 4 }), 4);
+  assert.equal(parseTelegramFloodWaitSec(new Error('FLOOD_WAIT_12')), 12);
+  assert.equal(parseTelegramFloodWaitSec(new Error('A wait of 7 seconds is required')), 7);
+  assert.equal(parseTelegramFloodWaitSec(new Error('CONNECTION_RESET')), null);
+  assert.equal(parseTelegramFloodWaitSec(null), null);
 });

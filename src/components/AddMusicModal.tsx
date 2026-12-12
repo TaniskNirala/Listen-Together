@@ -1548,7 +1548,7 @@ export function AddMusicModal({
                               <span>
                                 {item.status === 'converting'
                                   ? 'Converting MKV/HEVC to browser MP4...'
-                                  : 'Pulling from Telegram CDN...'}
+                                  : 'Pulling from Telegram (turbo 6x)...'}
                               </span>
                               <span>
                                 {item.progressPercent}%

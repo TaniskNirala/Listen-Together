@@ -7,6 +7,8 @@ export const DIRECT_MEDIA_ID_REGEX = /^dm_[a-f0-9]{12}$/;
 export const UPLOADED_MEDIA_ID_PREFIX = 'up_';
 export const UPLOADED_MEDIA_ID_REGEX = /^up_[a-f0-9]{12}$/;
 export const UPLOADED_MEDIA_URL_REGEX = /^\/api\/media\/up_[a-f0-9]{12}$/;
+export const UPLOADED_MEDIA_H264_COMPAT_URL_REGEX =
+  /^\/api\/media\/up_[a-f0-9]{12}\/h264(?:\?start=\d{1,5})?$/;
 export const LOCAL_FILE_MEDIA_ID_PREFIX = 'lf_';
 export const LOCAL_FILE_MEDIA_ID_REGEX = /^lf_[a-f0-9]{12}$/;
 export const LOCAL_FILE_MEDIA_URL_REGEX = /^local-file:\/\/lf_[a-f0-9]{12}$/;
@@ -34,6 +36,10 @@ export function isUploadedMediaId(id: string | null | undefined): boolean {
 
 export function isUploadedMediaUrl(raw: string | null | undefined): boolean {
   return Boolean(raw && UPLOADED_MEDIA_URL_REGEX.test(raw.trim()));
+}
+
+export function isUploadedMediaCompatUrl(raw: string | null | undefined): boolean {
+  return Boolean(raw && UPLOADED_MEDIA_H264_COMPAT_URL_REGEX.test(raw.trim()));
 }
 
 export function isLocalFileMediaId(id: string | null | undefined): boolean {
@@ -140,6 +146,7 @@ export function isSafeDirectMediaUrl(raw: string | null | undefined): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return false;
   if (isUploadedMediaUrl(trimmed)) return true;
+  if (isUploadedMediaCompatUrl(trimmed)) return true;
   if (isLocalFileMediaUrl(trimmed)) return true;
   if (trimmed.startsWith('/api/media/external/stream?')) {
     try {

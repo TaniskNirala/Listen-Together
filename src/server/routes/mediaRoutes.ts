@@ -24,6 +24,7 @@ import {
   needsBrowserTranscode,
   probeLocalFileWithFfprobe,
 } from '../mediaRemux';
+import { streamH264CompatibilityVideo } from '../h264CompatStream';
 import { telegramChannelService } from '../telegramChannelService';
 import { isAllowedExternalProxyUrl } from '../../shared/externalMediaProxy';
 import { isUploadedMediaId, LOCAL_FILE_MEDIA_ID_PREFIX } from '../../shared/directMedia';
@@ -856,6 +857,59 @@ async function handleStreamMedia(req: AuthedRequest, res: Response, headOnly: bo
   stream.on('close', () => res.off('close', cleanup));
   stream.pipe(res);
 }
+
+async function handleStreamH264Compat(
+  req: AuthedRequest,
+  res: Response,
+  headOnly: boolean
+): Promise<void> {
+  const mediaId = req.params.mediaId;
+  if (!isUploadedMediaId(mediaId)) {
+    res.status(400).json({ error: 'Invalid media ID.' });
+    return;
+  }
+
+  const record = await getUploadedMediaById(mediaId);
+  if (!record) {
+    res.status(404).json({ error: 'Uploaded video not found.' });
+    return;
+  }
+
+  const room = await roomManager.getOrLoadRoom(record.roomCode);
+  if (room && room.hasPassword) {
+    const member = room.members.get(req.user!.id);
+    const isHostOrAdmin = req.user!.role === 'admin' || req.user!.id === room.hostUserId;
+    if (!isHostOrAdmin && (!member || member.kicked)) {
+      res.status(403).json({ error: 'Join this password-protected room to play its videos.' });
+      return;
+    }
+  }
+
+  const filePath = resolveConfinedMediaPath(record.id, record.extension);
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Video file is no longer cached on the server.' });
+    return;
+  }
+
+  const rawStart = typeof req.query.start === 'string' ? Number(req.query.start) : 0;
+  await streamH264CompatibilityVideo({
+    mediaId: record.id,
+    sourcePath: filePath,
+    sourceExtension: record.extension,
+    rawStartSec: Number.isFinite(rawStart) && rawStart > 0 ? rawStart : 0,
+    req,
+    res,
+    headOnly,
+  });
+}
+
+router.head('/:mediaId/h264', streamRateLimiter, (req: AuthedRequest, res) => {
+  void handleStreamH264Compat(req, res, true);
+});
+
+router.get('/:mediaId/h264', streamRateLimiter, (req: AuthedRequest, res) => {
+  void handleStreamH264Compat(req, res, false);
+});
 
 router.head('/:mediaId', streamRateLimiter, (req: AuthedRequest, res) => {
   void handleStreamMedia(req, res, true);

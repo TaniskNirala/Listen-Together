@@ -175,6 +175,10 @@ export async function deleteUploadedMedia(mediaId: string): Promise<boolean> {
   if (filePath) {
     await fs.promises.unlink(filePath).catch(() => {});
   }
+  const compatStaticPath = resolveConfinedMediaPath(existing.id, 'mp4', '.h264');
+  if (compatStaticPath) {
+    await fs.promises.unlink(compatStaticPath).catch(() => {});
+  }
   await db.query('DELETE FROM uploaded_media WHERE id = $1', [mediaId]);
   return true;
 }
@@ -202,6 +206,10 @@ export async function enforceUploadStorageQuota(protectedIds: Set<string>): Prom
       const filePath = resolveConfinedMediaPath(row.id, row.extension);
       if (filePath) {
         await fs.promises.unlink(filePath).catch(() => {});
+      }
+      const compatStaticPath = resolveConfinedMediaPath(row.id, 'mp4', '.h264');
+      if (compatStaticPath) {
+        await fs.promises.unlink(compatStaticPath).catch(() => {});
       }
       await db.query('DELETE FROM uploaded_media WHERE id = $1', [row.id]);
       totalBytes -= Number(row.size_bytes) || 0;

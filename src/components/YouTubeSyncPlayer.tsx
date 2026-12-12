@@ -10,6 +10,7 @@ import {
   Headphones,
   Loader2,
   Maximize2,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -58,6 +59,13 @@ import {
   isSafeDirectMediaUrl,
   isUploadedMediaId,
 } from '../shared/directMedia';
+import {
+  buildUploadedH264CompatUrl,
+  computeEffectiveMediaTime,
+  quantizeCompatStartSec,
+  shouldAutoSwitchToH264Compat,
+  shouldReloadCompatStreamForSeek,
+} from '../shared/h264Compat';
 import {
   buildDirectQualityVariantUrl,
   detectDirectUrlResolution,
@@ -328,6 +336,28 @@ export function YouTubeSyncPlayer({
   const attachLocalFileInputRef = useRef<HTMLInputElement | null>(null);
   const rebufferCushionActiveRef = useRef(false);
   const rebufferCushionStartedAtRef = useRef(0);
+  const [h264CompatState, setH264CompatState] = useState<{
+    trackId: string;
+    mediaId: string;
+    url: string;
+    offsetSec: number;
+    isStatic: boolean;
+    reason: 'auto' | 'manual';
+  } | null>(null);
+  const h264CompatRef = useRef<{
+    trackId: string;
+    mediaId: string;
+    url: string;
+    offsetSec: number;
+    isStatic: boolean;
+    reason: 'auto' | 'manual';
+  } | null>(null);
+  const compatReloadInFlightRef = useRef(false);
+  const lastCompatReloadAtRef = useRef(0);
+  const blackVideoCheckTimerRef = useRef<number | null>(null);
+  const activateH264CompatRef = useRef<
+    (targetStartSec: number, reason: 'auto' | 'manual') => Promise<void>
+  >(async () => {});
   const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
   );
@@ -388,6 +418,13 @@ export function YouTubeSyncPlayer({
     setDirectMediaError(null);
     setPrebufferError(null);
     setLocalMatchNote(null);
+    h264CompatRef.current = null;
+    setH264CompatState(null);
+    compatReloadInFlightRef.current = false;
+    if (blackVideoCheckTimerRef.current !== null) {
+      window.clearTimeout(blackVideoCheckTimerRef.current);
+      blackVideoCheckTimerRef.current = null;
+    }
     if (prebufferAbortRef.current) {
       prebufferAbortRef.current.abort();
       prebufferAbortRef.current = null;
@@ -398,6 +435,10 @@ export function YouTubeSyncPlayer({
 
   useEffect(() => {
     return () => {
+      if (blackVideoCheckTimerRef.current !== null) {
+        window.clearTimeout(blackVideoCheckTimerRef.current);
+        blackVideoCheckTimerRef.current = null;
+      }
       if (prebufferAbortRef.current) {
         prebufferAbortRef.current.abort();
         prebufferAbortRef.current = null;
@@ -454,6 +495,11 @@ export function YouTubeSyncPlayer({
     track: NonNullable<RoomPlaybackState['currentTrack']>,
     qualityPref: MediaQualityPreference
   ): string => {
+    const activeCompat = h264CompatRef.current;
+    if (activeCompat && activeCompat.trackId === track.id) {
+      return activeCompat.url;
+    }
+
     const localUrl = getLocalUploadedMediaUrl(track.youtubeId);
     if (localUrl) return localUrl;
 
@@ -474,6 +520,165 @@ export function YouTubeSyncPlayer({
       return buildExternalProxyStreamUrl(remoteUrl);
     }
     return remoteUrl;
+  };
+
+  const getActiveCompatForTrack = (trackId: string) => {
+    const compat = h264CompatRef.current;
+    return compat && compat.trackId === trackId ? compat : null;
+  };
+
+  const getDirectEffectiveTimeSec = (videoEl: HTMLVideoElement, trackId: string): number => {
+    const raw = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    const compat = getActiveCompatForTrack(trackId);
+    if (compat && !compat.isStatic) {
+      return computeEffectiveMediaTime(raw, compat.offsetSec);
+    }
+    return raw;
+  };
+
+  const getDirectBufferedEndRawSec = (videoEl: HTMLVideoElement): number => {
+    let maxEnd = 0;
+    try {
+      for (let i = 0; i < videoEl.buffered.length; i += 1) {
+        const end = videoEl.buffered.end(i);
+        if (Number.isFinite(end) && end > maxEnd) {
+          maxEnd = end;
+        }
+      }
+    } catch {
+      // ignore detached buffered ranges
+    }
+    return maxEnd;
+  };
+
+  const activateH264Compat = async (targetStartSec: number, reason: 'auto' | 'manual') => {
+    const videoEl = directVideoRef.current;
+    const current = playbackRef.current;
+    const track = current.currentTrack;
+    if (!videoEl || !track || !isUploadedMediaId(track.youtubeId)) return;
+    if (compatReloadInFlightRef.current) return;
+    if (
+      reason === 'auto' &&
+      h264CompatRef.current?.trackId === track.id &&
+      Date.now() - lastCompatReloadAtRef.current < 1500
+    ) {
+      return;
+    }
+
+    compatReloadInFlightRef.current = true;
+    try {
+      const safeTarget = Number.isFinite(targetStartSec) && targetStartSec > 0 ? targetStartSec : 0;
+      const bucket = quantizeCompatStartSec(safeTarget);
+      const candidateUrl = buildUploadedH264CompatUrl(track.youtubeId, bucket);
+
+      let isStatic = false;
+      let offsetSec = bucket;
+      let finalUrl = candidateUrl;
+
+      try {
+        const probeRes = await fetch(candidateUrl, {
+          method: 'HEAD',
+          credentials: 'include',
+        });
+        if (probeRes.ok) {
+          if (probeRes.headers.get('X-Compat-Static') === '1') {
+            isStatic = true;
+            offsetSec = 0;
+            finalUrl = buildUploadedH264CompatUrl(track.youtubeId, 0);
+          } else {
+            const headerStart = Number(probeRes.headers.get('X-Compat-Start-Sec'));
+            if (Number.isFinite(headerStart) && headerStart >= 0) {
+              offsetSec = headerStart;
+            }
+          }
+        }
+      } catch {
+        // Proceed with live stream bucket fallback if HEAD probe fails
+      }
+
+      // Abort if user switched tracks while HEAD probe was in flight
+      if (playbackRef.current.currentTrack?.id !== track.id) return;
+
+      const nextState = {
+        trackId: track.id,
+        mediaId: track.youtubeId,
+        url: finalUrl,
+        offsetSec,
+        isStatic,
+        reason,
+      };
+      h264CompatRef.current = nextState;
+      setH264CompatState(nextState);
+      setDirectMediaError(null);
+
+      const latestPlayback = playbackRef.current;
+      const latestTarget = computeExpectedPositionSec({
+        isPlaying: latestPlayback.isPlaying,
+        positionAtTimestamp: latestPlayback.positionAtTimestamp,
+        serverTimestamp: latestPlayback.serverTimestamp,
+        estimatedServerNowMs: callbacksRef.current.getEstimatedServerNowMs(),
+        durationSec: track.durationSec,
+        playbackRate: latestPlayback.playbackRate,
+      });
+
+      loadedDirectTrackIdRef.current = track.id;
+      loadedDirectUrlRef.current = finalUrl;
+      pendingDirectSeekRef.current = latestTarget;
+      lastDirectAutoSeekAtRef.current = Date.now();
+      lastCompatReloadAtRef.current = Date.now();
+
+      videoEl.playbackRate = sanitizePlaybackRate(latestPlayback.playbackRate ?? 1);
+      videoEl.volume = Math.min(1, Math.max(0, volumeRef.current / 100));
+      videoEl.muted = mutedRef.current;
+      videoEl.src = finalUrl;
+      videoEl.load();
+
+      if (latestPlayback.isPlaying && audioUnlockedRef.current) {
+        updateBuffering(true);
+        void videoEl.play().catch(() => {
+          // Will resume on canplay
+        });
+      }
+    } finally {
+      compatReloadInFlightRef.current = false;
+    }
+  };
+  activateH264CompatRef.current = activateH264Compat;
+
+  const seekDirectVideoToAbsolute = (
+    videoEl: HTMLVideoElement,
+    trackId: string,
+    targetAbsSec: number
+  ) => {
+    const compat = getActiveCompatForTrack(trackId);
+    if (compat && !compat.isStatic) {
+      const needsReload = shouldReloadCompatStreamForSeek({
+        targetSec: targetAbsSec,
+        compatOffsetSec: compat.offsetSec,
+        bufferedEndRawSec: getDirectBufferedEndRawSec(videoEl),
+        currentTimeRawSec: Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0,
+        isStaticFullFile: false,
+      });
+      if (needsReload) {
+        if (Date.now() - lastCompatReloadAtRef.current >= 1500) {
+          void activateH264CompatRef.current(targetAbsSec, compat.reason);
+        }
+        return;
+      }
+      const localTarget = Math.max(0, targetAbsSec - compat.offsetSec);
+      try {
+        videoEl.currentTime = localTarget;
+      } catch {
+        pendingDirectSeekRef.current = targetAbsSec;
+      }
+      return;
+    }
+
+    try {
+      videoEl.currentTime = targetAbsSec;
+    } catch {
+      pendingDirectSeekRef.current = targetAbsSec;
+    }
   };
 
   // Poll live 8-connection server cache status for active external direct links
@@ -1133,8 +1338,13 @@ export function YouTubeSyncPlayer({
         const targetSec = pendingDirectSeekRef.current;
         pendingDirectSeekRef.current = null;
         if (Number.isFinite(targetSec) && targetSec >= 0) {
-          const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.25), targetSec) : targetSec;
-          if (Math.abs(videoEl.currentTime - clamped) > 0.75) {
+          const compat = getActiveCompatForTrack(current.currentTrack.id);
+          const localTarget =
+            compat && !compat.isStatic ? Math.max(0, targetSec - compat.offsetSec) : targetSec;
+          const clamped = dur > 0 ? Math.min(Math.max(0, dur - 0.25), localTarget) : localTarget;
+          // On freshly opened live fMP4 streams starting within 1.5s of the requested bucket, skip seeking at 0
+          const skipTinyLiveSeek = Boolean(compat && !compat.isStatic && clamped < 1.5);
+          if (!skipTinyLiveSeek && Math.abs(videoEl.currentTime - clamped) > 0.75) {
             try {
               lastDirectAutoSeekAtRef.current = Date.now();
               videoEl.currentTime = clamped;
@@ -1150,6 +1360,31 @@ export function YouTubeSyncPlayer({
           // Will retry on next sync tick or user gesture
         });
       }
+    };
+
+    const maybeAutoSwitchToH264Compat = (): boolean => {
+      if (activeEngineRef.current !== 'direct') return false;
+      const current = playbackRef.current;
+      const track = current.currentTrack;
+      if (!track) return false;
+      const dur =
+        Number.isFinite(videoEl.duration) && videoEl.duration > 0
+          ? videoEl.duration
+          : track.durationSec || 0;
+      const shouldSwitch = shouldAutoSwitchToH264Compat({
+        isVideoTrack: track.mediaKind !== 'audio',
+        isUploadedMedia: isUploadedMediaId(track.youtubeId),
+        alreadyUsingCompat: h264CompatRef.current?.trackId === track.id,
+        readyState: videoEl.readyState,
+        durationSec: dur,
+        videoWidth: videoEl.videoWidth,
+        videoHeight: videoEl.videoHeight,
+      });
+      if (shouldSwitch) {
+        void activateH264CompatRef.current(computeServerExpectedSec(dur), 'auto');
+        return true;
+      }
+      return false;
     };
 
     const handleLoadedMetadata = () => {
@@ -1185,12 +1420,39 @@ export function YouTubeSyncPlayer({
           activeLabel,
           fallbackNote,
         });
+
+        // If browser decoded audio metadata for an uploaded video but reported 0x0 video dimensions
+        // (classic 10-bit HEVC/x265 blank black screen), schedule a short check and auto-switch to H.264.
+        if (
+          videoEl.videoWidth === 0 &&
+          current.currentTrack.mediaKind !== 'audio' &&
+          isUploadedMediaId(current.currentTrack.youtubeId) &&
+          h264CompatRef.current?.trackId !== current.currentTrack.id
+        ) {
+          if (blackVideoCheckTimerRef.current !== null) {
+            window.clearTimeout(blackVideoCheckTimerRef.current);
+          }
+          const trackIdAtCheck = current.currentTrack.id;
+          blackVideoCheckTimerRef.current = window.setTimeout(() => {
+            blackVideoCheckTimerRef.current = null;
+            if (playbackRef.current.currentTrack?.id === trackIdAtCheck) {
+              maybeAutoSwitchToH264Compat();
+            }
+          }, 600);
+        }
       }
       applyPendingSeekAndPlay();
     };
 
+    const handleLoadedData = () => {
+      if (activeEngineRef.current === 'direct') {
+        if (maybeAutoSwitchToH264Compat()) return;
+      }
+    };
+
     const handleCanPlay = () => {
       if (activeEngineRef.current === 'direct') {
+        if (maybeAutoSwitchToH264Compat()) return;
         updateBuffering(false, true);
         setDirectMediaError(null);
         applyPendingSeekAndPlay();
@@ -1205,6 +1467,7 @@ export function YouTubeSyncPlayer({
 
     const handlePlaying = () => {
       if (activeEngineRef.current === 'direct') {
+        if (maybeAutoSwitchToH264Compat()) return;
         clearDirectResumeTimer();
         directResumeAttemptsRef.current = 0;
         updateBuffering(false, true);
@@ -1310,6 +1573,16 @@ export function YouTubeSyncPlayer({
       rebufferCushionActiveRef.current = false;
       const currentTrackNow = playbackRef.current.currentTrack;
       if (!currentTrackNow || !loadedDirectTrackIdRef.current) return;
+      const compat = getActiveCompatForTrack(currentTrackNow.id);
+      if (compat && !compat.isStatic) {
+        const effective = getDirectEffectiveTimeSec(videoEl, currentTrackNow.id);
+        const knownDur = currentTrackNow.durationSec || 0;
+        if (knownDur > 0 && effective < knownDur - 8) {
+          // Live H.264 stream closed before movie end — resume cleanly instead of skipping track
+          void activateH264CompatRef.current(effective, compat.reason);
+          return;
+        }
+      }
       if (playbackRef.current.isPlaying) {
         callbacksRef.current.onTrackEnded(currentTrackNow.id);
       }
@@ -1321,6 +1594,16 @@ export function YouTubeSyncPlayer({
       rebufferCushionActiveRef.current = false;
       const current = playbackRef.current;
       const track = current.currentTrack;
+      if (track && h264CompatRef.current?.trackId === track.id) {
+        clearDirectResumeTimer();
+        updateBuffering(false, true);
+        setDirectMediaError(
+          'H.264 compatibility video stream interrupted. Click Fix black video again or reload the page.'
+        );
+        h264CompatRef.current = null;
+        setH264CompatState(null);
+        return;
+      }
       // If a local blob URL or user-requested quality variant URL failed, seamlessly fall back to proxied original URL
       if (
         track?.sourceUrl &&
@@ -1382,6 +1665,7 @@ export function YouTubeSyncPlayer({
     };
 
     videoEl.addEventListener('loadedmetadata', handleLoadedMetadata);
+    videoEl.addEventListener('loadeddata', handleLoadedData);
     videoEl.addEventListener('canplay', handleCanPlay);
     videoEl.addEventListener('canplaythrough', handleCanPlayThrough);
     videoEl.addEventListener('playing', handlePlaying);
@@ -1396,6 +1680,7 @@ export function YouTubeSyncPlayer({
       videoEl.removeEventListener('progress', handleProgress);
       clearDirectResumeTimer();
       videoEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      videoEl.removeEventListener('loadeddata', handleLoadedData);
       videoEl.removeEventListener('canplay', handleCanPlay);
       videoEl.removeEventListener('canplaythrough', handleCanPlayThrough);
       videoEl.removeEventListener('playing', handlePlaying);
@@ -1629,7 +1914,7 @@ export function YouTubeSyncPlayer({
         return;
       }
 
-      const actual = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+      const actual = getDirectEffectiveTimeSec(videoEl, track.id);
       const nowMs = Date.now();
       const decision = serverStateChanged
         ? evaluateDriftCorrection(actual, expectedSec, currentPlayback.isPlaying, baseRate)
@@ -1649,12 +1934,8 @@ export function YouTubeSyncPlayer({
         if (decision.action === 'seek') {
           videoEl.playbackRate = baseRate;
           if (videoEl.readyState >= 1) {
-            try {
-              lastDirectAutoSeekAtRef.current = nowMs;
-              videoEl.currentTime = decision.targetPositionSec;
-            } catch {
-              pendingDirectSeekRef.current = decision.targetPositionSec;
-            }
+            lastDirectAutoSeekAtRef.current = nowMs;
+            seekDirectVideoToAbsolute(videoEl, track.id, decision.targetPositionSec);
           } else {
             pendingDirectSeekRef.current = decision.targetPositionSec;
           }
@@ -1669,11 +1950,7 @@ export function YouTubeSyncPlayer({
       } else {
         videoEl.playbackRate = baseRate;
         if (Math.abs(expectedSec - actual) > 0.35 && videoEl.readyState >= 1 && !videoEl.seeking) {
-          try {
-            videoEl.currentTime = expectedSec;
-          } catch {
-            // ignore
-          }
+          seekDirectVideoToAbsolute(videoEl, track.id, expectedSec);
         }
         if (!videoEl.paused) {
           videoEl.pause();
@@ -1915,7 +2192,7 @@ export function YouTubeSyncPlayer({
           durationSec: dur,
           playbackRate: baseRate,
         });
-        const actual = videoEl.currentTime;
+        const actual = getDirectEffectiveTimeSec(videoEl, current.currentTrack.id);
         const decision = decideSmoothSyncAction({
           actualPositionSec: actual,
           expectedPositionSec: expected,
@@ -1931,11 +2208,7 @@ export function YouTubeSyncPlayer({
         if (!current.isPlaying) {
           if (!videoEl.paused) videoEl.pause();
           if (decision.action === 'seek') {
-            try {
-              videoEl.currentTime = decision.targetPositionSec;
-            } catch {
-              // ignore
-            }
+            seekDirectVideoToAbsolute(videoEl, current.currentTrack.id, decision.targetPositionSec);
           }
           return;
         }
@@ -1943,11 +2216,7 @@ export function YouTubeSyncPlayer({
         if (decision.action === 'seek') {
           lastDirectAutoSeekAtRef.current = nowMs;
           if (videoEl.playbackRate !== baseRate) videoEl.playbackRate = baseRate;
-          try {
-            videoEl.currentTime = decision.targetPositionSec;
-          } catch {
-            // ignore
-          }
+          seekDirectVideoToAbsolute(videoEl, current.currentTrack.id, decision.targetPositionSec);
         } else if (decision.action === 'gentle') {
           if (videoEl.playbackRate !== decision.playbackRate) {
             videoEl.playbackRate = decision.playbackRate;
@@ -2152,13 +2421,12 @@ export function YouTubeSyncPlayer({
         lastDirectAutoSeekAtRef.current = Date.now();
         videoEl.src = targetUrl;
         videoEl.load();
-      } else if (videoEl.readyState >= 1 && Math.abs(videoEl.currentTime - expected) > 1.0) {
-        try {
-          lastDirectAutoSeekAtRef.current = Date.now();
-          videoEl.currentTime = expected;
-        } catch {
-          pendingDirectSeekRef.current = expected;
-        }
+      } else if (
+        videoEl.readyState >= 1 &&
+        Math.abs(getDirectEffectiveTimeSec(videoEl, current.currentTrack.id) - expected) > 1.0
+      ) {
+        lastDirectAutoSeekAtRef.current = Date.now();
+        seekDirectVideoToAbsolute(videoEl, current.currentTrack.id, expected);
       }
       if (current.isPlaying) {
         updateBuffering(true);
@@ -2692,7 +2960,18 @@ export function YouTubeSyncPlayer({
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-[#242C3D] dark:bg-[#0D111A]"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            {localMediaEntry ? (
+            {h264CompatState?.trackId === currentTrack.id ? (
+              <span
+                data-testid="h264-compat-badge"
+                className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  H.264 compatibility video active
+                  {h264CompatState.isStatic ? ' · cached' : ' · live'}
+                </span>
+              </span>
+            ) : localMediaEntry ? (
               <span
                 data-testid="zero-buffer-active-badge"
                 className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
@@ -2776,18 +3055,35 @@ export function YouTubeSyncPlayer({
               </button>
             ) : (
               <>
-                {!localMediaEntry && !isLocalSyncTrack && (
-                  <button
-                    type="button"
-                    data-testid="prebuffer-media-btn"
-                    onClick={() => void handleStartPrebuffer()}
-                    title="Download the full movie into browser memory so it plays with 0% buffering"
-                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
-                  >
-                    <HardDriveDownload className="h-3 w-3" aria-hidden="true" />
-                    Pre-buffer (0% buffer)
-                  </button>
-                )}
+                {isUploadedTrack &&
+                  currentTrack.mediaKind !== 'audio' &&
+                  h264CompatState?.trackId !== currentTrack.id && (
+                    <button
+                      type="button"
+                      data-testid="fix-black-video-btn"
+                      onClick={() => void activateH264CompatRef.current(computeServerExpectedSec(), 'manual')}
+                      title="Switch to universal 8-bit H.264 video if this browser shows a black screen on HEVC/10-bit video"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 text-[11px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                    >
+                      <Wrench className="h-3 w-3" aria-hidden="true" />
+                      Fix black video
+                    </button>
+                  )}
+
+                {!localMediaEntry &&
+                  !isLocalSyncTrack &&
+                  h264CompatState?.trackId !== currentTrack.id && (
+                    <button
+                      type="button"
+                      data-testid="prebuffer-media-btn"
+                      onClick={() => void handleStartPrebuffer()}
+                      title="Download the full movie into browser memory so it plays with 0% buffering"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
+                    >
+                      <HardDriveDownload className="h-3 w-3" aria-hidden="true" />
+                      Pre-buffer (0% buffer)
+                    </button>
+                  )}
 
                 <button
                   type="button"

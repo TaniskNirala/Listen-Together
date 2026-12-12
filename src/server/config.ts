@@ -66,6 +66,12 @@ export const config = {
   telegramApiHash: (process.env.TELEGRAM_API_HASH || '').trim(),
   telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
   telegramChannelId: (process.env.TELEGRAM_CHANNEL_ID || '').trim(),
+  telegramParallelSenders: Math.min(16, parsePositiveInt(process.env.TELEGRAM_PARALLEL_SENDERS, 10)),
+  telegramPipelineDepth: Math.min(6, parsePositiveInt(process.env.TELEGRAM_PIPELINE_DEPTH, 3)),
+  externalCacheConcurrency: Math.max(
+    4,
+    Math.min(24, parsePositiveInt(process.env.EXTERNAL_CACHE_CONCURRENCY, 16))
+  ),
   chatPageSize: parsePositiveInt(process.env.CHAT_PAGE_SIZE, 100),
   maxHistoryItems: 50,
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 14, // 14 days

@@ -10,9 +10,9 @@ import type { Response } from 'express';
 import { config } from './config';
 import { logger } from './logger';
 import {
+  computeAdaptiveConcurrencyStepDown,
   computeContiguousBytesFromStart,
   EXTERNAL_CACHE_CHUNK_BYTES,
-  EXTERNAL_CACHE_DEFAULT_CONCURRENCY,
   isAllowedExternalProxyUrl,
   isPrivateOrReservedIp,
   pickNextChunkIndex,
@@ -64,6 +64,8 @@ interface CacheEntry {
   initPromise: Promise<void> | null;
   workersRunning: boolean;
   activeWorkers: number;
+  maxEffectiveConcurrency: number;
+  lastRateLimitStepDownAt: number;
   agents: Array<http.Agent | https.Agent>;
   events: EventEmitter;
   lastTouchedAt: number;
@@ -456,7 +458,7 @@ function ensureWorkersRunning(entry: CacheEntry): void {
   entry.workersRunning = true;
   entry.state = 'caching';
   const concurrency = Math.min(
-    EXTERNAL_CACHE_DEFAULT_CONCURRENCY,
+    entry.maxEffectiveConcurrency,
     Math.max(1, entry.totalChunks - entry.completed.size)
   );
 
@@ -471,6 +473,9 @@ function ensureWorkersRunning(entry: CacheEntry): void {
     entry.activeWorkers += 1;
     try {
       while (!entry.aborted) {
+        if (workerIdx >= entry.maxEffectiveConcurrency) {
+          break;
+        }
         if (Date.now() - entry.lastTouchedAt > IDLE_WORKER_PAUSE_MS) {
           break;
         }
@@ -504,6 +509,23 @@ function ensureWorkersRunning(entry: CacheEntry): void {
             break;
           } catch (err) {
             lastErr = err;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            // If upstream host enforces a lower per-IP connection cap (HTTP 429 / 503),
+            // gracefully step down active lane count instead of failing the video stream.
+            if (/HTTP (?:429|503)\b/.test(errMsg)) {
+              const nowMs = Date.now();
+              if (nowMs - entry.lastRateLimitStepDownAt > 2_000) {
+                const nextLimit = computeAdaptiveConcurrencyStepDown(entry.maxEffectiveConcurrency);
+                if (nextLimit < entry.maxEffectiveConcurrency) {
+                  entry.maxEffectiveConcurrency = nextLimit;
+                  entry.lastRateLimitStepDownAt = nowMs;
+                  logger.info('external_media_cache_adaptive_stepdown', {
+                    url: entry.originalUrl,
+                    newConcurrency: nextLimit,
+                  });
+                }
+              }
+            }
             // Recreate this worker's socket on error to clear stalled TCP connections
             try {
               entry.agents[workerIdx]?.destroy();
@@ -512,7 +534,8 @@ function ensureWorkersRunning(entry: CacheEntry): void {
               // ignore
             }
             if (attempt < CHUNK_MAX_RETRIES - 1) {
-              await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+              const baseDelay = /HTTP (?:429|503)\b/.test(errMsg) ? 650 : 350;
+              await new Promise((r) => setTimeout(r, baseDelay * (attempt + 1)));
             }
           }
         }
@@ -582,6 +605,8 @@ async function getOrCreateCacheEntry(rawUrl: string): Promise<CacheEntry> {
     initPromise: null,
     workersRunning: false,
     activeWorkers: 0,
+    maxEffectiveConcurrency: config.externalCacheConcurrency,
+    lastRateLimitStepDownAt: 0,
     agents: [],
     events: new EventEmitter(),
     lastTouchedAt: Date.now(),

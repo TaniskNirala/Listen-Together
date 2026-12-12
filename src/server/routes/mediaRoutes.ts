@@ -900,6 +900,7 @@ async function handleStreamH264Compat(
     req,
     res,
     headOnly,
+    downloadName: record.title || record.originalFilename,
   });
 }
 

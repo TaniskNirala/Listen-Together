@@ -14,20 +14,27 @@ test('computeTelegramChunkPlan scales senders and pipelined workers cleanly by f
   assert.equal(tiny.senderCount, 1);
   assert.equal(tiny.totalWorkers, 1);
 
-  // Medium 6 MB clip: 12 chunks, 3 senders, 6 workers
+  // Medium 6 MB clip: 12 chunks, 4 senders x 3 pipeline -> capped at 12 chunks
   const medium = computeTelegramChunkPlan(6 * 1024 * 1024);
   assert.equal(medium.totalChunks, 12);
-  assert.equal(medium.senderCount, 3);
-  assert.equal(medium.totalWorkers, 6);
+  assert.equal(medium.senderCount, 4);
+  assert.equal(medium.workersPerSender, 3);
+  assert.equal(medium.totalWorkers, 12);
 
-  // Large 421 MB movie (like Panchayat S05E05 MKV): full 6 senders x 2 pipeline = 12 workers
+  // Large 421 MB movie (like Panchayat S05E05 MKV): full 10 senders x 3 pipeline = 30 workers
   const movieBytes = 421 * 1024 * 1024;
   const movie = computeTelegramChunkPlan(movieBytes);
   assert.equal(movie.chunkSize, TELEGRAM_MTPROTO_CHUNK_BYTES);
   assert.equal(movie.totalChunks, Math.ceil(movieBytes / TELEGRAM_MTPROTO_CHUNK_BYTES));
-  assert.equal(movie.senderCount, 6);
-  assert.equal(movie.workersPerSender, 2);
-  assert.equal(movie.totalWorkers, 12);
+  assert.equal(movie.senderCount, 10);
+  assert.equal(movie.workersPerSender, 3);
+  assert.equal(movie.totalWorkers, 30);
+
+  // Custom env overrides clamp safely up to 16 senders x 6 pipeline
+  const boosted = computeTelegramChunkPlan(movieBytes, { maxSenders: 20, pipelinePerSender: 8 });
+  assert.equal(boosted.senderCount, 16);
+  assert.equal(boosted.workersPerSender, 6);
+  assert.equal(boosted.totalWorkers, 96);
 });
 
 test('computeRollingDownloadSpeed measures sliding-window throughput and ignores stale samples', () => {

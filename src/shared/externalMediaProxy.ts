@@ -8,10 +8,16 @@ export const EXTERNAL_PROXY_WARM_PATH = '/api/media/external/warm';
 export const EXTERNAL_CACHE_CHUNK_BYTES = 512 * 1024;
 
 /** Default number of parallel HTTP/1.1 keep-alive workers fetching chunks into shared cache. */
-export const EXTERNAL_CACHE_DEFAULT_CONCURRENCY = 8;
+export const EXTERNAL_CACHE_DEFAULT_CONCURRENCY = 16;
+
+/** Upper bound for optional EXTERNAL_CACHE_CONCURRENCY override. */
+export const EXTERNAL_CACHE_MAX_CONCURRENCY = 24;
+
+/** Minimum lanes retained even if an upstream host returns HTTP 429/503 rate limits. */
+export const EXTERNAL_CACHE_MIN_CONCURRENCY = 4;
 
 /** Number of chunks ahead of an active playhead request prioritized above background fill. */
-export const EXTERNAL_CACHE_READAHEAD_CHUNKS = 24; // 12 MB ahead (~20-30s of 720p video)
+export const EXTERNAL_CACHE_READAHEAD_CHUNKS = 40; // 20 MB ahead (~35-50s of 720p video)
 
 /**
  * Checks whether an IPv4 or IPv6 address belongs to loopback, private LAN,
@@ -217,4 +223,14 @@ export function computeContiguousBytesFromStart(
     contiguousChunks++;
   }
   return Math.min(totalBytes, contiguousChunks * chunkBytes);
+}
+
+/**
+ * Gracefully scales down parallel HTTP lanes when an upstream host returns HTTP 429/503
+ * per-IP connection throttling, keeping at least EXTERNAL_CACHE_MIN_CONCURRENCY active.
+ */
+export function computeAdaptiveConcurrencyStepDown(currentLimit: number): number {
+  if (!Number.isFinite(currentLimit)) return EXTERNAL_CACHE_MIN_CONCURRENCY;
+  const reduced = Math.floor(currentLimit * 0.75);
+  return Math.max(EXTERNAL_CACHE_MIN_CONCURRENCY, Math.min(currentLimit - 1, reduced));
 }

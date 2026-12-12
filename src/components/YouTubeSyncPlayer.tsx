@@ -62,9 +62,9 @@ import {
 import {
   buildUploadedH264CompatUrl,
   computeEffectiveMediaTime,
+  decideLiveCompatSeekStrategy,
   quantizeCompatStartSec,
   shouldAutoSwitchToH264Compat,
-  shouldReloadCompatStreamForSeek,
 } from '../shared/h264Compat';
 import {
   buildDirectQualityVariantUrl,
@@ -495,13 +495,13 @@ export function YouTubeSyncPlayer({
     track: NonNullable<RoomPlaybackState['currentTrack']>,
     qualityPref: MediaQualityPreference
   ): string => {
+    const localUrl = getLocalUploadedMediaUrl(track.youtubeId);
+    if (localUrl) return localUrl;
+
     const activeCompat = h264CompatRef.current;
     if (activeCompat && activeCompat.trackId === track.id) {
       return activeCompat.url;
     }
-
-    const localUrl = getLocalUploadedMediaUrl(track.youtubeId);
-    if (localUrl) return localUrl;
 
     if (isLocalFileMediaId(track.youtubeId)) {
       return '';
@@ -599,6 +599,11 @@ export function YouTubeSyncPlayer({
       // Abort if user switched tracks while HEAD probe was in flight
       if (playbackRef.current.currentTrack?.id !== track.id) return;
 
+      // Evict any broken local HEVC blob so H.264 compat stream takes over cleanly
+      if (getLocalUploadedMediaUrl(track.youtubeId)) {
+        clearLocalUploadedMedia(track.youtubeId);
+      }
+
       const nextState = {
         trackId: track.id,
         mediaId: track.youtubeId,
@@ -652,22 +657,25 @@ export function YouTubeSyncPlayer({
   ) => {
     const compat = getActiveCompatForTrack(trackId);
     if (compat && !compat.isStatic) {
-      const needsReload = shouldReloadCompatStreamForSeek({
+      const strategy = decideLiveCompatSeekStrategy({
         targetSec: targetAbsSec,
         compatOffsetSec: compat.offsetSec,
         bufferedEndRawSec: getDirectBufferedEndRawSec(videoEl),
         currentTimeRawSec: Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0,
         isStaticFullFile: false,
       });
-      if (needsReload) {
-        if (Date.now() - lastCompatReloadAtRef.current >= 1500) {
-          void activateH264CompatRef.current(targetAbsSec, compat.reason);
+      if (strategy.kind === 'reload-stream') {
+        if (Date.now() - lastCompatReloadAtRef.current >= 2500) {
+          void activateH264CompatRef.current(strategy.reloadStartSec, compat.reason);
         }
         return;
       }
-      const localTarget = Math.max(0, targetAbsSec - compat.offsetSec);
+      if (strategy.kind === 'wait-buffer') {
+        // Never seek past live fMP4 buffered frontier (prevents endless Re-syncing buffer stall loops)
+        return;
+      }
       try {
-        videoEl.currentTime = localTarget;
+        videoEl.currentTime = strategy.localTargetSec;
       } catch {
         pendingDirectSeekRef.current = targetAbsSec;
       }
@@ -1551,11 +1559,17 @@ export function YouTubeSyncPlayer({
         audioUnlockedRef.current
       ) {
         updateBuffering(true);
-        // At 1.25x+ on network streams, hold briefly on a stall to build a forward buffer cushion
-        // instead of micro-stuttering every 0.3s.
+        // At 1.2x+ on network streams — OR on live on-the-fly H.264 streams — hold briefly on a stall
+        // to accumulate a 2.5s-3s forward cushion instead of micro-stuttering every 0.3s.
         const baseRate = sanitizePlaybackRate(playbackRef.current.playbackRate ?? 1);
         const isLocalBlob = loadedDirectUrlRef.current?.startsWith('blob:') ?? false;
-        if (!isLocalBlob && baseRate >= 1.2 && !rebufferCushionActiveRef.current) {
+        const activeTrackId = playbackRef.current.currentTrack?.id;
+        const isLiveH264Compat = Boolean(
+          activeTrackId &&
+            h264CompatRef.current?.trackId === activeTrackId &&
+            !h264CompatRef.current.isStatic
+        );
+        if (!isLocalBlob && (baseRate >= 1.2 || isLiveH264Compat) && !rebufferCushionActiveRef.current) {
           rebufferCushionActiveRef.current = true;
           rebufferCushionStartedAtRef.current = Date.now();
           if (!videoEl.paused) {
@@ -2576,8 +2590,13 @@ export function YouTubeSyncPlayer({
     const track = playbackRef.current.currentTrack;
     if (!track || prebuffering || isLocalFileMediaId(track.youtubeId)) return;
 
+    const activeCompat = getActiveCompatForTrack(track.id);
+    const isH264CompatPrebuffer = Boolean(activeCompat && isUploadedMediaId(track.youtubeId));
+
     let fetchUrl = '';
-    if (isUploadedMediaId(track.youtubeId)) {
+    if (isH264CompatPrebuffer) {
+      fetchUrl = buildUploadedH264CompatUrl(track.youtubeId, 0);
+    } else if (isUploadedMediaId(track.youtubeId)) {
       fetchUrl = track.sourceUrl || '';
     } else {
       const remoteUrl = resolveExternalRemoteUrl(track, qualityRef.current);
@@ -2598,9 +2617,13 @@ export function YouTubeSyncPlayer({
     prebufferAbortRef.current = controller;
     setPrebuffering(true);
     setPrebufferError(null);
+    const initialExpectedTotal =
+      isH264CompatPrebuffer && !activeCompat?.isStatic
+        ? 0
+        : track.fileSizeBytes || externalCacheStatus?.totalBytes || 0;
     setPrebufferProgress({
       loaded: 0,
-      total: track.fileSizeBytes || externalCacheStatus?.totalBytes || 0,
+      total: initialExpectedTotal,
     });
 
     try {
@@ -2609,10 +2632,25 @@ export function YouTubeSyncPlayer({
         onProgress: (loaded, total) => {
           setPrebufferProgress({
             loaded,
-            total: total || track.fileSizeBytes || externalCacheStatus?.totalBytes || 0,
+            total: total || initialExpectedTotal,
           });
         },
       });
+      // Once the compatible H.264 copy is 100% buffered in browser memory, hand over cleanly to the local blob
+      // while remembering this track uses the H.264 compatibility copy (offset 0, static) so Fix black video
+      // stays hidden and Download continues pointing to the compatible H.264 MP4.
+      if (isH264CompatPrebuffer && playbackRef.current.currentTrack?.id === track.id) {
+        const staticCompat = {
+          trackId: track.id,
+          mediaId: track.youtubeId,
+          url: fetchUrl,
+          offsetSec: 0,
+          isStatic: true,
+          reason: activeCompat?.reason ?? ('auto' as const),
+        };
+        h264CompatRef.current = staticCompat;
+        setH264CompatState(staticCompat);
+      }
     } catch (err) {
       if (controller.signal.aborted) {
         return;
@@ -2960,18 +2998,7 @@ export function YouTubeSyncPlayer({
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-[#242C3D] dark:bg-[#0D111A]"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            {h264CompatState?.trackId === currentTrack.id ? (
-              <span
-                data-testid="h264-compat-badge"
-                className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">
-                  H.264 compatibility video active
-                  {h264CompatState.isStatic ? ' · cached' : ' · live'}
-                </span>
-              </span>
-            ) : localMediaEntry ? (
+            {localMediaEntry ? (
               <span
                 data-testid="zero-buffer-active-badge"
                 className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
@@ -2991,11 +3018,22 @@ export function YouTubeSyncPlayer({
                   Pre-buffering{' '}
                   {prebufferProgress.total > 0
                     ? `${Math.min(100, Math.round((prebufferProgress.loaded / prebufferProgress.total) * 100))}%`
-                    : ''}{' '}
+                    : 'H.264'}{' '}
                   ({formatFileSize(prebufferProgress.loaded)}
                   {prebufferProgress.total > 0 ? ` / ${formatFileSize(prebufferProgress.total)}` : ''})
                 </span>
               </div>
+            ) : h264CompatState?.trackId === currentTrack.id ? (
+              <span
+                data-testid="h264-compat-badge"
+                className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  H.264 compatibility video active
+                  {h264CompatState.isStatic ? ' · cached' : ' · live'}
+                </span>
+              </span>
             ) : needsLocalFile ? (
               <span className="truncate text-amber-600 dark:text-amber-400">
                 Waiting for your local copy of this movie
@@ -3018,7 +3056,7 @@ export function YouTubeSyncPlayer({
                   <>
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-500" />
                     <span className="truncate font-medium text-slate-700 tabular-nums dark:text-slate-200">
-                      Turbo 8x ·{' '}
+                      Turbo {externalCacheStatus.workers > 0 ? externalCacheStatus.workers : 16}x ·{' '}
                       {externalCacheStatus.percent >= 1
                         ? `${externalCacheStatus.percent}%`
                         : externalCacheStatus.cachedBytes > 0
@@ -3037,7 +3075,7 @@ export function YouTubeSyncPlayer({
               </div>
             ) : (
               <span className="truncate text-slate-500 dark:text-slate-400">
-                {isUploadedTrack ? 'Streaming from room server' : 'Boosting link via server (8x)...'}
+                {isUploadedTrack ? 'Streaming from room server' : 'Boosting link via server (16x)...'}
                 {prebufferError ? ` · ${prebufferError}` : ''}
               </span>
             )}
@@ -3070,20 +3108,22 @@ export function YouTubeSyncPlayer({
                     </button>
                   )}
 
-                {!localMediaEntry &&
-                  !isLocalSyncTrack &&
-                  h264CompatState?.trackId !== currentTrack.id && (
-                    <button
-                      type="button"
-                      data-testid="prebuffer-media-btn"
-                      onClick={() => void handleStartPrebuffer()}
-                      title="Download the full movie into browser memory so it plays with 0% buffering"
-                      className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
-                    >
-                      <HardDriveDownload className="h-3 w-3" aria-hidden="true" />
-                      Pre-buffer (0% buffer)
-                    </button>
-                  )}
+                {!localMediaEntry && !isLocalSyncTrack && (
+                  <button
+                    type="button"
+                    data-testid="prebuffer-media-btn"
+                    onClick={() => void handleStartPrebuffer()}
+                    title={
+                      h264CompatState?.trackId === currentTrack.id
+                        ? 'Download the H.264 copy into browser memory for 0% buffering and instant seeking'
+                        : 'Download the full movie into browser memory so it plays with 0% buffering'
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
+                  >
+                    <HardDriveDownload className="h-3 w-3" aria-hidden="true" />
+                    Pre-buffer (0% buffer)
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -3100,7 +3140,9 @@ export function YouTubeSyncPlayer({
                   <a
                     href={
                       isUploadedTrack
-                        ? `${currentTrack.sourceUrl}?download=1`
+                        ? h264CompatState?.trackId === currentTrack.id
+                          ? `${buildUploadedH264CompatUrl(currentTrack.youtubeId, 0)}?download=1`
+                          : `${currentTrack.sourceUrl}?download=1`
                         : buildExternalProxyStreamUrl(currentTrack.sourceUrl, { download: true })
                     }
                     download

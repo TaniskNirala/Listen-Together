@@ -57,9 +57,61 @@ export function computeEffectiveMediaTime(rawCurrentTime: number, compatOffsetSe
   return safeOffset + safeRaw;
 }
 
+export type LiveCompatSeekDecision =
+  | { kind: 'local-seek'; localTargetSec: number }
+  | { kind: 'reload-stream'; reloadStartSec: number }
+  | { kind: 'wait-buffer' };
+
 /**
- * Decides whether a seek target requires reloading a live offset-based H.264 fMP4 stream
- * (e.g. seeking backwards before compatOffsetSec or jumping far ahead of already buffered data).
+ * Decides how to handle a seek or drift correction on an H.264 compatibility stream without
+ * ever seeking past the buffered frontier of a live fragmented MP4 (which stalls Chrome in
+ * an endless "Re-syncing buffer" loop) or restarting ffmpeg for small drift.
+ */
+export function decideLiveCompatSeekStrategy(params: {
+  targetSec: number;
+  compatOffsetSec: number;
+  bufferedEndRawSec: number;
+  currentTimeRawSec: number;
+  isStaticFullFile: boolean;
+}): LiveCompatSeekDecision {
+  const safeTarget = Number.isFinite(params.targetSec) && params.targetSec > 0 ? params.targetSec : 0;
+  if (params.isStaticFullFile) {
+    return { kind: 'local-seek', localTargetSec: safeTarget };
+  }
+
+  const localTarget = safeTarget - params.compatOffsetSec;
+  const safeBufferedEnd =
+    Number.isFinite(params.bufferedEndRawSec) && params.bufferedEndRawSec > 0
+      ? params.bufferedEndRawSec
+      : 0;
+  const safeCurrent =
+    Number.isFinite(params.currentTimeRawSec) && params.currentTimeRawSec > 0
+      ? params.currentTimeRawSec
+      : 0;
+  const frontier = Math.max(safeBufferedEnd, safeCurrent);
+
+  // User seeked backwards before where this live stream started -> reload from the new bucket
+  if (localTarget < -1.5) {
+    return { kind: 'reload-stream', reloadStartSec: safeTarget };
+  }
+
+  // Target is already safely buffered in memory -> instant local seek with zero stall
+  if (localTarget <= Math.max(0, safeBufferedEnd - 0.75)) {
+    return { kind: 'local-seek', localTargetSec: Math.max(0, localTarget) };
+  }
+
+  // Genuine large forward jump (20s+ ahead of live transcoded frontier) -> reload at new timestamp
+  if (localTarget - frontier >= 20) {
+    return { kind: 'reload-stream', reloadStartSec: safeTarget };
+  }
+
+  // Target is only slightly ahead of buffered frontier (e.g. 2-19s): NEVER seek into unbuffered
+  // live bytes and NEVER kill the running ffmpeg process; let playback continue smoothly.
+  return { kind: 'wait-buffer' };
+}
+
+/**
+ * Backwards-compatible boolean wrapper checking whether a seek requires reloading a live fMP4 stream.
  */
 export function shouldReloadCompatStreamForSeek(params: {
   targetSec: number;
@@ -68,11 +120,5 @@ export function shouldReloadCompatStreamForSeek(params: {
   currentTimeRawSec: number;
   isStaticFullFile: boolean;
 }): boolean {
-  if (params.isStaticFullFile) return false;
-  const localTarget = params.targetSec - params.compatOffsetSec;
-  if (localTarget < -1) return true;
-  if (localTarget > Math.max(params.bufferedEndRawSec, params.currentTimeRawSec) + 8) {
-    return true;
-  }
-  return false;
+  return decideLiveCompatSeekStrategy(params).kind === 'reload-stream';
 }

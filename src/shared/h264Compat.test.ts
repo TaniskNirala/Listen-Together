@@ -4,6 +4,7 @@ import { isSafeDirectMediaUrl } from './directMedia';
 import {
   buildUploadedH264CompatUrl,
   computeEffectiveMediaTime,
+  decideLiveCompatSeekStrategy,
   quantizeCompatStartSec,
   shouldAutoSwitchToH264Compat,
   shouldReloadCompatStreamForSeek,
@@ -80,29 +81,55 @@ test('quantizeCompatStartSec and buildUploadedH264CompatUrl share 4-second bucke
   assert.equal(isSafeDirectMediaUrl('/api/media/../etc/passwd/h264'), false);
 });
 
-test('computeEffectiveMediaTime and shouldReloadCompatStreamForSeek handle offset streams accurately', () => {
+test('computeEffectiveMediaTime and decideLiveCompatSeekStrategy prevent live buffer-stall loops', () => {
   assert.equal(computeEffectiveMediaTime(12.5, 268), 280.5);
-  assert.equal(
-    shouldReloadCompatStreamForSeek({
+
+  // Seeking backwards before compatOffsetSec -> reload stream
+  assert.deepEqual(
+    decideLiveCompatSeekStrategy({
       targetSec: 120,
       compatOffsetSec: 268,
       bufferedEndRawSec: 30,
       currentTimeRawSec: 10,
       isStaticFullFile: false,
     }),
-    true,
-    'seeking before compatOffsetSec must reload stream'
+    { kind: 'reload-stream', reloadStartSec: 120 }
   );
-  assert.equal(
-    shouldReloadCompatStreamForSeek({
+
+  // Seeking inside already buffered window -> instant local seek
+  assert.deepEqual(
+    decideLiveCompatSeekStrategy({
       targetSec: 280,
       compatOffsetSec: 268,
       bufferedEndRawSec: 30,
       currentTimeRawSec: 10,
       isStaticFullFile: false,
     }),
-    false,
-    'seeking inside already buffered window should seek locally without reload'
+    { kind: 'local-seek', localTargetSec: 12 }
+  );
+
+  // Small 4s forward drift past live buffered frontier -> wait-buffer (NEVER stall-seek or kill ffmpeg!)
+  assert.deepEqual(
+    decideLiveCompatSeekStrategy({
+      targetSec: 59,
+      compatOffsetSec: 52,
+      bufferedEndRawSec: 3,
+      currentTimeRawSec: 2,
+      isStaticFullFile: false,
+    }),
+    { kind: 'wait-buffer' }
+  );
+
+  // Large 60s forward seek -> reload stream at new timestamp
+  assert.deepEqual(
+    decideLiveCompatSeekStrategy({
+      targetSec: 900,
+      compatOffsetSec: 268,
+      bufferedEndRawSec: 30,
+      currentTimeRawSec: 10,
+      isStaticFullFile: false,
+    }),
+    { kind: 'reload-stream', reloadStartSec: 900 }
   );
   assert.equal(
     shouldReloadCompatStreamForSeek({
@@ -112,7 +139,18 @@ test('computeEffectiveMediaTime and shouldReloadCompatStreamForSeek handle offse
       currentTimeRawSec: 10,
       isStaticFullFile: false,
     }),
-    true,
-    'jumping far ahead of transcoded frontier must reload stream at new timestamp'
+    true
+  );
+
+  // Static full file -> always direct local seek
+  assert.deepEqual(
+    decideLiveCompatSeekStrategy({
+      targetSec: 900,
+      compatOffsetSec: 0,
+      bufferedEndRawSec: 5,
+      currentTimeRawSec: 2,
+      isStaticFullFile: true,
+    }),
+    { kind: 'local-seek', localTargetSec: 900 }
   );
 });

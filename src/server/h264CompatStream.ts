@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { Request, Response } from 'express';
 import { logger } from './logger';
 import { resolveConfinedMediaPath } from './uploadedMediaStore';
-import { parseHttpByteRange } from '../shared/uploadedMedia';
+import { parseHttpByteRange, sanitizeDownloadFilename } from '../shared/uploadedMedia';
 import { quantizeCompatStartSec } from '../shared/h264Compat';
 
 interface SharedCompatSession {
@@ -91,7 +91,7 @@ function getOrStartCompatSession(params: {
   // Ensure file exists before clients try to open it
   fs.writeFileSync(tempPath, Buffer.alloc(0));
 
-  const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+  const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-skip_loop_filter', 'noref'];
   if (params.startSec > 0) {
     args.push('-ss', String(params.startSec));
   }
@@ -103,21 +103,25 @@ function getOrStartCompatSession(params: {
     '-map',
     '0:a:0?',
     '-vf',
-    'scale=-2:min(540\\,ih):flags=fast_bilinear,format=yuv420p',
+    'scale=-2:min(480\\,ih):flags=fast_bilinear,format=yuv420p',
     '-c:v',
     'libx264',
     '-preset',
     'ultrafast',
     '-tune',
-    'zerolatency',
+    'fastdecode',
     '-threads',
     '0',
     '-crf',
-    '25',
+    '27',
+    '-maxrate',
+    '1200k',
+    '-bufsize',
+    '2400k',
     '-g',
-    '48',
+    '36',
     '-keyint_min',
-    '48'
+    '36'
   );
 
   // Uploaded/Telegram MP4 files already have browser-ready stereo AAC audio; copying avoids wasted CPU
@@ -172,7 +176,7 @@ function getOrStartCompatSession(params: {
       return;
     }
     session.events.emit('progress');
-  }, 150);
+  }, 75);
 
   child.on('error', (err) => {
     clearInterval(notifyInterval);
@@ -191,18 +195,71 @@ function getOrStartCompatSession(params: {
       session.failed = true;
       session.errorMessage = stderrTail.trim() || `ffmpeg exited with code ${code}`;
       logger.warn('h264_compat_failed', { key, code, stderr: session.errorMessage });
-    } else if (code === 0 && session.startSec === 0) {
-      // Promote completed full-movie start=0 stream to static disk copy for 0% CPU future playback
-      void fs.promises
-        .copyFile(session.tempPath, session.staticPath)
-        .then(() => {
+      session.events.emit('done');
+      if (session.activeClients <= 0) {
+        cleanupSession(session, true);
+      }
+      return;
+    }
+
+    if (code === 0 && session.startSec === 0) {
+      // Promote completed full-movie start=0 stream to a +faststart static MP4 for instant 0% CPU seeking
+      const stagingPath = `${session.staticPath}.tmp`;
+      const remux = spawn(
+        'ffmpeg',
+        [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          session.tempPath,
+          '-c',
+          'copy',
+          '-movflags',
+          '+faststart',
+          '-f',
+          'mp4',
+          stagingPath,
+        ],
+        { stdio: ['ignore', 'ignore', 'ignore'], shell: false }
+      );
+      remux.on('close', (remuxCode) => {
+        const finalize = async () => {
+          if (remuxCode === 0 && fs.existsSync(stagingPath)) {
+            await fs.promises.rename(stagingPath, session.staticPath);
+          } else {
+            await fs.promises.unlink(stagingPath).catch(() => {});
+            await fs.promises.copyFile(session.tempPath, session.staticPath);
+          }
           logger.info('h264_compat_static_cached', {
             mediaId: session.mediaId,
             file: path.basename(session.staticPath),
           });
-        })
-        .catch(() => {});
+        };
+        void finalize()
+          .catch(() => {})
+          .finally(() => {
+            session.events.emit('done');
+            if (session.activeClients <= 0) {
+              cleanupSession(session, true);
+            }
+          });
+      });
+      remux.on('error', () => {
+        void fs.promises
+          .copyFile(session.tempPath, session.staticPath)
+          .catch(() => {})
+          .finally(() => {
+            session.events.emit('done');
+            if (session.activeClients <= 0) {
+              cleanupSession(session, true);
+            }
+          });
+      });
+      return;
     }
+
     session.events.emit('done');
 
     // Clean up temp file once all active clients finish reading it
@@ -224,7 +281,8 @@ function streamStaticFileRange(
   filePath: string,
   req: Request,
   res: Response,
-  headOnly: boolean
+  headOnly: boolean,
+  downloadFilename?: string
 ): void {
   const stat = fs.statSync(filePath);
   const totalSize = stat.size;
@@ -236,6 +294,9 @@ function streamStaticFileRange(
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Compat-Static', '1');
   res.setHeader('X-Compat-Start-Sec', '0');
+  if (downloadFilename) {
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+  }
 
   if (parsedRange.kind === 'invalid') {
     res.status(416);
@@ -304,6 +365,7 @@ export async function streamH264CompatibilityVideo(params: {
   req: Request;
   res: Response;
   headOnly?: boolean;
+  downloadName?: string;
 }): Promise<void> {
   const { mediaId, sourcePath, sourceExtension, req, res } = params;
   const staticPath = resolveConfinedMediaPath(mediaId, 'mp4', '.h264');
@@ -312,21 +374,29 @@ export async function streamH264CompatibilityVideo(params: {
     return;
   }
 
+  const wantsDownload = req.query.download === '1';
+  const safeDownloadFilename = wantsDownload
+    ? sanitizeDownloadFilename(`${params.downloadName || mediaId}-h264.mp4`, 'mp4')
+    : undefined;
+
   // Fast path: static completed H.264 copy already exists on disk (0% CPU, full HTTP 206 seeking!)
   if (fs.existsSync(staticPath)) {
     const st = await fs.promises.stat(staticPath).catch(() => null);
     if (st && st.size > 1024) {
-      streamStaticFileRange(staticPath, req, res, Boolean(params.headOnly));
+      streamStaticFileRange(staticPath, req, res, Boolean(params.headOnly), safeDownloadFilename);
       return;
     }
   }
 
-  const startSec = quantizeCompatStartSec(params.rawStartSec);
+  const startSec = wantsDownload ? 0 : quantizeCompatStartSec(params.rawStartSec);
   res.setHeader('Content-Type', 'video/mp4');
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Compat-Static', '0');
   res.setHeader('X-Compat-Start-Sec', String(startSec));
+  if (safeDownloadFilename) {
+    res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadFilename}"`);
+  }
 
   if (params.headOnly) {
     res.status(200).end();

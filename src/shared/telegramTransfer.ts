@@ -5,8 +5,8 @@
  */
 
 export const TELEGRAM_MTPROTO_CHUNK_BYTES = 512 * 1024; // 512 KB max universally supported by Telegram upload.getFile
-export const TELEGRAM_MAX_PARALLEL_SENDERS = 6;
-export const TELEGRAM_PIPELINE_PER_SENDER = 2; // 6 senders x 2 pipelined requests = 12 concurrent 512 KB chunks (6 MB in flight)
+export const TELEGRAM_MAX_PARALLEL_SENDERS = 10;
+export const TELEGRAM_PIPELINE_PER_SENDER = 3; // 10 senders x 3 pipelined requests = 30 concurrent 512 KB chunks (15 MB in flight)
 
 export interface TelegramChunkPlan {
   chunkSize: number;
@@ -18,18 +18,18 @@ export interface TelegramChunkPlan {
 
 /**
  * Computes optimal MTProto parallel sender and pipelined worker counts for a given file size.
- * Small files use fewer connections to avoid connection-setup overhead; large movies (>20 MB)
- * open the full 6-connection / 12-worker turbo pipeline.
+ * Small files use fewer connections to avoid connection-setup overhead; large movies (>=24 MB)
+ * open the full 10-connection / 30-worker turbo pipeline.
  */
 export function computeTelegramChunkPlan(
   fileSizeBytes: number,
   options: { maxSenders?: number; pipelinePerSender?: number; chunkSize?: number } = {}
 ): TelegramChunkPlan {
   const chunkSize = options.chunkSize ?? TELEGRAM_MTPROTO_CHUNK_BYTES;
-  const maxSenders = Math.max(1, Math.min(8, options.maxSenders ?? TELEGRAM_MAX_PARALLEL_SENDERS));
+  const maxSenders = Math.max(1, Math.min(16, options.maxSenders ?? TELEGRAM_MAX_PARALLEL_SENDERS));
   const pipelinePerSender = Math.max(
     1,
-    Math.min(4, options.pipelinePerSender ?? TELEGRAM_PIPELINE_PER_SENDER)
+    Math.min(6, options.pipelinePerSender ?? TELEGRAM_PIPELINE_PER_SENDER)
   );
 
   if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0) {
@@ -45,10 +45,12 @@ export function computeTelegramChunkPlan(
   const totalChunks = Math.ceil(fileSizeBytes / chunkSize);
 
   let senderCount = 1;
-  if (totalChunks >= 24) {
-    senderCount = maxSenders; // >= 12 MB: full multi-DC-socket turbo pool
+  if (totalChunks >= 48) {
+    senderCount = maxSenders; // >= 24 MB: full multi-DC-socket turbo pool (default 10 senders)
+  } else if (totalChunks >= 20) {
+    senderCount = Math.min(maxSenders, 6);
   } else if (totalChunks >= 8) {
-    senderCount = Math.min(maxSenders, 3);
+    senderCount = Math.min(maxSenders, 4);
   } else if (totalChunks >= 3) {
     senderCount = Math.min(maxSenders, 2);
   }

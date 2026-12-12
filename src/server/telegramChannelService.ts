@@ -507,7 +507,10 @@ class TelegramChannelService {
       thumbSize: '',
     });
 
-    const plan = computeTelegramChunkPlan(totalSizeBytes);
+    const plan = computeTelegramChunkPlan(totalSizeBytes, {
+      maxSenders: config.telegramParallelSenders,
+      pipelinePerSender: config.telegramPipelineDepth,
+    });
     const chunkSize = plan.chunkSize;
     const totalChunks = plan.totalChunks;
 
@@ -584,10 +587,14 @@ class TelegramChannelService {
         return;
       }
 
-      // Step 2: Spin up dedicated parallel MTProtoSender sockets to activeDcId.
+      // Step 2: Spin up dedicated parallel MTProtoSender sockets to activeDcId with a tiny
+      // 40ms stagger so Telegram DC handshakes succeed reliably across all 10+ sockets.
       // Detach _onConnectionBreak so disconnecting temporary workers never clears client auth keys.
       const desiredSockets = plan.senderCount;
-      const connectWithTimeout = async (): Promise<MTProtoSender | null> => {
+      const connectWithTimeout = async (socketIdx: number): Promise<MTProtoSender | null> => {
+        if (socketIdx > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(400, socketIdx * 40)));
+        }
         const sender = client._createExportedSender(activeDcId);
         const rawSender = sender as unknown as {
           _onConnectionBreak?: unknown;
@@ -614,7 +621,7 @@ class TelegramChannelService {
       };
 
       const opened = await Promise.all(
-        Array.from({ length: desiredSockets }, () => connectWithTimeout())
+        Array.from({ length: desiredSockets }, (_, idx) => connectWithTimeout(idx))
       );
       for (const s of opened) {
         if (s) dedicatedSenders.push(s);
@@ -631,13 +638,23 @@ class TelegramChannelService {
         sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
       });
 
-      // Step 3: Pull remaining chunks 1..totalChunks-1 across all sockets with 2x pipelining per socket
+      // Step 3: Pull remaining chunks 1..totalChunks-1 across all sockets with pipelined lanes
+      // and coordinated FLOOD_WAIT backoff so high lane counts never hammer Telegram into bans.
       let nextChunkIdx = 1;
       let fatalError: Error | null = null;
-      const MAX_RETRIES = 5;
+      let sharedFloodPauseUntilMs = 0;
+      const MAX_RETRIES = 6;
+
+      const waitIfFloodPaused = async () => {
+        const remaining = sharedFloodPauseUntilMs - Date.now();
+        if (remaining > 0) {
+          await new Promise((r) => setTimeout(r, remaining));
+        }
+      };
 
       const runWorker = async (senderSlot: number) => {
         while (!fatalError) {
+          await waitIfFloodPaused();
           const chunkIdx = nextChunkIdx++;
           if (chunkIdx >= totalChunks) break;
 
@@ -646,6 +663,7 @@ class TelegramChannelService {
           let lastErr: unknown = null;
 
           for (let attempt = 0; attempt < MAX_RETRIES && !fatalError; attempt++) {
+            await waitIfFloodPaused();
             try {
               const sender = pool[(senderSlot + attempt) % pool.length];
               const buf = await fetchChunkWithSender(sender, offset, chunkSize);
@@ -659,7 +677,11 @@ class TelegramChannelService {
               lastErr = err;
               const floodWait = parseTelegramFloodWaitSec(err);
               if (floodWait) {
-                await new Promise((r) => setTimeout(r, floodWait * 1000));
+                sharedFloodPauseUntilMs = Math.max(
+                  sharedFloodPauseUntilMs,
+                  Date.now() + floodWait * 1000
+                );
+                await waitIfFloodPaused();
                 continue;
               }
               if (err instanceof FileMigrateError) {

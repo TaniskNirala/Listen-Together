@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   buildExternalProxyStatusUrl,
   buildExternalProxyStreamUrl,
+  computeAdaptiveConcurrencyStepDown,
   computeContiguousBytesFromStart,
+  EXTERNAL_CACHE_DEFAULT_CONCURRENCY,
+  EXTERNAL_CACHE_MIN_CONCURRENCY,
   isAllowedExternalProxyUrl,
   isPrivateOrReservedIp,
   pickNextChunkIndex,
@@ -126,4 +129,13 @@ test('buildExternalProxyStreamUrl, status URL, and contiguous bytes calculation 
 
   const completed = new Set([0, 1, 2, 5, 6]);
   assert.equal(computeContiguousBytesFromStart(completed, 10, 512 * 1024, 5_000_000), 3 * 512 * 1024);
+});
+
+test('external link fetcher defaults to 16 parallel lanes and steps down safely on 429/503 throttling', () => {
+  assert.equal(EXTERNAL_CACHE_DEFAULT_CONCURRENCY, 16);
+  assert.equal(computeAdaptiveConcurrencyStepDown(16), 12);
+  assert.equal(computeAdaptiveConcurrencyStepDown(12), 9);
+  assert.equal(computeAdaptiveConcurrencyStepDown(9), 6);
+  assert.equal(computeAdaptiveConcurrencyStepDown(6), 4);
+  assert.equal(computeAdaptiveConcurrencyStepDown(4), EXTERNAL_CACHE_MIN_CONCURRENCY);
 });

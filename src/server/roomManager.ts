@@ -188,22 +188,7 @@ function parseJsonField<T>(value: T | string | null): T | null {
   if (typeof value === 'string') {
     try {
       return JSON.parse(value) as T;
-      if (room.playback.currentTrack && room.playback.currentTrack.source !== 'direct') {
-      prewarmAudioStream(room.playback.currentTrack.youtubeId, {
-        title: room.playback.currentTrack.title,
-        artist: room.playback.currentTrack.artist,
-        durationSec: room.playback.currentTrack.durationSec,
-      });
-    }
-    const nextUp = room.playback.queue[0];
-    if (nextUp && nextUp.source !== 'direct') {
-      prewarmAudioStream(nextUp.youtubeId, {
-        title: nextUp.title,
-        artist: nextUp.artist,
-        durationSec: nextUp.durationSec,
-      });
-    }
-  } catch {
+    } catch {
       return null;
     }
   }
@@ -1386,6 +1371,22 @@ class RoomManager {
         room.playback.version,
       ]
     );
+
+    if (room.playback.currentTrack && room.playback.currentTrack.source !== 'direct') {
+      prewarmAudioStream(room.playback.currentTrack.youtubeId, {
+        title: room.playback.currentTrack.title,
+        artist: room.playback.currentTrack.artist,
+        durationSec: room.playback.currentTrack.durationSec,
+      });
+    }
+    const nextUp = room.playback.queue[0];
+    if (nextUp && nextUp.source !== 'direct') {
+      prewarmAudioStream(nextUp.youtubeId, {
+        title: nextUp.title,
+        artist: nextUp.artist,
+        durationSec: nextUp.durationSec,
+      });
+    }
   }
 
   async persistQueue(room: RoomRuntime): Promise<void> {
@@ -1397,6 +1398,14 @@ class RoomManager {
          VALUES ($1, $2, $3, $4::jsonb, $5, $6)`,
         [t.id, room.id, i, JSON.stringify(t), t.addedByUserId, t.addedByUsername]
       );
+    }
+    const nextUp = room.playback.queue[0];
+    if (nextUp && nextUp.source !== 'direct') {
+      prewarmAudioStream(nextUp.youtubeId, {
+        title: nextUp.title,
+        artist: nextUp.artist,
+        durationSec: nextUp.durationSec,
+      });
     }
   }
 

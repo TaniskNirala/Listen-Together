@@ -21,6 +21,7 @@ import mediaRoutes from './src/server/routes/mediaRoutes';
 import statsRoutes from './src/server/routes/statsRoutes';
 import nicknameRoutes from './src/server/routes/nicknameRoutes';
 import { listeningStatsService } from './src/server/statsService';
+import { telegramChannelService } from './src/server/telegramChannelService';
 
 const startedAt = Date.now();
 
@@ -40,6 +41,9 @@ async function bootstrap() {
   await db.init();
   await ensureEnvAdmin();
   await roomManager.loadAllFromDb();
+  if (telegramChannelService.isConfigured()) {
+    void telegramChannelService.ensureConnected();
+  }
 
   // Periodic lightweight lookup cache cleanup
   const cachePruneTimer = setInterval(() => {
@@ -201,7 +205,12 @@ async function bootstrap() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer, path: '/__vite_ws' },
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

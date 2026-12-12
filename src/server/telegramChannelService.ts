@@ -6,6 +6,7 @@ import { NewMessage } from 'telegram/events';
 import { FileMigrateError } from 'telegram/errors';
 import type { MTProtoSender } from 'telegram/network';
 import { config } from './config';
+import { db } from './db';
 import { logger } from './logger';
 import {
   computeRollingDownloadSpeed,
@@ -13,6 +14,14 @@ import {
   parseTelegramFloodWaitSec,
   type SpeedSample,
 } from '../shared/telegramTransfer';
+import {
+  buildMessageIdBatch,
+  computeNextScanStartId,
+  deduplicateTelegramCatalog,
+  TELEGRAM_ID_SCAN_BATCH_SIZE,
+  TELEGRAM_MAX_INITIAL_SCAN_ID,
+  telegramChatIdsMatch,
+} from '../shared/telegramCatalog';
 import {
   convertToBrowserPlayableMp4,
   needsBrowserTranscode,
@@ -62,12 +71,25 @@ export interface TelegramBridgeStatus {
 
 interface InternalTelegramEntry {
   item: TelegramChannelVideoItem;
-  rawMessage: Api.Message;
+  rawMessage?: Api.Message;
   importPromise?: Promise<UploadedMediaRecord>;
 }
 
+interface TelegramVideoDbRow {
+  id: string;
+  chat_id: string;
+  message_id: number | string;
+  filename: string;
+  title: string;
+  caption: string;
+  size_bytes: number | string;
+  duration_sec: number | string;
+  mime_type: string;
+  date_iso: string | Date;
+}
+
 const MAX_TELEGRAM_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB MTProto bot limit
-const MAX_CATALOG_ITEMS = 60;
+const MAX_CATALOG_ITEMS = 120;
 
 class TelegramChannelService {
   private client: TelegramClient | null = null;
@@ -76,6 +98,9 @@ class TelegramChannelService {
   private lastError: string | null = null;
   private channelTitle: string | null = null;
   private resolvedChannelId: string | null = null;
+  private channelEntity: Api.TypeEntityLike | null = null;
+  private dbLoaded = false;
+  private maxKnownMessageId = 0;
   private entries = new Map<string, InternalTelegramEntry>();
 
   getMissingVars(): string[] {
@@ -161,31 +186,123 @@ class TelegramChannelService {
     };
   }
 
+  private async ensureCatalogLoadedFromDb(): Promise<void> {
+    if (this.dbLoaded) return;
+    try {
+      const res = await db.query<TelegramVideoDbRow>(
+        `SELECT id, chat_id, message_id, filename, title, caption, size_bytes, duration_sec, mime_type, date_iso
+         FROM telegram_channel_videos
+         ORDER BY message_id DESC
+         LIMIT $1`,
+        [MAX_CATALOG_ITEMS]
+      );
+
+      for (const row of res.rows) {
+        const chatId = String(row.chat_id || '');
+        if (config.telegramChannelId && !telegramChatIdsMatch(chatId, config.telegramChannelId)) {
+          continue;
+        }
+        const messageId = Number(row.message_id || 0);
+        if (messageId > this.maxKnownMessageId) {
+          this.maxKnownMessageId = messageId;
+        }
+        if (this.entries.has(row.id)) continue;
+
+        const dateIso =
+          row.date_iso instanceof Date
+            ? row.date_iso.toISOString()
+            : new Date(String(row.date_iso || Date.now())).toISOString();
+
+        this.entries.set(row.id, {
+          item: {
+            id: row.id,
+            chatId,
+            messageId,
+            filename: row.filename,
+            title: row.title,
+            caption: row.caption || '',
+            sizeBytes: Number(row.size_bytes || 0),
+            durationSec: Number(row.duration_sec || 0),
+            mimeType: row.mime_type || 'video/mp4',
+            dateIso,
+            status: 'available',
+            progressPercent: 0,
+            speedBytesPerSec: 0,
+          },
+        });
+      }
+
+      this.dbLoaded = true;
+      logger.info('telegram_catalog_loaded_from_db', {
+        count: this.entries.size,
+        maxMessageId: this.maxKnownMessageId,
+      });
+    } catch (err) {
+      logger.warn('telegram_catalog_db_load_failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async persistVideoItem(item: TelegramChannelVideoItem): Promise<void> {
+    try {
+      await db.query(
+        `INSERT INTO telegram_channel_videos (
+           id, chat_id, message_id, filename, title, caption, size_bytes, duration_sec, mime_type, date_iso
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (id) DO UPDATE SET
+           filename = EXCLUDED.filename,
+           title = EXCLUDED.title,
+           caption = EXCLUDED.caption,
+           size_bytes = EXCLUDED.size_bytes,
+           duration_sec = EXCLUDED.duration_sec,
+           mime_type = EXCLUDED.mime_type,
+           date_iso = EXCLUDED.date_iso`,
+        [
+          item.id,
+          item.chatId,
+          item.messageId,
+          item.filename,
+          item.title,
+          item.caption,
+          item.sizeBytes,
+          item.durationSec,
+          item.mimeType,
+          item.dateIso,
+        ]
+      );
+    } catch (err) {
+      logger.warn('telegram_catalog_db_save_failed', {
+        id: item.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   private upsertMessage(msg: Api.Message): void {
     const parsed = this.extractVideoFromMessage(msg);
     if (!parsed) return;
 
     // If TELEGRAM_CHANNEL_ID is pinned, ignore unrelated chats
-    if (config.telegramChannelId) {
-      const expected = config.telegramChannelId.trim();
-      const matches =
-        parsed.chatId === expected ||
-        `-100${parsed.chatId}` === expected ||
-        parsed.chatId === expected.replace(/^-100/, '');
-      if (!matches && expected.startsWith('-')) {
-        return;
-      }
+    if (config.telegramChannelId && !telegramChatIdsMatch(parsed.chatId, config.telegramChannelId)) {
+      return;
+    }
+
+    if (parsed.messageId > this.maxKnownMessageId) {
+      this.maxKnownMessageId = parsed.messageId;
     }
 
     const existing = this.entries.get(parsed.id);
     if (existing) {
       existing.rawMessage = msg;
+      void this.persistVideoItem(existing.item);
       return;
     }
 
     this.entries.set(parsed.id, { item: parsed, rawMessage: msg });
+    void this.persistVideoItem(parsed);
 
-    // Keep most recent MAX_CATALOG_ITEMS entries
+    // Keep most recent MAX_CATALOG_ITEMS entries in memory
     if (this.entries.size > MAX_CATALOG_ITEMS) {
       const sorted = Array.from(this.entries.values()).sort(
         (a, b) => Date.parse(b.item.dateIso) - Date.parse(a.item.dateIso)
@@ -262,22 +379,94 @@ class TelegramChannelService {
     return this.connected;
   }
 
-  async refreshChannelHistory(): Promise<void> {
-    if (!this.client || !this.connected || !config.telegramChannelId) return;
-    try {
-      const entity = await this.client.getEntity(config.telegramChannelId);
-      if ('title' in entity && typeof entity.title === 'string') {
-        this.channelTitle = entity.title;
-      }
-      this.resolvedChannelId = config.telegramChannelId;
+  private async resolveChannelEntity(): Promise<Api.TypeEntityLike | null> {
+    if (!this.client || !this.connected || !config.telegramChannelId) return null;
+    if (this.channelEntity) return this.channelEntity;
 
-      const messages = await this.client.getMessages(entity, { limit: 30 });
-      for (const msg of messages) {
-        if (msg) this.upsertMessage(msg);
+    const entity = await this.client.getEntity(config.telegramChannelId);
+    if ('title' in entity && typeof entity.title === 'string') {
+      this.channelTitle = entity.title;
+    }
+    this.resolvedChannelId = config.telegramChannelId;
+    this.channelEntity = entity;
+    return entity;
+  }
+
+  /**
+   * Fetches a live Api.Message (with a fresh fileReference) for a stored channel video ID.
+   * Essential after Render spin-down or when Telegram file references expire.
+   */
+  private async resolveFreshMessage(entry: InternalTelegramEntry): Promise<Api.Message> {
+    if (!this.client || !this.connected) {
+      throw new Error('Telegram client is not connected.');
+    }
+    const entity = await this.resolveChannelEntity();
+    if (!entity) {
+      throw new Error('Telegram channel could not be resolved.');
+    }
+    const fetched = await this.client.getMessages(entity, { ids: [entry.item.messageId] });
+    const fresh = fetched.find((m): m is Api.Message => Boolean(m && m.className === 'Message'));
+    if (!fresh || !fresh.media) {
+      throw new Error(
+        'This video message could not be found in your Telegram channel anymore. Re-forward it and click Refresh.'
+      );
+    }
+    entry.rawMessage = fresh;
+    return fresh;
+  }
+
+  /**
+   * Discovers existing & newly forwarded channel videos using `channels.GetMessages` (`ids` batches),
+   * which Telegram explicitly allows for Bot accounts (unlike `messages.getHistory` which throws BOT_METHOD_INVALID).
+   */
+  async refreshChannelHistory(): Promise<void> {
+    await this.ensureCatalogLoadedFromDb();
+    if (!this.client || !this.connected || !config.telegramChannelId) return;
+
+    try {
+      const entity = await this.resolveChannelEntity();
+      if (!entity) return;
+
+      let cursor = computeNextScanStartId(this.maxKnownMessageId);
+      const maxBatches = Math.ceil(TELEGRAM_MAX_INITIAL_SCAN_ID / TELEGRAM_ID_SCAN_BATCH_SIZE);
+      let discoveredVideos = 0;
+
+      for (let batchIdx = 0; batchIdx < maxBatches; batchIdx++) {
+        const ids = buildMessageIdBatch(cursor, TELEGRAM_ID_SCAN_BATCH_SIZE);
+        const batchMaxId = ids[ids.length - 1];
+        const messages = await this.client.getMessages(entity, { ids });
+
+        let highestRealIdInBatch = 0;
+        for (const msg of messages) {
+          if (!msg || msg.className !== 'Message') continue;
+          if (msg.id > highestRealIdInBatch) {
+            highestRealIdInBatch = msg.id;
+          }
+          if (msg.id > this.maxKnownMessageId) {
+            this.maxKnownMessageId = msg.id;
+          }
+          const beforeCount = this.entries.size;
+          this.upsertMessage(msg);
+          if (this.entries.size > beforeCount) {
+            discoveredVideos += 1;
+          }
+        }
+
+        // Stop scanning once we pass the newest message in the channel
+        if (highestRealIdInBatch === 0 || highestRealIdInBatch < batchMaxId - 10) {
+          break;
+        }
+        cursor = batchMaxId + 1;
       }
+
+      logger.info('telegram_channel_id_scan_complete', {
+        channelTitle: this.channelTitle,
+        totalCatalogVideos: this.entries.size,
+        newlyDiscovered: discoveredVideos,
+        maxKnownMessageId: this.maxKnownMessageId,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      // Telegram bots cannot call messages.getHistory (BOT_METHOD_INVALID); live NewMessage forwarding still works!
       if (/BOT_METHOD_INVALID|Could not find the input entity/i.test(msg)) {
         logger.info('telegram_bot_live_listener_ready', {
           channelId: config.telegramChannelId,
@@ -286,7 +475,7 @@ class TelegramChannelService {
         return;
       }
       this.lastError =
-        msg || 'Could not read channel history. Make sure the bot is an Admin in your Telegram channel.';
+        msg || 'Could not scan Telegram channel. Make sure the bot is an Admin in your channel.';
       logger.warn('telegram_refresh_history_error', { message: this.lastError });
     }
   }
@@ -528,14 +717,15 @@ class TelegramChannelService {
       };
     }
 
+    await this.ensureCatalogLoadedFromDb();
     await this.ensureConnected();
     if (refresh && this.connected && config.telegramChannelId) {
       await this.refreshChannelHistory();
     }
 
-    const videos = Array.from(this.entries.values())
-      .map((e) => ({ ...e.item }))
-      .sort((a, b) => Date.parse(b.dateIso) - Date.parse(a.dateIso));
+    const videos = deduplicateTelegramCatalog(
+      Array.from(this.entries.values()).map((e) => ({ ...e.item }))
+    );
 
     return {
       configured: true,
@@ -552,7 +742,7 @@ class TelegramChannelService {
 
   /**
    * Downloads a forwarded Telegram video (up to 2 GB) via MTProto into the room's
-   * local server storage, automatically remuxing/transcoding MKV / HEVC / DDP 5.1
+   * local server storage, automatically fast-remuxing MKV / HEVC / DDP 5.1
    * into browser-playable faststart MP4 so every friend watches buffer-free.
    */
   async importVideoToRoom(params: {
@@ -561,6 +751,7 @@ class TelegramChannelService {
     uploadedByUserId: number;
     uploadedByUsername: string;
   }): Promise<UploadedMediaRecord> {
+    await this.ensureCatalogLoadedFromDb();
     const ok = await this.ensureConnected();
     if (!ok || !this.client) {
       throw new Error(this.lastError || 'Telegram channel connection is not active.');
@@ -576,7 +767,7 @@ class TelegramChannelService {
     }
 
     entry.importPromise = (async () => {
-      const { item, rawMessage } = entry;
+      const { item } = entry;
       const descriptor =
         resolveUploadedMediaDescriptor(item.filename, item.title) ||
         resolveUploadedMediaDescriptor(`${item.title || 'telegram_video'}.mp4`, item.title)!;
@@ -599,9 +790,12 @@ class TelegramChannelService {
         protectedIds.add(mediaId);
         await enforceUploadStorageQuota(protectedIds);
 
-        try {
+        // Fetch a fresh Api.Message (valid fileReference) if loaded from DB after restart/spin-down
+        let activeMessage = entry.rawMessage || (await this.resolveFreshMessage(entry));
+
+        const runParallelDownload = async (msg: Api.Message) => {
           await this.downloadDocumentParallel(
-            rawMessage,
+            msg,
             rawPath,
             item.sizeBytes,
             (received, speedBytesPerSec) => {
@@ -611,9 +805,21 @@ class TelegramChannelService {
               }
             }
           );
+        };
+
+        try {
+          await runParallelDownload(activeMessage);
         } catch (dlErr) {
-          await fs.promises.unlink(rawPath).catch(() => {});
-          throw dlErr;
+          const msgText = dlErr instanceof Error ? dlErr.message : String(dlErr);
+          // Automatically refresh expired Telegram fileReference and retry once seamlessly
+          if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/i.test(msgText)) {
+            await fs.promises.unlink(rawPath).catch(() => {});
+            activeMessage = await this.resolveFreshMessage(entry);
+            await runParallelDownload(activeMessage);
+          } else {
+            await fs.promises.unlink(rawPath).catch(() => {});
+            throw dlErr;
+          }
         }
 
         // Inspect codecs: MKV / HEVC 10-bit / DDP 5.1 are automatically converted to browser-ready faststart MP4

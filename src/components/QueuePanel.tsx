@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import { formatDuration } from '../shared/sync';
+import { isLocalFileMediaId, isUploadedMediaId } from '../shared/directMedia';
 import { parseOneBasedQueuePosition } from '../shared/queueOrder';
 import { summarizeTrackLikes } from '../shared/likesAndInvites';
 import type {
@@ -537,8 +538,23 @@ export function QueuePanel({
                               {track.source === 'direct' && (
                                 <>
                                   <span aria-hidden="true">·</span>
-                                  <span className="text-sky-600 dark:text-sky-400">
-                                    {track.mediaKind === 'audio' ? 'Direct audio' : 'Direct video'}
+                                  <span
+                                    className={
+                                      isLocalFileMediaId(track.youtubeId) ||
+                                      isUploadedMediaId(track.youtubeId)
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : 'text-sky-600 dark:text-sky-400'
+                                    }
+                                  >
+                                    {isLocalFileMediaId(track.youtubeId)
+                                      ? 'Local file sync'
+                                      : isUploadedMediaId(track.youtubeId)
+                                        ? track.mediaKind === 'audio'
+                                          ? 'Uploaded audio'
+                                          : 'Uploaded video'
+                                        : track.mediaKind === 'audio'
+                                          ? 'Direct audio'
+                                          : 'Direct video'}
                                   </span>
                                 </>
                               )}

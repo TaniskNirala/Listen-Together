@@ -58,6 +58,9 @@ export const config = {
   maxRooms: parsePositiveInt(process.env.MAX_ROOMS, 50),
   maxUsersPerRoom: parsePositiveInt(process.env.MAX_USERS_PER_ROOM, 30),
   maxPlaylistImport: parsePositiveInt(process.env.MAX_PLAYLIST_IMPORT, 100),
+  maxUploadBytes: parsePositiveInt(process.env.MAX_UPLOAD_MB, 1024) * 1024 * 1024,
+  maxUploadStorageBytes: parsePositiveInt(process.env.MAX_UPLOAD_STORAGE_MB, 3072) * 1024 * 1024,
+  uploadDir: (process.env.UPLOAD_DIR || '').trim(),
   chatPageSize: parsePositiveInt(process.env.CHAT_PAGE_SIZE, 100),
   maxHistoryItems: 50,
   sessionMaxAgeMs: 1000 * 60 * 60 * 24 * 14, // 14 days

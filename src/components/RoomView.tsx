@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import { primeAudioElementInGesture } from '../lib/backgroundAudio';
+import { isLocalFileMediaId, isUploadedMediaId } from '../shared/directMedia';
 import { summarizeRoomLikeStats, summarizeTrackLikes } from '../shared/likesAndInvites';
 import {
   MEDIA_QUALITY_STORAGE_KEY,
@@ -507,7 +508,11 @@ export function RoomView({
                 </span>
                 <span className="hidden truncate sm:inline">
                   {playerViewMode === 'video' && currentTrack?.source === 'direct'
-                    ? 'Showing direct video'
+                    ? isLocalFileMediaId(currentTrack.youtubeId)
+                      ? 'Synced local movie'
+                      : isUploadedMediaId(currentTrack.youtubeId)
+                        ? 'Playing uploaded video'
+                        : 'Showing direct video'
                     : getPlayerViewModeSummary(playerViewMode).helper}
                 </span>
               </div>
@@ -697,9 +702,22 @@ export function RoomView({
                       <span aria-hidden="true">·</span>
                       <span
                         data-testid="direct-media-badge"
-                        className="font-medium text-sky-600 dark:text-sky-400"
+                        className={`font-medium ${
+                          isLocalFileMediaId(currentTrack.youtubeId) ||
+                          isUploadedMediaId(currentTrack.youtubeId)
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-sky-600 dark:text-sky-400'
+                        }`}
                       >
-                        {currentTrack.mediaKind === 'audio' ? 'Direct audio' : 'Direct video'}
+                        {isLocalFileMediaId(currentTrack.youtubeId)
+                          ? 'Local file sync'
+                          : isUploadedMediaId(currentTrack.youtubeId)
+                            ? currentTrack.mediaKind === 'audio'
+                              ? 'Uploaded audio'
+                              : 'Uploaded video'
+                            : currentTrack.mediaKind === 'audio'
+                              ? 'Direct audio'
+                              : 'Direct video'}
                       </span>
                     </>
                   )}

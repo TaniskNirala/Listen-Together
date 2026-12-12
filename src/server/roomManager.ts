@@ -1541,6 +1541,8 @@ class RoomManager {
       source: m.source,
       sourceUrl: m.sourceUrl,
       mediaKind: m.mediaKind,
+      fileSizeBytes: m.fileSizeBytes,
+      originalFilename: m.originalFilename,
       matchedVia: m.matchedVia,
       addedByUserId: addedBy.id,
       addedByUsername: addedBy.username,
@@ -2689,6 +2691,19 @@ class RoomManager {
     }
 
     return affected;
+  }
+
+  getActiveMediaIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const room of this.roomsByCode.values()) {
+      if (room.playback.currentTrack?.youtubeId) {
+        ids.add(room.playback.currentTrack.youtubeId);
+      }
+      for (const track of room.playback.queue) {
+        if (track.youtubeId) ids.add(track.youtubeId);
+      }
+    }
+    return ids;
   }
 }
 

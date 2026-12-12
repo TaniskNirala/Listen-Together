@@ -1,7 +1,33 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Check, Link2, ListMusic, Loader2, Play, Plus, Radio, Search, X } from 'lucide-react';
+import { useEffect, useRef, useState, type DragEvent, type FormEvent } from 'react';
+import {
+  Check,
+  Film,
+  HardDrive,
+  Link2,
+  ListMusic,
+  Loader2,
+  Music,
+  Play,
+  Plus,
+  Radio,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
+import {
+  clearLocalUploadedMedia,
+  probeLocalMediaDurationSec,
+  registerLocalUploadedMedia,
+} from '../lib/localMediaCache';
 import { formatDuration } from '../shared/sync';
+import {
+  formatFileSize,
+  resolveUploadedMediaDescriptor,
+  UPLOAD_ACCEPT_ATTR,
+  type UploadedMediaRecord,
+} from '../shared/uploadedMedia';
 import type { PlaylistImportProgress, RoomSummary } from '../shared/types';
 
 interface SearchResultItem {
@@ -22,7 +48,7 @@ interface AddMusicModalProps {
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
-type ModalTab = 'search' | 'link' | 'batch';
+type ModalTab = 'search' | 'link' | 'upload' | 'batch';
 
 function looksLikeMusicUrl(value: string): boolean {
   const trimmed = value.trim();
@@ -53,6 +79,32 @@ export function AddMusicModal({
   const [activeActionKey, setActiveActionKey] = useState<string | null>(null);
   const [queuedIds, setQueuedIds] = useState<Set<string>>(() => new Set());
 
+  // Upload & Local Movie Sync tab state
+  const [uploadMode, setUploadMode] = useState<'local-sync' | 'server'>('local-sync');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadDurationSec, setUploadDurationSec] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ loaded: number; total: number }>({
+    loaded: 0,
+    total: 0,
+  });
+  const [roomUploads, setRoomUploads] = useState<UploadedMediaRecord[]>([]);
+  const [loadingUploads, setLoadingUploads] = useState(false);
+  const [maxUploadBytes, setMaxUploadBytes] = useState(1024 * 1024 * 1024);
+  const uploadXhrRef = useRef<XMLHttpRequest | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (uploadXhrRef.current) {
+        uploadXhrRef.current.abort();
+        uploadXhrRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     const loadRooms = async () => {
@@ -79,9 +131,291 @@ export function AddMusicModal({
     };
   }, [roomCode]);
 
+  useEffect(() => {
+    if (tab !== 'upload') return;
+    let cancelled = false;
+    setLoadingUploads(true);
+    const loadUploads = async () => {
+      try {
+        const data = await apiFetch<{
+          uploads: UploadedMediaRecord[];
+          maxUploadBytes?: number;
+        }>(`/api/media/rooms/${encodeURIComponent(targetRoomCode)}`);
+        if (!cancelled) {
+          setRoomUploads(data.uploads || []);
+          if (data.maxUploadBytes && data.maxUploadBytes > 0) {
+            setMaxUploadBytes(data.maxUploadBytes);
+          }
+        }
+      } catch {
+        if (!cancelled) setRoomUploads([]);
+      } finally {
+        if (!cancelled) setLoadingUploads(false);
+      }
+    };
+    void loadUploads();
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, targetRoomCode]);
+
   const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;
   const targetRoomLabel = targetRoom?.name || (targetRoomCode === roomCode ? roomName || roomCode : targetRoomCode);
   const isTargetingOtherRoom = !isCurrentRoom || targetRoomCode !== roomCode;
+
+  const handleChooseFile = async (file: File | null) => {
+    setError(null);
+    if (!file) {
+      setSelectedFile(null);
+      setUploadTitle('');
+      setUploadDurationSec(0);
+      return;
+    }
+
+    const descriptor = resolveUploadedMediaDescriptor(file.name);
+    if (!descriptor) {
+      setError(
+        'Unsupported file type. Pick an MP4, WebM, MOV, M4V, OGV, MP3, M4A, WAV, OGG, FLAC, or AAC file.'
+      );
+      return;
+    }
+
+    if (file.size === 0) {
+      setError('This file appears to be empty.');
+      return;
+    }
+
+    if (uploadMode === 'server' && file.size > maxUploadBytes) {
+      setError(
+        `File exceeds the ${formatFileSize(maxUploadBytes)} server upload limit. Switch to "Local Movie Sync" for unlimited file sizes with 0% buffering.`
+      );
+      return;
+    }
+
+    setSelectedFile(file);
+    setUploadTitle(descriptor.suggestedTitle);
+    setUploadDurationSec(0);
+    const detectedDur = await probeLocalMediaDurationSec(file);
+    setUploadDurationSec(detectedDur);
+  };
+
+  const handleSelectUploadMode = (nextMode: 'local-sync' | 'server') => {
+    if (uploading) return;
+    setError(null);
+    setUploadMode(nextMode);
+    if (nextMode === 'server' && selectedFile && selectedFile.size > maxUploadBytes) {
+      setError(
+        `Selected file (${formatFileSize(selectedFile.size)}) exceeds the ${formatFileSize(
+          maxUploadBytes
+        )} server upload limit. Use "Local Movie Sync" for movies of any size.`
+      );
+    }
+  };
+
+  const handleStartLocalSync = async (playNow: boolean) => {
+    if (!selectedFile || uploading) return;
+    const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    setError(null);
+    setUploading(true);
+    try {
+      const data = await apiFetch<{
+        mediaId: string;
+        roomName?: string;
+        track?: { title?: string };
+      }>(`/api/media/rooms/${encodeURIComponent(targetRoomCode)}/local-sync`, {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: selectedFile.name,
+          title: uploadTitle.trim() || selectedFile.name,
+          sizeBytes: selectedFile.size,
+          durationSec: uploadDurationSec,
+          playNow: effectivePlayNow,
+        }),
+      });
+
+      if (data.mediaId) {
+        registerLocalUploadedMedia(data.mediaId, selectedFile, {
+          kind: 'file',
+          filename: selectedFile.name,
+          sizeBytes: selectedFile.size,
+        });
+      }
+
+      const displayTitle = data.track?.title || uploadTitle.trim() || selectedFile.name;
+      const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
+      onNotify(
+        effectivePlayNow
+          ? `Synced "${displayTitle}" buffer-free — friends can now select their copy.`
+          : `Queued "${displayTitle}" for local movie sync${destSuffix}.`,
+        'success'
+      );
+      setSelectedFile(null);
+      setUploadTitle('');
+      setUploadDurationSec(0);
+      onClose();
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Could not start local movie sync. Please try again.'
+      );
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleUploadDrop = (e: DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (uploading) return;
+    const dropped = e.dataTransfer.files?.[0] ?? null;
+    if (dropped) {
+      void handleChooseFile(dropped);
+    }
+  };
+
+  const handleStartUpload = (playNow: boolean) => {
+    if (!selectedFile || uploading) return;
+    const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    setError(null);
+    setUploading(true);
+    setUploadProgress({ loaded: 0, total: selectedFile.size });
+
+    const params = new URLSearchParams({
+      filename: selectedFile.name,
+      title: uploadTitle.trim() || selectedFile.name,
+      durationSec: String(uploadDurationSec),
+      playNow: effectivePlayNow ? '1' : '0',
+    });
+
+    const xhr = new XMLHttpRequest();
+    uploadXhrRef.current = xhr;
+    xhr.open(
+      'POST',
+      `/api/media/rooms/${encodeURIComponent(targetRoomCode)}/upload?${params.toString()}`
+    );
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    xhr.setRequestHeader('Content-Type', selectedFile.type || 'application/octet-stream');
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        setUploadProgress({ loaded: ev.loaded, total: ev.total });
+      } else {
+        setUploadProgress({ loaded: ev.loaded, total: selectedFile.size });
+      }
+    };
+
+    xhr.onload = () => {
+      uploadXhrRef.current = null;
+      setUploading(false);
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+      } catch {
+        payload = {};
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const media = payload.media as UploadedMediaRecord | undefined;
+        if (media?.id && selectedFile) {
+          registerLocalUploadedMedia(media.id, selectedFile, {
+            kind: 'file',
+            filename: selectedFile.name,
+            sizeBytes: selectedFile.size,
+          });
+        }
+        const destSuffix = isTargetingOtherRoom
+          ? ` in ${(payload.roomName as string) || targetRoomLabel}`
+          : '';
+        onNotify(
+          effectivePlayNow
+            ? `Uploaded & playing "${media?.title || uploadTitle}" — friends can pre-buffer for 0% buffering.`
+            : `Uploaded & queued "${media?.title || uploadTitle}"${destSuffix}.`,
+          'success'
+        );
+        setSelectedFile(null);
+        setUploadTitle('');
+        setUploadDurationSec(0);
+        onClose();
+      } else {
+        setError(
+          typeof payload.error === 'string' && payload.error
+            ? payload.error
+            : `Upload failed (${xhr.status}). Please try again.`
+        );
+      }
+    };
+
+    xhr.onerror = () => {
+      uploadXhrRef.current = null;
+      setUploading(false);
+      setError('Upload failed due to a network interruption. Please try again.');
+    };
+
+    xhr.onabort = () => {
+      uploadXhrRef.current = null;
+      setUploading(false);
+      setUploadProgress({ loaded: 0, total: 0 });
+    };
+
+    xhr.send(selectedFile);
+  };
+
+  const handleCancelUpload = () => {
+    if (uploadXhrRef.current) {
+      uploadXhrRef.current.abort();
+      uploadXhrRef.current = null;
+    }
+  };
+
+  const handleEnqueueExistingUpload = async (item: UploadedMediaRecord, playNow: boolean) => {
+    const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    const key = `upload:${effectivePlayNow ? 'play' : 'queue'}:${item.id}`;
+    setActiveActionKey(key);
+    setError(null);
+    try {
+      const data = await apiFetch<{ roomName?: string }>(
+        `/api/media/rooms/${encodeURIComponent(targetRoomCode)}/${encodeURIComponent(item.id)}/enqueue`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ playNow: effectivePlayNow }),
+        }
+      );
+      if (effectivePlayNow) {
+        onNotify(`Now playing "${item.title}".`, 'success');
+        onClose();
+      } else {
+        setQueuedIds((prev) => {
+          const next = new Set(prev);
+          next.add(item.id);
+          return next;
+        });
+        const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
+        onNotify(`Queued "${item.title}"${destSuffix}.`, 'success');
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not queue uploaded file.');
+    } finally {
+      setActiveActionKey(null);
+    }
+  };
+
+  const handleDeleteExistingUpload = async (item: UploadedMediaRecord) => {
+    const key = `upload:delete:${item.id}`;
+    setActiveActionKey(key);
+    setError(null);
+    try {
+      await apiFetch(`/api/media/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+      clearLocalUploadedMedia(item.id);
+      setRoomUploads((prev) => prev.filter((u) => u.id !== item.id));
+      onNotify(`Removed "${item.title}" from room uploads.`, 'info');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not delete uploaded file.');
+    } finally {
+      setActiveActionKey(null);
+    }
+  };
 
   const submitLinkValue = async (rawInput: string) => {
     setError(null);
@@ -318,7 +652,7 @@ export function AddMusicModal({
 
         {/* Mode Switcher */}
         <div className="px-5 pt-4">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#0B0E14]">
+          <div className="grid grid-cols-4 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-[#0B0E14]">
             <button
               type="button"
               onClick={() => {
@@ -348,6 +682,21 @@ export function AddMusicModal({
             >
               <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
               Paste Link
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('upload');
+                setError(null);
+              }}
+              className={`inline-flex h-10 items-center justify-center gap-1.5 rounded-lg text-xs font-medium transition-colors ${
+                tab === 'upload'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1E2636] dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              Upload
             </button>
             <button
               type="button"
@@ -544,6 +893,388 @@ export function AddMusicModal({
                 )}
               </button>
             </form>
+          )}
+
+          {tab === 'upload' && (
+            <div className="space-y-4">
+              {/* Two-mode selector: Local Movie Sync (0% buffer for everyone, any size) vs Upload to Server */}
+              <div className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 bg-slate-100/80 p-1.5 dark:border-[#242C3D] dark:bg-[#0B0E14]">
+                <button
+                  type="button"
+                  data-testid="upload-mode-local-sync"
+                  disabled={uploading}
+                  onClick={() => handleSelectUploadMode('local-sync')}
+                  className={`flex flex-col items-start rounded-xl px-3 py-2 text-left transition-colors ${
+                    uploadMode === 'local-sync'
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A202E] dark:text-white'
+                      : 'text-slate-600 hover:bg-white/60 dark:text-slate-400 dark:hover:bg-[#131822]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                    <HardDrive className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                    Local Movie Sync
+                  </span>
+                  <span className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    0% buffer · Any file size · No upload
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="upload-mode-server"
+                  disabled={uploading}
+                  onClick={() => handleSelectUploadMode('server')}
+                  className={`flex flex-col items-start rounded-xl px-3 py-2 text-left transition-colors ${
+                    uploadMode === 'server'
+                      ? 'bg-white text-slate-900 shadow-sm dark:bg-[#1A202E] dark:text-white'
+                      : 'text-slate-600 hover:bg-white/60 dark:text-slate-400 dark:hover:bg-[#131822]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                    <Upload className="h-3.5 w-3.5 text-orange-500" aria-hidden="true" />
+                    Upload to Server
+                  </span>
+                  <span className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Friends stream or pre-buffer · Up to {formatFileSize(maxUploadBytes)}
+                  </span>
+                </button>
+              </div>
+
+              <div>
+                <input
+                  ref={fileInputRef}
+                  id="upload-media-file"
+                  data-testid="upload-media-input"
+                  type="file"
+                  accept={UPLOAD_ACCEPT_ATTR}
+                  disabled={uploading}
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] ?? null;
+                    void handleChooseFile(picked);
+                    e.target.value = '';
+                  }}
+                  className="sr-only"
+                />
+
+                {!selectedFile ? (
+                  <label
+                    htmlFor="upload-media-file"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={handleUploadDrop}
+                    className={`flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-5 py-7 text-center transition-colors ${
+                      dragActive
+                        ? 'border-orange-500 bg-orange-50/70 dark:border-orange-500 dark:bg-orange-500/10'
+                        : 'border-slate-300 bg-slate-50/70 hover:border-orange-400 hover:bg-slate-100/80 dark:border-[#2A3347] dark:bg-[#0B0E14]/80 dark:hover:border-orange-500/60 dark:hover:bg-[#161D2B]'
+                    }`}
+                  >
+                    <div
+                      className={`mb-2.5 flex h-11 w-11 items-center justify-center rounded-xl ${
+                        uploadMode === 'local-sync'
+                          ? 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400'
+                          : 'bg-orange-500/10 text-orange-600 dark:bg-orange-500/15 dark:text-orange-400'
+                      }`}
+                    >
+                      {uploadMode === 'local-sync' ? (
+                        <HardDrive className="h-5 w-5" aria-hidden="true" />
+                      ) : (
+                        <Upload className="h-5 w-5" aria-hidden="true" />
+                      )}
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {uploadMode === 'local-sync'
+                        ? 'Choose a movie file everyone already has downloaded'
+                        : 'Choose a downloaded video or audio file to upload'}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      {uploadMode === 'local-sync'
+                        ? 'Drag & drop or click to browse · MP4, WebM, MOV, MP3, WAV · Unlimited size (2 GB–10 GB+)'
+                        : `Drag & drop or click to browse · MP4, WebM, MOV, MP3, WAV, M4A · Up to ${formatFileSize(
+                            maxUploadBytes
+                          )}`}
+                    </p>
+                    <p className="mt-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                      {uploadMode === 'local-sync'
+                        ? 'Zero upload wait — friends pick their copy to watch in perfect sync with 0% buffering'
+                        : 'Friends can stream immediately or click Pre-buffer (0% buffer) to cache locally'}
+                    </p>
+                  </label>
+                ) : (
+                  <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-4 dark:border-[#242C3D] dark:bg-[#0B0E14]">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+                          {selectedFile.type.startsWith('audio/') ? (
+                            <Music className="h-5 w-5" aria-hidden="true" />
+                          ) : (
+                            <Film className="h-5 w-5" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {selectedFile.name}
+                          </p>
+                          <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                            {formatFileSize(selectedFile.size)}
+                            {uploadDurationSec > 0 ? ` · ${formatDuration(uploadDurationSec)}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      {!uploading && (
+                        <button
+                          type="button"
+                          onClick={() => void handleChooseFile(null)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-300 dark:hover:bg-[#1E2636]"
+                        >
+                          Change
+                        </button>
+                      )}
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="upload-media-title"
+                        className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400"
+                      >
+                        Display title
+                      </label>
+                      <input
+                        id="upload-media-title"
+                        data-testid="upload-media-title"
+                        type="text"
+                        maxLength={160}
+                        disabled={uploading}
+                        value={uploadTitle}
+                        onChange={(e) => setUploadTitle(e.target.value)}
+                        className="h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 disabled:opacity-60 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-100"
+                      />
+                    </div>
+
+                    {uploading && uploadMode === 'server' ? (
+                      <div className="space-y-2 pt-1">
+                        <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-500" />
+                            Uploading video...
+                          </span>
+                          <span className="font-mono tabular-nums">
+                            {uploadProgress.total > 0
+                              ? `${Math.min(100, Math.round((uploadProgress.loaded / uploadProgress.total) * 100))}%`
+                              : '0%'}{' '}
+                            ({formatFileSize(uploadProgress.loaded)} /{' '}
+                            {formatFileSize(uploadProgress.total || selectedFile.size)})
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#1E2636]">
+                          <div
+                            className="h-full rounded-full bg-orange-500 transition-all duration-150"
+                            style={{
+                              width: `${
+                                uploadProgress.total > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round((uploadProgress.loaded / uploadProgress.total) * 100)
+                                    )
+                                  : 5
+                              }%`,
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCancelUpload}
+                          className="inline-flex h-9 w-full items-center justify-center rounded-xl border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1E2636]"
+                        >
+                          Cancel upload
+                        </button>
+                      </div>
+                    ) : uploadMode === 'local-sync' ? (
+                      <div className="space-y-2 pt-1">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Your video stays on your device (0 MB uploaded). Friends will be prompted to pick their copy of{' '}
+                          <span className="font-medium text-slate-700 dark:text-slate-200">
+                            {selectedFile.name}
+                          </span>{' '}
+                          for instant 0% buffering.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          {!isTargetingOtherRoom && (
+                            <button
+                              type="button"
+                              disabled={uploading}
+                              data-testid="local-sync-play-now-btn"
+                              onClick={() => void handleStartLocalSync(true)}
+                              className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60"
+                            >
+                              {uploading ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                              )}
+                              Start Sync & Play Now
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={uploading}
+                            data-testid="local-sync-queue-btn"
+                            onClick={() => void handleStartLocalSync(false)}
+                            className={`inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors disabled:opacity-60 ${
+                              isTargetingOtherRoom
+                                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                                : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]'
+                            }`}
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            {isTargetingOtherRoom
+                              ? `Queue Sync in ${targetRoomLabel}`
+                              : 'Queue Local Sync'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {!isTargetingOtherRoom && (
+                          <button
+                            type="button"
+                            disabled={selectedFile.size > maxUploadBytes}
+                            data-testid="upload-play-now-btn"
+                            onClick={() => handleStartUpload(true)}
+                            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-orange-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-orange-500 disabled:opacity-50"
+                          >
+                            <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                            Upload & Play Now
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={selectedFile.size > maxUploadBytes}
+                          data-testid="upload-queue-btn"
+                          onClick={() => handleStartUpload(false)}
+                          className={`inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                            isTargetingOtherRoom
+                              ? 'bg-orange-600 text-white hover:bg-orange-500'
+                              : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]'
+                          }`}
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          {isTargetingOtherRoom
+                            ? `Upload to ${targetRoomLabel}`
+                            : 'Upload & Queue'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Previously Uploaded Room Files */}
+              <div className="border-t border-slate-200 pt-3.5 dark:border-[#1E2636]">
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Uploaded in this room
+                  </h3>
+                  {loadingUploads && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />
+                  )}
+                </div>
+
+                {!loadingUploads && roomUploads.length === 0 ? (
+                  <p className="py-2 text-xs text-slate-500 dark:text-slate-400">
+                    No files uploaded in this room yet. Uploaded videos stay ready here for
+                    instant replay without re-uploading.
+                  </p>
+                ) : (
+                  <ul
+                    data-testid="room-uploads-list"
+                    className="divide-y divide-slate-200 dark:divide-[#1E2636]"
+                  >
+                    {roomUploads.map((item) => {
+                      const isPlayingAction = activeActionKey === `upload:play:${item.id}`;
+                      const isQueueAction = activeActionKey === `upload:queue:${item.id}`;
+                      const isDeleting = activeActionKey === `upload:delete:${item.id}`;
+                      const isBusy = activeActionKey !== null || uploading;
+                      const isQueued = queuedIds.has(item.id);
+
+                      return (
+                        <li key={item.id} className="flex items-center gap-2.5 py-2.5">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+                            {item.mediaKind === 'audio' ? (
+                              <Music className="h-4 w-4" aria-hidden="true" />
+                            ) : (
+                              <Film className="h-4 w-4" aria-hidden="true" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                              {item.title}
+                            </p>
+                            <p className="truncate text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                              {formatFileSize(item.sizeBytes)}
+                              {item.durationSec > 0 ? ` · ${formatDuration(item.durationSec)}` : ''}
+                              {` · by ${item.uploadedByUsername}`}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {!isTargetingOtherRoom && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleEnqueueExistingUpload(item, true)}
+                                aria-label={`Play uploaded ${item.title} now`}
+                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
+                              >
+                                {isPlayingAction ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                                )}
+                                Play
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleEnqueueExistingUpload(item, false)}
+                              aria-label={`Queue uploaded ${item.title}`}
+                              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2 text-xs font-medium disabled:opacity-50 ${
+                                isQueued
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                  : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]'
+                              }`}
+                            >
+                              {isQueueAction ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : isQueued ? (
+                                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                              {isQueued ? 'Queued' : 'Queue'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteExistingUpload(item)}
+                              aria-label={`Delete uploaded ${item.title}`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                            >
+                              {isDeleting ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </div>
           )}
 
           {tab === 'batch' && (

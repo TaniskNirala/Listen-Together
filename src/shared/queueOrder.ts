@@ -1,4 +1,10 @@
-import { isDirectMediaId, isSafeDirectMediaUrl, isValidTrackMediaId } from './directMedia';
+import {
+  isDirectMediaId,
+  isLocalFileMediaId,
+  isSafeDirectMediaUrl,
+  isUploadedMediaId,
+  isValidTrackMediaId,
+} from './directMedia';
 import type { TrackSource } from './types';
 
 /**
@@ -83,7 +89,11 @@ export function buildReplayTrackMetadata(
   }
 
   const youtubeId = track.youtubeId;
-  const isDirect = track.source === 'direct' || isDirectMediaId(youtubeId);
+  const isDirect =
+    track.source === 'direct' ||
+    isDirectMediaId(youtubeId) ||
+    isUploadedMediaId(youtubeId) ||
+    isLocalFileMediaId(youtubeId);
   if (isDirect && !isSafeDirectMediaUrl(track.sourceUrl)) {
     return null;
   }

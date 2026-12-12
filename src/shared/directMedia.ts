@@ -4,6 +4,12 @@ export type DirectMediaKind = 'video' | 'audio';
 
 export const DIRECT_MEDIA_ID_PREFIX = 'dm_';
 export const DIRECT_MEDIA_ID_REGEX = /^dm_[a-f0-9]{12}$/;
+export const UPLOADED_MEDIA_ID_PREFIX = 'up_';
+export const UPLOADED_MEDIA_ID_REGEX = /^up_[a-f0-9]{12}$/;
+export const UPLOADED_MEDIA_URL_REGEX = /^\/api\/media\/up_[a-f0-9]{12}$/;
+export const LOCAL_FILE_MEDIA_ID_PREFIX = 'lf_';
+export const LOCAL_FILE_MEDIA_ID_REGEX = /^lf_[a-f0-9]{12}$/;
+export const LOCAL_FILE_MEDIA_URL_REGEX = /^local-file:\/\/lf_[a-f0-9]{12}$/;
 export const YOUTUBE_ID_STRICT_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 
 const DIRECT_VIDEO_EXTENSIONS = new Set(['mp4', 'm4v', 'webm', 'mov', 'ogv']);
@@ -22,15 +28,42 @@ export function isDirectMediaId(id: string | null | undefined): boolean {
   return Boolean(id && DIRECT_MEDIA_ID_REGEX.test(id));
 }
 
+export function isUploadedMediaId(id: string | null | undefined): boolean {
+  return Boolean(id && UPLOADED_MEDIA_ID_REGEX.test(id));
+}
+
+export function isUploadedMediaUrl(raw: string | null | undefined): boolean {
+  return Boolean(raw && UPLOADED_MEDIA_URL_REGEX.test(raw.trim()));
+}
+
+export function isLocalFileMediaId(id: string | null | undefined): boolean {
+  return Boolean(id && LOCAL_FILE_MEDIA_ID_REGEX.test(id));
+}
+
+export function isLocalFileMediaUrl(raw: string | null | undefined): boolean {
+  return Boolean(raw && LOCAL_FILE_MEDIA_URL_REGEX.test(raw.trim()));
+}
+
 export function isValidTrackMediaId(id: string | null | undefined): boolean {
-  return Boolean(id && (YOUTUBE_ID_STRICT_REGEX.test(id) || DIRECT_MEDIA_ID_REGEX.test(id)));
+  return Boolean(
+    id &&
+      (YOUTUBE_ID_STRICT_REGEX.test(id) ||
+        DIRECT_MEDIA_ID_REGEX.test(id) ||
+        UPLOADED_MEDIA_ID_REGEX.test(id) ||
+        LOCAL_FILE_MEDIA_ID_REGEX.test(id))
+  );
 }
 
 export function isDirectMediaTrack(
   track: Pick<Track, 'source' | 'youtubeId' | 'sourceUrl'> | null | undefined
 ): boolean {
   if (!track) return false;
-  return track.source === 'direct' || isDirectMediaId(track.youtubeId);
+  return (
+    track.source === 'direct' ||
+    isDirectMediaId(track.youtubeId) ||
+    isUploadedMediaId(track.youtubeId) ||
+    isLocalFileMediaId(track.youtubeId)
+  );
 }
 
 /**
@@ -99,13 +132,15 @@ function isBlockedOrPrivateHost(rawHost: string): boolean {
 }
 
 /**
- * Validates that a direct media URL uses http/https, carries no embedded credentials,
- * and targets a public web host (never localhost, private LAN, or metadata endpoints).
+ * Validates that a direct media URL is a same-origin uploaded media route (`/api/media/up_<12hex>`),
+ * a local-file sync marker (`local-file://lf_<12hex>`), or a safe public http/https URL.
  */
 export function isSafeDirectMediaUrl(raw: string | null | undefined): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return false;
+  if (isUploadedMediaUrl(trimmed)) return true;
+  if (isLocalFileMediaUrl(trimmed)) return true;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;

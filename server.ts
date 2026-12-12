@@ -17,6 +17,7 @@ import adminRoutes from './src/server/routes/adminRoutes';
 import roomRoutes from './src/server/routes/roomRoutes';
 import inviteRoutes from './src/server/routes/inviteRoutes';
 import musicRoutes from './src/server/routes/musicRoutes';
+import mediaRoutes from './src/server/routes/mediaRoutes';
 import statsRoutes from './src/server/routes/statsRoutes';
 import nicknameRoutes from './src/server/routes/nicknameRoutes';
 import { listeningStatsService } from './src/server/statsService';
@@ -162,6 +163,7 @@ async function bootstrap() {
   app.use('/api/rooms', roomRoutes);
   app.use('/api/invites', inviteRoutes);
   app.use('/api/music', musicRoutes);
+  app.use('/api/media', mediaRoutes);
   app.use('/api/stats', statsRoutes);
   app.use('/api/nicknames', nicknameRoutes);
 

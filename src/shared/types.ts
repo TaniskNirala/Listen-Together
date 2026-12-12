@@ -48,6 +48,8 @@ export interface Track {
   source: TrackSource;
   sourceUrl: string;
   mediaKind?: 'video' | 'audio';
+  fileSizeBytes?: number;
+  originalFilename?: string;
   matchedVia?: 'youtube';
   addedByUserId: number | null;
   addedByUsername: string;

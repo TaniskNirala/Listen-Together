@@ -1,5 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Disc3, Headphones, Loader2, Maximize2 } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Disc3,
+  Download,
+  Film,
+  FolderOpen,
+  HardDriveDownload,
+  Headphones,
+  Loader2,
+  Maximize2,
+  X,
+} from 'lucide-react';
 import {
   getSilentKeepAliveWavDataUrl,
   primeAudioElementInGesture,
@@ -23,7 +35,21 @@ import {
   getBufferedAheadSec,
   type TimeRangeSegment,
 } from '../shared/bufferHealth';
-import { isDirectMediaTrack, isSafeDirectMediaUrl } from '../shared/directMedia';
+import {
+  clearLocalUploadedMedia,
+  getLocalUploadedMediaEntry,
+  getLocalUploadedMediaUrl,
+  prebufferMediaUrlToLocalCache,
+  probeLocalMediaDurationSec,
+  registerLocalUploadedMedia,
+  subscribeLocalMediaCache,
+} from '../lib/localMediaCache';
+import {
+  isDirectMediaTrack,
+  isLocalFileMediaId,
+  isSafeDirectMediaUrl,
+  isUploadedMediaId,
+} from '../shared/directMedia';
 import {
   buildDirectQualityVariantUrl,
   detectDirectUrlResolution,
@@ -41,8 +67,16 @@ import {
 import {
   computeExpectedPositionSec,
   evaluateDriftCorrection,
+  formatDuration,
   sanitizePlaybackRate,
 } from '../shared/sync';
+import {
+  describeLocalFileMatch,
+  formatFileSize,
+  resolveUploadedMediaDescriptor,
+  UPLOAD_ACCEPT_ATTR,
+  type LocalFileMatchAssessment,
+} from '../shared/uploadedMedia';
 import type { ChatLyricTag, RoomPlaybackState } from '../shared/types';
 import { LyricsStage } from './LyricsStage';
 
@@ -271,6 +305,16 @@ export function YouTubeSyncPlayer({
   }, []);
   const [artworkFailed, setArtworkFailed] = useState(false);
   const [directMediaError, setDirectMediaError] = useState<string | null>(null);
+  const [localMediaRev, setLocalMediaRev] = useState(0);
+  const [prebuffering, setPrebuffering] = useState(false);
+  const [prebufferProgress, setPrebufferProgress] = useState<{ loaded: number; total: number }>({
+    loaded: 0,
+    total: 0,
+  });
+  const [prebufferError, setPrebufferError] = useState<string | null>(null);
+  const [localMatchNote, setLocalMatchNote] = useState<LocalFileMatchAssessment | null>(null);
+  const prebufferAbortRef = useRef<AbortController | null>(null);
+  const attachLocalFileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDocumentHidden, setIsDocumentHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
   );
@@ -279,9 +323,23 @@ export function YouTubeSyncPlayer({
   // Tracks the youtubeId if YouTube blocked iframe video embedding (101/150) while native audio works
   const [embedBlockedVideoId, setEmbedBlockedVideoId] = useState<string | null>(null);
 
+  useEffect(() => {
+    return subscribeLocalMediaCache(() => {
+      setLocalMediaRev((rev) => rev + 1);
+    });
+  }, []);
+
   const currentTrack = playback.currentTrack;
   const hasTrack = Boolean(currentTrack);
   const isDirectTrack = isDirectMediaTrack(currentTrack);
+  const isLocalSyncTrack = Boolean(currentTrack && isLocalFileMediaId(currentTrack.youtubeId));
+  const isUploadedTrack = Boolean(currentTrack && isUploadedMediaId(currentTrack.youtubeId));
+  // Reference localMediaRev so this recomputes immediately whenever local cache changes
+  const localMediaEntry =
+    currentTrack && localMediaRev >= 0
+      ? getLocalUploadedMediaEntry(currentTrack.youtubeId)
+      : null;
+  const needsLocalFile = Boolean(isLocalSyncTrack && !localMediaEntry);
   const nativeStreamFailed = Boolean(
     currentTrack && failedStreamVideoId === currentTrack.youtubeId
   );
@@ -310,7 +368,24 @@ export function YouTubeSyncPlayer({
 
   useEffect(() => {
     setDirectMediaError(null);
+    setPrebufferError(null);
+    setLocalMatchNote(null);
+    if (prebufferAbortRef.current) {
+      prebufferAbortRef.current.abort();
+      prebufferAbortRef.current = null;
+    }
+    setPrebuffering(false);
+    setPrebufferProgress({ loaded: 0, total: 0 });
   }, [currentTrack?.id, currentTrack?.sourceUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (prebufferAbortRef.current) {
+        prebufferAbortRef.current.abort();
+        prebufferAbortRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     // Reset per-track stream failure state when moving to a different video
@@ -345,8 +420,18 @@ export function YouTubeSyncPlayer({
     track: NonNullable<RoomPlaybackState['currentTrack']>,
     qualityPref: MediaQualityPreference
   ): string => {
+    const localUrl = getLocalUploadedMediaUrl(track.youtubeId);
+    if (localUrl) return localUrl;
+
+    if (isLocalFileMediaId(track.youtubeId)) {
+      return '';
+    }
+
     const baseUrl = track.sourceUrl || '';
     if (!baseUrl) return '';
+    if (isUploadedMediaId(track.youtubeId)) {
+      return baseUrl;
+    }
     if (
       directQualityFallbackRef.current &&
       directQualityFallbackRef.current.trackId === track.id &&
@@ -1113,22 +1198,38 @@ export function YouTubeSyncPlayer({
       if (!videoEl.getAttribute('src')) return;
       const current = playbackRef.current;
       const track = current.currentTrack;
-      // If a user-requested quality variant URL (e.g. _480p.mp4) failed, seamlessly fall back to original URL
+      // If a local blob URL or user-requested quality variant URL failed, seamlessly fall back to original URL
       if (
         track?.sourceUrl &&
         loadedDirectUrlRef.current &&
         loadedDirectUrlRef.current !== track.sourceUrl
       ) {
-        const failedQuality = qualityRef.current;
-        directQualityFallbackRef.current = {
-          trackId: track.id,
-          failedQuality,
-        };
-        const origLabel = detectDirectUrlResolution(track.sourceUrl);
-        callbacksRef.current.onQualityStatusChange?.({
-          activeLabel: origLabel,
-          fallbackNote: `${failedQuality} unavailable for this link — playing ${origLabel || 'original'}`,
-        });
+        const wasLocalBlob = loadedDirectUrlRef.current.startsWith('blob:');
+        if (wasLocalBlob) {
+          clearLocalUploadedMedia(track.youtubeId);
+          if (isLocalFileMediaId(track.youtubeId)) {
+            loadedDirectUrlRef.current = null;
+            videoEl.pause();
+            videoEl.removeAttribute('src');
+            videoEl.load();
+            updateBuffering(false, true);
+            setDirectMediaError(
+              'This browser could not decode the selected file. Try an MP4 (H.264/AAC) or WebM copy.'
+            );
+            return;
+          }
+        } else {
+          const failedQuality = qualityRef.current;
+          directQualityFallbackRef.current = {
+            trackId: track.id,
+            failedQuality,
+          };
+          const origLabel = detectDirectUrlResolution(track.sourceUrl);
+          callbacksRef.current.onQualityStatusChange?.({
+            activeLabel: origLabel,
+            fallbackNote: `${failedQuality} unavailable for this link — playing ${origLabel || 'original'}`,
+          });
+        }
         const expected = computeServerExpectedSec();
         loadedDirectUrlRef.current = track.sourceUrl;
         pendingDirectSeekRef.current = expected;
@@ -1309,7 +1410,23 @@ export function YouTubeSyncPlayer({
       }
 
       const resolvedDirectUrl = resolveDirectMediaUrl(track, quality);
-      if (!isSafeDirectMediaUrl(resolvedDirectUrl)) {
+      // Local Movie Sync track: wait cleanly until this listener selects their own downloaded copy
+      if (isLocalFileMediaId(track.youtubeId) && !resolvedDirectUrl) {
+        if (loadedDirectUrlRef.current) {
+          loadedDirectTrackIdRef.current = null;
+          loadedDirectUrlRef.current = null;
+          videoEl.pause();
+          videoEl.removeAttribute('src');
+          videoEl.load();
+        }
+        updateBuffering(false, true);
+        return;
+      }
+
+      const isTrustedLocalBlob =
+        Boolean(resolvedDirectUrl) &&
+        resolvedDirectUrl === getLocalUploadedMediaUrl(track.youtubeId);
+      if (!isTrustedLocalBlob && !isSafeDirectMediaUrl(resolvedDirectUrl)) {
         setDirectMediaError('This media link is not allowed.');
         return;
       }
@@ -1634,6 +1751,7 @@ export function YouTubeSyncPlayer({
     audioUnlocked,
     activeEngine,
     quality,
+    localMediaRev,
   ]);
 
   // Buffer-aware periodic drift correction every 3.5 seconds + immediate resync on foreground/online return
@@ -1883,6 +2001,9 @@ export function YouTubeSyncPlayer({
       isSafeDirectMediaUrl(current.currentTrack.sourceUrl)
     ) {
       const targetUrl = resolveDirectMediaUrl(current.currentTrack, qualityRef.current);
+      if (!targetUrl && isLocalFileMediaId(current.currentTrack.youtubeId)) {
+        return;
+      }
       const expected = computeServerExpectedSec();
       const needsLoad =
         loadedDirectTrackIdRef.current !== current.currentTrack.id ||
@@ -1890,7 +2011,10 @@ export function YouTubeSyncPlayer({
       videoEl.volume = Math.min(1, Math.max(0, volume / 100));
       videoEl.muted = muted;
       videoEl.playbackRate = baseRate;
-      if (needsLoad && isSafeDirectMediaUrl(targetUrl)) {
+      const isTrustedLocalBlob =
+        Boolean(targetUrl) &&
+        targetUrl === getLocalUploadedMediaUrl(current.currentTrack.youtubeId);
+      if (needsLoad && (isTrustedLocalBlob || isSafeDirectMediaUrl(targetUrl))) {
         loadedDirectTrackIdRef.current = current.currentTrack.id;
         loadedDirectUrlRef.current = targetUrl;
         pendingDirectSeekRef.current = expected;
@@ -1979,24 +2103,171 @@ export function YouTubeSyncPlayer({
     }
   };
 
+  const handleAttachLocalFile = async (file: File | null) => {
+    const track = playbackRef.current.currentTrack;
+    if (!file || !track) return;
+    setPrebufferError(null);
+    setDirectMediaError(null);
+
+    const descriptor = resolveUploadedMediaDescriptor(file.name);
+    if (!descriptor) {
+      setPrebufferError(
+        'Unsupported file type. Pick an MP4, WebM, MOV, M4V, OGV, MP3, M4A, WAV, OGG, FLAC, or AAC file.'
+      );
+      return;
+    }
+    if (file.size === 0) {
+      setPrebufferError('Selected file appears to be empty.');
+      return;
+    }
+
+    if (prebufferAbortRef.current) {
+      prebufferAbortRef.current.abort();
+      prebufferAbortRef.current = null;
+      setPrebuffering(false);
+    }
+
+    // Register immediately so playback snaps into 0% buffer sync with zero delay
+    registerLocalUploadedMedia(track.youtubeId, file, {
+      kind: 'file',
+      filename: file.name,
+      sizeBytes: file.size,
+    });
+
+    // Picking a file is an explicit user gesture; unlock audio so movie sync starts right away
+    if (!audioUnlockedRef.current) {
+      manualLocalPauseRef.current = false;
+      callbacksRef.current.onUnlockAudio();
+    }
+
+    // Check file match (size & duration) in background to warn gently if a friend picked a different cut
+    const initialMatch = describeLocalFileMatch(
+      {
+        name: file.name,
+        sizeBytes: file.size,
+      },
+      {
+        originalFilename: track.originalFilename,
+        fileSizeBytes: track.fileSizeBytes,
+        durationSec: track.durationSec,
+      }
+    );
+    setLocalMatchNote(initialMatch);
+
+    const detectedDuration = await probeLocalMediaDurationSec(file);
+    if (detectedDuration > 0 && playbackRef.current.currentTrack?.id === track.id) {
+      setLocalMatchNote(
+        describeLocalFileMatch(
+          {
+            name: file.name,
+            sizeBytes: file.size,
+            durationSec: detectedDuration,
+          },
+          {
+            originalFilename: track.originalFilename,
+            fileSizeBytes: track.fileSizeBytes,
+            durationSec: track.durationSec,
+          }
+        )
+      );
+    }
+  };
+
+  const handleStartPrebuffer = async () => {
+    const track = playbackRef.current.currentTrack;
+    if (!track || prebuffering || isLocalFileMediaId(track.youtubeId)) return;
+
+    const remoteUrl = isUploadedMediaId(track.youtubeId)
+      ? track.sourceUrl || ''
+      : buildDirectQualityVariantUrl(track.sourceUrl || '', qualityRef.current) ||
+        track.sourceUrl ||
+        '';
+
+    if (!remoteUrl || !isSafeDirectMediaUrl(remoteUrl)) {
+      setPrebufferError('Unable to pre-buffer this media source.');
+      return;
+    }
+
+    if (prebufferAbortRef.current) {
+      prebufferAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    prebufferAbortRef.current = controller;
+    setPrebuffering(true);
+    setPrebufferError(null);
+    setPrebufferProgress({ loaded: 0, total: track.fileSizeBytes || 0 });
+
+    try {
+      await prebufferMediaUrlToLocalCache(track.youtubeId, remoteUrl, {
+        signal: controller.signal,
+        onProgress: (loaded, total) => {
+          setPrebufferProgress({
+            loaded,
+            total: total || track.fileSizeBytes || 0,
+          });
+        },
+      });
+    } catch (err) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not pre-buffer this video. Try Load local copy instead.';
+      setPrebufferError(
+        /failed to fetch|networkerror|load failed/i.test(message)
+          ? 'Host blocked browser pre-buffer — use Load local copy or Upload instead.'
+          : message
+      );
+    } finally {
+      if (prebufferAbortRef.current === controller) {
+        prebufferAbortRef.current = null;
+      }
+      setPrebuffering(false);
+    }
+  };
+
+  const handleCancelPrebuffer = () => {
+    if (prebufferAbortRef.current) {
+      prebufferAbortRef.current.abort();
+      prebufferAbortRef.current = null;
+    }
+    setPrebuffering(false);
+    setPrebufferProgress({ loaded: 0, total: 0 });
+  };
+
   const showVideoSurface = shouldShowVideoSurface(viewMode, hasTrack);
   const showAudioStage = shouldShowAudioArtworkStage(viewMode, hasTrack);
   const showLyricsStage = shouldShowLyricsStage(viewMode, hasTrack);
   const isActivelyPlaying = hasTrack && playback.isPlaying && audioUnlocked;
 
   return (
-    <div
-      data-testid="player-stage"
-      data-player-mode={viewMode}
-      data-active-engine={activeEngine}
-      className={`relative w-full overflow-hidden rounded-xl bg-[#0B0E14] ${
-        viewMode === 'video'
-          ? 'aspect-video'
-          : viewMode === 'lyrics'
-          ? 'h-[320px] sm:h-[368px]'
-          : 'h-[236px] sm:h-[268px]'
-      }`}
-    >
+    <div className="space-y-2">
+      <input
+        ref={attachLocalFileInputRef}
+        type="file"
+        accept={UPLOAD_ACCEPT_ATTR}
+        data-testid="attach-local-file-input"
+        onChange={(e) => {
+          const picked = e.target.files?.[0] ?? null;
+          void handleAttachLocalFile(picked);
+          e.target.value = '';
+        }}
+        className="sr-only"
+      />
+      <div
+        data-testid="player-stage"
+        data-player-mode={viewMode}
+        data-active-engine={activeEngine}
+        className={`relative w-full overflow-hidden rounded-xl bg-[#0B0E14] ${
+          viewMode === 'video'
+            ? 'aspect-video'
+            : viewMode === 'lyrics'
+            ? 'h-[320px] sm:h-[368px]'
+            : 'h-[236px] sm:h-[268px]'
+        }`}
+      >
       {/* First-party native HTML5 <audio> for uninterrupted mobile background & screen-off playback */}
       <audio
         ref={nativeAudioRef}
@@ -2179,8 +2450,40 @@ export function YouTubeSyncPlayer({
         </div>
       )}
 
+      {/* Local Movie Sync prompt when a friend needs to pick their downloaded copy */}
+      {hasTrack && needsLocalFile && (
+        <div
+          data-testid="local-sync-needed-overlay"
+          className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-slate-950/92 p-5 text-center backdrop-blur-sm"
+        >
+          <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-400">
+            <Film className="h-6 w-6" aria-hidden="true" />
+          </div>
+          <p className="font-display text-base font-semibold text-white">
+            Load your copy to watch buffer-free
+          </p>
+          <p className="mt-1 max-w-md text-xs text-slate-300">
+            {currentTrack?.originalFilename || currentTrack?.title}
+            {currentTrack?.fileSizeBytes ? ` · ${formatFileSize(currentTrack.fileSizeBytes)}` : ''}
+            {currentTrack?.durationSec ? ` · ${formatDuration(currentTrack.durationSec)}` : ''}
+          </p>
+          <p className="mt-1 max-w-sm text-[11px] text-slate-400">
+            Select your downloaded movie file to sync play, pause, speed, and seeking with the room at 0% buffering.
+          </p>
+          <button
+            type="button"
+            data-testid="local-sync-pick-btn"
+            onClick={() => attachLocalFileInputRef.current?.click()}
+            className="mt-4 inline-flex h-11 items-center gap-2 rounded-xl bg-orange-600 px-5 text-sm font-semibold text-white shadow-lg shadow-orange-950/40 transition-colors hover:bg-orange-500"
+          >
+            <FolderOpen className="h-4 w-4" aria-hidden="true" />
+            Select movie file
+          </button>
+        </div>
+      )}
+
       {/* One-time Autoplay Unlock Overlay ("Tap to join the music") */}
-      {hasTrack && !audioUnlocked && !showLyricsStage && (
+      {hasTrack && !audioUnlocked && !showLyricsStage && !needsLocalFile && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 p-5 text-center backdrop-blur-sm">
           {currentTrack?.thumbnailUrl && !artworkFailed && viewMode === 'video' && (
             <img
@@ -2219,7 +2522,7 @@ export function YouTubeSyncPlayer({
       )}
 
       {/* Non-blocking compact audio unlock prompt in Lyrics mode so verses remain readable & taggable */}
-      {hasTrack && !audioUnlocked && showLyricsStage && (
+      {hasTrack && !audioUnlocked && showLyricsStage && !needsLocalFile && (
         <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
           <button
             type="button"
@@ -2236,10 +2539,109 @@ export function YouTubeSyncPlayer({
       )}
 
       {/* Local buffering indicator (never pauses other listeners) */}
-      {hasTrack && audioUnlocked && buffering && (
+      {hasTrack && audioUnlocked && buffering && !needsLocalFile && (
         <div className="pointer-events-none absolute right-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 backdrop-blur-sm">
           <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-400" aria-hidden="true" />
           <span>Re-syncing buffer</span>
+        </div>
+      )}
+    </div>
+
+      {/* Zero-Buffer Friend Bar for Direct, Uploaded, and Local-Sync Movies */}
+      {hasTrack && isDirectTrack && currentTrack && (
+        <div
+          data-testid="zero-buffer-bar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-[#242C3D] dark:bg-[#0D111A]"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {localMediaEntry ? (
+              <span
+                data-testid="zero-buffer-active-badge"
+                className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {localMediaEntry.kind === 'prebuffered'
+                    ? 'Fully buffered locally · 0% buffer'
+                    : 'Local file · 0% buffer'}
+                  {localMatchNote?.status === 'mismatch' ? ` (${localMatchNote.note})` : ''}
+                </span>
+              </span>
+            ) : prebuffering ? (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-orange-500" />
+                <span className="truncate font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                  Pre-buffering{' '}
+                  {prebufferProgress.total > 0
+                    ? `${Math.min(100, Math.round((prebufferProgress.loaded / prebufferProgress.total) * 100))}%`
+                    : ''}{' '}
+                  ({formatFileSize(prebufferProgress.loaded)}
+                  {prebufferProgress.total > 0 ? ` / ${formatFileSize(prebufferProgress.total)}` : ''})
+                </span>
+              </div>
+            ) : needsLocalFile ? (
+              <span className="truncate text-amber-600 dark:text-amber-400">
+                Waiting for your local copy of this movie
+              </span>
+            ) : (
+              <span className="truncate text-slate-500 dark:text-slate-400">
+                {isUploadedTrack ? 'Streaming from room server' : 'Streaming direct link'}
+                {prebufferError ? ` · ${prebufferError}` : ''}
+              </span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {prebuffering ? (
+              <button
+                type="button"
+                onClick={handleCancelPrebuffer}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1E2636]"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+                Cancel
+              </button>
+            ) : (
+              <>
+                {!localMediaEntry && !isLocalSyncTrack && (
+                  <button
+                    type="button"
+                    data-testid="prebuffer-media-btn"
+                    onClick={() => void handleStartPrebuffer()}
+                    title="Download the full movie into browser memory so it plays with 0% buffering"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-500"
+                  >
+                    <HardDriveDownload className="h-3 w-3" aria-hidden="true" />
+                    Pre-buffer (0% buffer)
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="swap-local-file-btn"
+                  onClick={() => attachLocalFileInputRef.current?.click()}
+                  title="Pick your own downloaded copy of this movie for instant 0% buffering"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1E2636]"
+                >
+                  <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                  {localMediaEntry ? 'Change file' : 'Load local copy'}
+                </button>
+
+                {isUploadedTrack && (
+                  <a
+                    href={`${currentTrack.sourceUrl}?download=1`}
+                    download
+                    data-testid="download-uploaded-media-link"
+                    title="Download a copy to your device"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-[#2A3347] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1E2636]"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    Download
+                  </a>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>

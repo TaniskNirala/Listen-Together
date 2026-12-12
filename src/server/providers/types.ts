@@ -9,6 +9,8 @@ export interface ResolvedTrackMetadata {
   source: TrackSource;
   sourceUrl: string;
   mediaKind?: 'video' | 'audio';
+  fileSizeBytes?: number;
+  originalFilename?: string;
   matchedVia?: 'youtube';
 }
 

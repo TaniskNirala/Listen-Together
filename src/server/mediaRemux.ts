@@ -2,19 +2,16 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  decideBrowserRemuxPlan,
+  type BrowserRemuxPlan,
+  type MediaProbeSummary,
+} from '../shared/mediaRemuxPlan';
 import { logger } from './logger';
 
 const execFileAsync = promisify(execFile);
 
-export interface MediaProbeInfo {
-  durationSec: number;
-  videoCodec: string | null;
-  pixelFormat: string | null;
-  audioCodec: string | null;
-  width: number;
-  height: number;
-  container: string;
-}
+export type MediaProbeInfo = MediaProbeSummary;
 
 /**
  * Safely probes a local media file's codecs and duration using ffprobe (no shell interpolation).
@@ -69,41 +66,18 @@ export async function probeLocalFileWithFfprobe(filePath: string): Promise<Media
   }
 }
 
-export function needsBrowserTranscode(probe: MediaProbeInfo | null, extension: string): {
-  needsRemux: boolean;
-  needsVideoTranscode: boolean;
-  needsAudioTranscode: boolean;
-} {
-  const ext = extension.toLowerCase();
-  if (!probe) {
-    return {
-      needsRemux: ext === 'mkv',
-      needsVideoTranscode: ext === 'mkv',
-      needsAudioTranscode: ext === 'mkv',
-    };
-  }
-
-  const videoOk =
-    !probe.videoCodec ||
-    (probe.videoCodec === 'h264' &&
-      (!probe.pixelFormat || probe.pixelFormat === 'yuv420p' || probe.pixelFormat === 'yuvj420p'));
-  const audioOk =
-    !probe.audioCodec ||
-    probe.audioCodec === 'aac' ||
-    probe.audioCodec === 'mp3' ||
-    probe.audioCodec === 'opus';
-  const containerOk = ext === 'mp4' || ext === 'm4v' || ext === 'webm' || ext === 'mov';
-
-  return {
-    needsRemux: !containerOk || !videoOk || !audioOk,
-    needsVideoTranscode: !videoOk,
-    needsAudioTranscode: !audioOk,
-  };
+export function needsBrowserTranscode(
+  probe: MediaProbeInfo | null,
+  extension: string
+): BrowserRemuxPlan {
+  return decideBrowserRemuxPlan(probe, extension);
 }
 
 /**
- * Remuxes or transcodes MKV / HEVC 10-bit / DDP 5.1 (E-AC-3) files into a browser-compatible
- * faststart H.264 + stereo AAC MP4 so every browser & phone plays video + audio cleanly.
+ * Fast-remuxes MKV / HEVC 10-bit / DDP 5.1 (E-AC-3) files into a browser-compatible
+ * faststart MP4. Modern Chrome/Edge/Safari/Mobile decode HEVC (`hvc1`) natively, so
+ * stream-copying video while converting only audio to stereo AAC finishes in ~10-20s
+ * even on low-vCPU cloud hosts instead of hours of CPU video re-encoding.
  */
 export async function convertToBrowserPlayableMp4(
   inputPath: string,
@@ -112,17 +86,28 @@ export async function convertToBrowserPlayableMp4(
     probe: MediaProbeInfo | null;
     needsVideoTranscode: boolean;
     needsAudioTranscode: boolean;
+    videoTag?: 'hvc1' | null;
     onProgress?: (percent: number) => void;
   }
 ): Promise<void> {
-  const args: string[] = ['-y', '-i', inputPath, '-map', '0:v:0?', '-map', '0:a:0?'];
+  const args: string[] = [
+    '-y',
+    '-fflags',
+    '+genpts',
+    '-i',
+    inputPath,
+    '-map',
+    '0:v:0?',
+    '-map',
+    '0:a:0?',
+  ];
 
   if (options.needsVideoTranscode) {
     args.push(
       '-c:v',
       'libx264',
       '-preset',
-      'superfast',
+      'ultrafast',
       '-threads',
       '0',
       '-crf',
@@ -132,6 +117,9 @@ export async function convertToBrowserPlayableMp4(
     );
   } else {
     args.push('-c:v', 'copy');
+    if (options.videoTag) {
+      args.push('-tag:v', options.videoTag);
+    }
   }
 
   if (options.needsAudioTranscode) {
@@ -140,7 +128,18 @@ export async function convertToBrowserPlayableMp4(
     args.push('-c:a', 'copy');
   }
 
-  args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outputPath);
+  args.push(
+    '-max_muxing_queue_size',
+    '2048',
+    '-avoid_negative_ts',
+    'make_zero',
+    '-movflags',
+    '+faststart',
+    '-progress',
+    'pipe:1',
+    '-nostats',
+    outputPath
+  );
 
   const totalDurationMs = Math.max(1, (options.probe?.durationSec || 0) * 1000);
 

@@ -307,6 +307,7 @@ router.post('/rooms/:code/upload', uploadRateLimiter, async (req: AuthedRequest,
             probe,
             needsVideoTranscode: decision.needsVideoTranscode,
             needsAudioTranscode: decision.needsAudioTranscode,
+            videoTag: decision.videoTag,
           });
           await fs.promises.unlink(finalPath).catch(() => {});
           const mp4Stat = await fs.promises.stat(mp4Path);

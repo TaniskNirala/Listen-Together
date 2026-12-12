@@ -633,6 +633,7 @@ class TelegramChannelService {
             probe,
             needsVideoTranscode: transcodeDecision.needsVideoTranscode,
             needsAudioTranscode: transcodeDecision.needsAudioTranscode,
+            videoTag: transcodeDecision.videoTag,
             onProgress: (pct) => {
               item.progressPercent = pct;
             },

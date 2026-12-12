@@ -1547,7 +1547,7 @@ export function AddMusicModal({
                             <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 tabular-nums dark:text-slate-300">
                               <span>
                                 {item.status === 'converting'
-                                  ? 'Converting MKV/HEVC to browser MP4...'
+                                  ? 'Fast-remuxing MKV → MP4 (audio to AAC)...'
                                   : 'Pulling from Telegram (turbo 6x)...'}
                               </span>
                               <span>

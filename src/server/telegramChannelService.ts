@@ -13,11 +13,14 @@ import {
   buildTelegramBotTokenList,
   computeRollingDownloadSpeed,
   computeTelegramChunkPlan,
+  createTelegramTransferGate,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
+  TelegramTransferCancelledError,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
   type SpeedSample,
+  type TelegramTransferGate,
 } from '../shared/telegramTransfer';
 import {
   buildMessageIdBatch,
@@ -55,9 +58,10 @@ export interface TelegramChannelVideoItem {
   durationSec: number;
   mimeType: string;
   dateIso: string;
-  status: 'available' | 'downloading' | 'converting' | 'ready' | 'error';
+  status: 'available' | 'downloading' | 'paused' | 'converting' | 'ready' | 'error';
   progressPercent: number;
   speedBytesPerSec: number;
+  downloadedBytes?: number;
   activeLanes?: number;
   activeSessions?: number;
   uploadedMediaId?: string;
@@ -80,6 +84,10 @@ interface InternalTelegramEntry {
   item: TelegramChannelVideoItem;
   rawMessage?: Api.Message;
   importPromise?: Promise<UploadedMediaRecord>;
+  gate?: TelegramTransferGate;
+  speedSamples?: SpeedSample[];
+  startedByUserId?: number;
+  targetRoomCode?: string;
 }
 
 interface TelegramVideoDbRow {
@@ -582,6 +590,8 @@ class TelegramChannelService {
     rawMessage: Api.Message,
     destPath: string,
     totalSizeBytes: number,
+    gate: TelegramTransferGate,
+    speedSamples: SpeedSample[],
     onProgress: (
       receivedBytes: number,
       speedBytesPerSec: number,
@@ -604,11 +614,11 @@ class TelegramChannelService {
 
     let chunkSize = TELEGRAM_MTPROTO_CHUNK_BYTES; // Start at 1 MB; auto-fallback to 512 KB if DC rejects
     let activeDcId = doc.dcId || primaryClient.session.dcId;
-    const speedSamples: SpeedSample[] = [];
     let receivedBytes = 0;
     let liveTelemetry: { activeLanes: number; activeSessions: number } | undefined;
 
     const recordBytes = (n: number) => {
+      if (gate.isCancelled) return;
       receivedBytes += n;
       const now = Date.now();
       speedSamples.push({ ts: now, bytes: n });
@@ -616,7 +626,8 @@ class TelegramChannelService {
       while (speedSamples.length > 0 && speedSamples[0].ts < cutoff) {
         speedSamples.shift();
       }
-      onProgress(receivedBytes, computeRollingDownloadSpeed(speedSamples, now, 4_000), liveTelemetry);
+      const speed = gate.isPaused ? 0 : computeRollingDownloadSpeed(speedSamples, now, 4_000);
+      onProgress(receivedBytes, speed, liveTelemetry);
     };
 
     const fetchChunkWithSlot = async (
@@ -645,6 +656,7 @@ class TelegramChannelService {
     let primarySender = await primaryClient.getSender(activeDcId);
     let firstChunkBytes: Buffer | null = null;
     for (let attempt = 0; attempt < 4; attempt++) {
+      await gate.waitIfPaused();
       try {
         firstChunkBytes = await fetchChunkWithSlot(
           primaryClient,
@@ -655,6 +667,7 @@ class TelegramChannelService {
         );
         break;
       } catch (err) {
+        gate.throwIfCancelled();
         if (err instanceof FileMigrateError) {
           activeDcId = err.newDc;
           primarySender = await primaryClient.getSender(activeDcId);
@@ -667,7 +680,7 @@ class TelegramChannelService {
         }
         const floodWait = parseTelegramFloodWaitSec(err);
         if (floodWait) {
-          await new Promise((r) => setTimeout(r, floodWait * 1000));
+          await gate.sleepInterruptible(floodWait * 1000);
           continue;
         }
         throw err;
@@ -837,12 +850,13 @@ class TelegramChannelService {
       const waitIfFloodPaused = async () => {
         const remaining = sharedFloodPauseUntilMs - Date.now();
         if (remaining > 0) {
-          await new Promise((r) => setTimeout(r, remaining));
+          await gate.sleepInterruptible(remaining);
         }
       };
 
       const runWorker = async (slotIndex: number) => {
-        while (!fatalError) {
+        while (!fatalError && !gate.isCancelled) {
+          await gate.waitIfPaused();
           await waitIfFloodPaused();
           const chunkIdx = nextChunkIdx++;
           if (chunkIdx >= totalChunks) break;
@@ -851,7 +865,8 @@ class TelegramChannelService {
           let success = false;
           let lastErr: unknown = null;
 
-          for (let attempt = 0; attempt < MAX_RETRIES && !fatalError; attempt++) {
+          for (let attempt = 0; attempt < MAX_RETRIES && !fatalError && !gate.isCancelled; attempt++) {
+            await gate.waitIfPaused();
             await waitIfFloodPaused();
             try {
               const slot = lanePool[(slotIndex + attempt) % lanePool.length];
@@ -862,6 +877,7 @@ class TelegramChannelService {
                 offset,
                 chunkSize
               );
+              gate.throwIfCancelled();
               if (buf.length > 0) {
                 await fd.write(buf, 0, buf.length, offset);
                 recordBytes(buf.length);
@@ -869,6 +885,9 @@ class TelegramChannelService {
               success = true;
               break;
             } catch (err) {
+              if (err instanceof TelegramTransferCancelledError || gate.isCancelled) {
+                throw new TelegramTransferCancelledError();
+              }
               lastErr = err;
               const floodWait = parseTelegramFloodWaitSec(err);
               if (floodWait) {
@@ -886,12 +905,12 @@ class TelegramChannelService {
                 continue;
               }
               if (attempt < MAX_RETRIES - 1) {
-                await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+                await gate.sleepInterruptible(300 * (attempt + 1));
               }
             }
           }
 
-          if (!success && !fatalError) {
+          if (!success && !fatalError && !gate.isCancelled) {
             fatalError =
               lastErr instanceof Error
                 ? lastErr
@@ -909,6 +928,7 @@ class TelegramChannelService {
       }
       await Promise.all(workerPromises);
 
+      gate.throwIfCancelled();
       if (fatalError) {
         throw fatalError;
       }
@@ -940,8 +960,17 @@ class TelegramChannelService {
       await this.refreshChannelHistory();
     }
 
+    const nowMs = Date.now();
     const videos = deduplicateTelegramCatalog(
-      Array.from(this.entries.values()).map((e) => ({ ...e.item }))
+      Array.from(this.entries.values()).map((e) => {
+        const snapshot = { ...e.item };
+        if (snapshot.status === 'downloading' && e.speedSamples) {
+          snapshot.speedBytesPerSec = computeRollingDownloadSpeed(e.speedSamples, nowMs, 4_000);
+        } else if (snapshot.status === 'paused') {
+          snapshot.speedBytesPerSec = 0;
+        }
+        return snapshot;
+      })
     );
 
     return {
@@ -955,6 +984,67 @@ class TelegramChannelService {
       missingVars: [],
       videos,
     };
+  }
+
+  getActiveTransferMeta(telegramItemId: string): {
+    status: TelegramChannelVideoItem['status'];
+    startedByUserId?: number;
+    targetRoomCode?: string;
+  } | null {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry) return null;
+    return {
+      status: entry.item.status,
+      startedByUserId: entry.startedByUserId,
+      targetRoomCode: entry.targetRoomCode,
+    };
+  }
+
+  pauseImport(telegramItemId: string): { ok: boolean; item?: TelegramChannelVideoItem; error?: string } {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry || !entry.gate) {
+      return { ok: false, error: 'No active Telegram download found to pause.' };
+    }
+    if (entry.item.status !== 'downloading') {
+      return { ok: false, error: `Cannot pause while status is "${entry.item.status}".` };
+    }
+    if (!entry.gate.pause()) {
+      return { ok: false, error: 'Download is already paused.' };
+    }
+    entry.item.status = 'paused';
+    entry.item.speedBytesPerSec = 0;
+    return { ok: true, item: { ...entry.item } };
+  }
+
+  resumeImport(telegramItemId: string): { ok: boolean; item?: TelegramChannelVideoItem; error?: string } {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry || !entry.gate) {
+      return { ok: false, error: 'No paused Telegram download found to resume.' };
+    }
+    if (entry.item.status !== 'paused') {
+      return { ok: false, error: `Cannot resume while status is "${entry.item.status}".` };
+    }
+    if (!entry.gate.resume()) {
+      return { ok: false, error: 'Download could not be resumed.' };
+    }
+    entry.item.status = 'downloading';
+    return { ok: true, item: { ...entry.item } };
+  }
+
+  cancelImport(telegramItemId: string): { ok: boolean; item?: TelegramChannelVideoItem; error?: string } {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry || !entry.gate) {
+      return { ok: false, error: 'No active Telegram transfer found to cancel.' };
+    }
+    entry.gate.cancel('Telegram download cancelled.');
+    entry.item.status = 'available';
+    entry.item.progressPercent = 0;
+    entry.item.speedBytesPerSec = 0;
+    entry.item.downloadedBytes = 0;
+    entry.item.activeLanes = undefined;
+    entry.item.activeSessions = undefined;
+    entry.item.error = undefined;
+    return { ok: true, item: { ...entry.item } };
   }
 
   /**
@@ -983,6 +1073,13 @@ class TelegramChannelService {
       return entry.importPromise;
     }
 
+    const gate = createTelegramTransferGate();
+    const speedSamples: SpeedSample[] = [];
+    entry.gate = gate;
+    entry.speedSamples = speedSamples;
+    entry.startedByUserId = params.uploadedByUserId;
+    entry.targetRoomCode = params.roomCode;
+
     entry.importPromise = (async () => {
       const { item } = entry;
       const descriptor =
@@ -1000,6 +1097,7 @@ class TelegramChannelService {
       item.status = 'downloading';
       item.progressPercent = 1;
       item.speedBytesPerSec = 0;
+      item.downloadedBytes = 0;
       item.activeLanes = undefined;
       item.activeSessions = undefined;
       item.error = undefined;
@@ -1017,8 +1115,12 @@ class TelegramChannelService {
             msg,
             rawPath,
             item.sizeBytes,
+            gate,
+            speedSamples,
             (received, speedBytesPerSec, telemetry) => {
-              item.speedBytesPerSec = speedBytesPerSec;
+              if (gate.isCancelled) return;
+              item.downloadedBytes = received;
+              item.speedBytesPerSec = gate.isPaused ? 0 : speedBytesPerSec;
               if (telemetry) {
                 item.activeLanes = telemetry.activeLanes;
                 item.activeSessions = telemetry.activeSessions;
@@ -1033,6 +1135,10 @@ class TelegramChannelService {
         try {
           await runParallelDownload(activeMessage);
         } catch (dlErr) {
+          if (dlErr instanceof TelegramTransferCancelledError || gate.isCancelled) {
+            await fs.promises.unlink(rawPath).catch(() => {});
+            throw new TelegramTransferCancelledError();
+          }
           const msgText = dlErr instanceof Error ? dlErr.message : String(dlErr);
           // Automatically refresh expired Telegram fileReference and retry once seamlessly
           if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/i.test(msgText)) {
@@ -1045,8 +1151,11 @@ class TelegramChannelService {
           }
         }
 
+        gate.throwIfCancelled();
+
         // Inspect codecs: MKV / HEVC 10-bit / DDP 5.1 are automatically converted to browser-ready faststart MP4
         const probe = await probeLocalFileWithFfprobe(rawPath);
+        gate.throwIfCancelled();
         const transcodeDecision = needsBrowserTranscode(probe, descriptor.extension);
 
         let finalPath = finalNativePath;
@@ -1063,8 +1172,11 @@ class TelegramChannelService {
             needsVideoTranscode: transcodeDecision.needsVideoTranscode,
             needsAudioTranscode: transcodeDecision.needsAudioTranscode,
             videoTag: transcodeDecision.videoTag,
+            signal: gate.signal,
             onProgress: (pct) => {
-              item.progressPercent = pct;
+              if (!gate.isCancelled) {
+                item.progressPercent = pct;
+              }
             },
           });
 
@@ -1076,6 +1188,7 @@ class TelegramChannelService {
           await fs.promises.rename(rawPath, finalNativePath);
         }
 
+        gate.throwIfCancelled();
         const stat = await fs.promises.stat(finalPath);
         const finalDurationSec = probe?.durationSec || item.durationSec || 0;
 
@@ -1096,15 +1209,33 @@ class TelegramChannelService {
         item.status = 'ready';
         item.progressPercent = 100;
         item.speedBytesPerSec = 0;
+        item.downloadedBytes = item.sizeBytes;
         item.uploadedMediaId = record.id;
         return record;
       } catch (err) {
-        item.status = 'error';
-        item.error = err instanceof Error ? err.message : 'Failed to prepare Telegram video.';
         await fs.promises.unlink(rawPath).catch(() => {});
+        await fs.promises.unlink(finalMp4Path).catch(() => {});
+        await fs.promises.unlink(finalNativePath).catch(() => {});
+        if (err instanceof TelegramTransferCancelledError || gate.isCancelled) {
+          item.status = 'available';
+          item.progressPercent = 0;
+          item.speedBytesPerSec = 0;
+          item.downloadedBytes = 0;
+          item.activeLanes = undefined;
+          item.activeSessions = undefined;
+          item.error = undefined;
+          throw new TelegramTransferCancelledError();
+        }
+        item.status = 'error';
+        item.speedBytesPerSec = 0;
+        item.error = err instanceof Error ? err.message : 'Failed to prepare Telegram video.';
         throw err;
       } finally {
         entry.importPromise = undefined;
+        entry.gate = undefined;
+        entry.speedSamples = undefined;
+        entry.startedByUserId = undefined;
+        entry.targetRoomCode = undefined;
       }
     })();
 

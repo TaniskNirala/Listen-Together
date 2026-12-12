@@ -22,23 +22,36 @@ interface ReactionPickerProps {
 function SpecialReactionCard({
   special,
   popped,
+  fullWidth = false,
   onSelect,
 }: {
   special: SpecialReactionDefinition;
   popped: boolean;
+  fullWidth?: boolean;
   onSelect: () => void;
 }) {
-  const isLove = special.id === 'love_you';
+  const toneClass =
+    special.id === 'love_you'
+      ? 'border-rose-400/40 bg-gradient-to-br from-rose-500/15 via-pink-500/15 to-red-500/15 hover:border-rose-400/70 hover:from-rose-500/25 hover:to-red-500/25 dark:border-rose-400/35'
+      : special.id === 'us'
+      ? 'border-fuchsia-400/40 bg-gradient-to-br from-fuchsia-500/15 via-rose-500/15 to-amber-500/15 hover:border-amber-400/70 hover:from-fuchsia-500/25 hover:to-amber-500/25 dark:border-amber-400/35'
+      : 'border-indigo-400/40 bg-gradient-to-br from-indigo-500/15 via-violet-500/15 to-cyan-500/15 hover:border-cyan-400/70 hover:from-indigo-500/25 hover:to-cyan-500/25 dark:border-cyan-400/35';
+
+  const labelToneClass =
+    special.id === 'love_you'
+      ? 'text-rose-700 dark:text-rose-200'
+      : special.id === 'us'
+      ? 'text-fuchsia-700 dark:text-amber-200'
+      : 'text-indigo-700 dark:text-cyan-200';
+
   return (
     <button
       type="button"
       data-testid={`special-reaction-${special.id}`}
       onClick={onSelect}
       aria-label={`Send special ${special.label} reaction`}
-      className={`group relative flex items-center gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-95 ${
-        isLove
-          ? 'border-rose-400/40 bg-gradient-to-br from-rose-500/15 via-pink-500/15 to-red-500/15 hover:border-rose-400/70 hover:from-rose-500/25 hover:to-red-500/25 dark:border-rose-400/35'
-          : 'border-fuchsia-400/40 bg-gradient-to-br from-fuchsia-500/15 via-rose-500/15 to-amber-500/15 hover:border-amber-400/70 hover:from-fuchsia-500/25 hover:to-amber-500/25 dark:border-amber-400/35'
+      className={`group relative flex items-center gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-left transition-all active:scale-95 ${toneClass} ${
+        fullWidth ? 'sm:col-span-2' : ''
       } ${popped ? 'scale-105 ring-2 ring-rose-400/60' : ''}`}
     >
       <span className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/75 text-lg shadow-sm dark:bg-slate-950/60">
@@ -48,13 +61,7 @@ function SpecialReactionCard({
         </span>
       </span>
       <span className="min-w-0 flex-1">
-        <span
-          className={`block truncate text-xs font-bold ${
-            isLove
-              ? 'text-rose-700 dark:text-rose-200'
-              : 'text-fuchsia-700 dark:text-amber-200'
-          }`}
-        >
+        <span className={`block truncate text-xs font-bold ${labelToneClass}`}>
           {special.label}
         </span>
         <span className="block truncate text-[10px] text-slate-600 dark:text-slate-400">
@@ -151,13 +158,13 @@ export function ReactionPicker({
       role="group"
       aria-label="Quick reactions"
     >
-      {QUICK_REACTION_EMOJIS.map((emoji) => (
+      {QUICK_REACTION_EMOJIS.map((emoji, idx) => (
         <button
           key={emoji}
           type="button"
           onClick={() => triggerReaction(emoji)}
           aria-label={`React with ${emoji}`}
-          className={`flex ${buttonSize} items-center justify-center rounded-lg transition-transform hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
+          className={`${compact && idx >= 4 ? 'hidden sm:flex' : 'flex'} ${buttonSize} items-center justify-center rounded-lg transition-transform hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
             lastPopped === emoji ? 'scale-125 bg-orange-500/15' : ''
           }`}
         >
@@ -166,7 +173,12 @@ export function ReactionPicker({
       ))}
 
       {SPECIAL_REACTIONS.map((special) => {
-        const isLove = special.id === 'love_you';
+        const toneClass =
+          special.id === 'love_you'
+            ? 'border-rose-400/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:border-rose-400/30 dark:text-rose-300'
+            : special.id === 'us'
+            ? 'border-amber-400/35 bg-gradient-to-r from-fuchsia-500/10 to-amber-500/10 text-fuchsia-700 hover:from-fuchsia-500/20 hover:to-amber-500/20 dark:border-amber-400/30 dark:text-amber-200'
+            : 'border-cyan-400/35 bg-gradient-to-r from-indigo-500/10 to-cyan-500/10 text-indigo-700 hover:from-indigo-500/20 hover:to-cyan-500/20 dark:border-cyan-400/30 dark:text-cyan-200';
         return (
           <button
             key={special.id}
@@ -177,11 +189,7 @@ export function ReactionPicker({
             title={`Send special "${special.label}" reaction`}
             className={`flex items-center gap-1 rounded-lg border px-1.5 font-semibold transition-all active:scale-110 ${
               compact ? 'h-7 text-[11px] sm:h-8 sm:px-2' : 'h-8 px-2 text-xs'
-            } ${
-              isLove
-                ? 'border-rose-400/35 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:border-rose-400/30 dark:text-rose-300'
-                : 'border-amber-400/35 bg-gradient-to-r from-fuchsia-500/10 to-amber-500/10 text-fuchsia-700 hover:from-fuchsia-500/20 hover:to-amber-500/20 dark:border-amber-400/30 dark:text-amber-200'
-            } ${lastPopped === special.token ? 'scale-110 ring-1 ring-rose-400/60' : ''}`}
+            } ${toneClass} ${lastPopped === special.token ? 'scale-110 ring-1 ring-rose-400/60' : ''}`}
           >
             <span className="leading-none">{special.accentEmoji}</span>
             <span>{compact ? special.shortLabel : special.label}</span>
@@ -296,6 +304,7 @@ export function ReactionPicker({
                     <SpecialReactionCard
                       key={special.id}
                       special={special}
+                      fullWidth={special.id === 'relatable'}
                       popped={lastPopped === special.token}
                       onSelect={() => triggerReaction(special.token)}
                     />
@@ -313,6 +322,12 @@ export function ReactionPicker({
                   {recentEmojis.map((emoji) => {
                     const special = getSpecialReaction(emoji);
                     if (special) {
+                      const recentToneClass =
+                        special.id === 'love_you'
+                          ? 'border-rose-400/35 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                          : special.id === 'us'
+                          ? 'border-amber-400/35 bg-fuchsia-500/10 text-fuchsia-700 dark:text-amber-200'
+                          : 'border-cyan-400/35 bg-indigo-500/10 text-indigo-700 dark:text-cyan-200';
                       return (
                         <button
                           key={`recent-${emoji}`}
@@ -320,12 +335,12 @@ export function ReactionPicker({
                           onClick={() => triggerReaction(emoji)}
                           aria-label={`React with recent ${special.label}`}
                           title={special.label}
-                          className={`flex h-10 w-10 flex-col items-center justify-center rounded-lg border border-rose-400/35 bg-rose-500/10 text-rose-600 transition-transform hover:scale-105 active:scale-115 dark:text-rose-300 ${
+                          className={`flex h-10 w-10 flex-col items-center justify-center rounded-lg border transition-transform hover:scale-105 active:scale-115 ${recentToneClass} ${
                             lastPopped === emoji ? 'scale-110 ring-1 ring-rose-400' : ''
                           }`}
                         >
                           <span className="text-sm leading-none">{special.accentEmoji}</span>
-                          <span className="mt-0.5 text-[9px] font-bold leading-none">
+                          <span className="mt-0.5 max-w-[36px] truncate text-[8px] font-bold leading-none">
                             {special.shortLabel}
                           </span>
                         </button>

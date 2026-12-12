@@ -50,15 +50,21 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special I Love You & Us
   assert.equal(normalizeReactionEmoji('🧸'), '🧸');
   assert.equal(normalizeReactionEmoji('🫧'), '🫧');
   assert.equal(normalizeReactionEmoji('💖'), '💖');
+  for (const requested of ['🥲', '🤧', '🍦', '🔫', '👻', '💖', '🔪', '💪', '😋', '😉', '🤐', '😫', '😝']) {
+    assert.equal(normalizeReactionEmoji(requested), requested);
+  }
 
   assert.equal(normalizeReactionEmoji('❤️ I Love You'), '❤️ I Love You');
   assert.equal(normalizeReactionEmoji('i love you'), '❤️ I Love You');
   assert.equal(normalizeReactionEmoji('ILY'), '❤️ I Love You');
   assert.equal(normalizeReactionEmoji('🫶 Us'), '🫶 Us');
   assert.equal(normalizeReactionEmoji('us'), '🫶 Us');
+  assert.equal(normalizeReactionEmoji('🎯 Relatable'), '🎯 Relatable');
+  assert.equal(normalizeReactionEmoji('relatable'), '🎯 Relatable');
 
   assert.equal(getSpecialReaction('❤️ I Love You')?.id, 'love_you');
   assert.equal(getSpecialReaction('🫶 Us')?.id, 'us');
+  assert.equal(getSpecialReaction('🎯 Relatable')?.id, 'relatable');
   assert.equal(getSpecialReaction('🔥'), null);
 
   assert.equal(normalizeReactionEmoji('💩'), null);

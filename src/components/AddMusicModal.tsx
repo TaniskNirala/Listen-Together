@@ -7,6 +7,7 @@ import {
   ListMusic,
   Loader2,
   Music,
+  Pause,
   Play,
   Plus,
   Radio,
@@ -24,6 +25,7 @@ import {
   registerLocalUploadedMedia,
 } from '../lib/localMediaCache';
 import { formatDuration } from '../shared/sync';
+import { formatTelegramTransferSpeed } from '../shared/telegramTransfer';
 import {
   formatFileSize,
   resolveUploadedMediaDescriptor,
@@ -61,9 +63,10 @@ interface TelegramVideoItem {
   durationSec: number;
   mimeType: string;
   dateIso: string;
-  status: 'available' | 'downloading' | 'converting' | 'ready' | 'error';
+  status: 'available' | 'downloading' | 'paused' | 'converting' | 'ready' | 'error';
   progressPercent: number;
   speedBytesPerSec: number;
+  downloadedBytes?: number;
   activeLanes?: number;
   activeSessions?: number;
   uploadedMediaId?: string;
@@ -132,6 +135,8 @@ export function AddMusicModal({
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatusPayload | null>(null);
   const [loadingTelegram, setLoadingTelegram] = useState(false);
   const [importingTelegramId, setImportingTelegramId] = useState<string | null>(null);
+  const [controllingTelegramId, setControllingTelegramId] = useState<string | null>(null);
+  const cancelledTelegramIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -196,47 +201,72 @@ export function AddMusicModal({
     };
   }, [tab, targetRoomCode]);
 
-  const fetchTelegramStatus = async (refresh = false) => {
-    setLoadingTelegram(true);
+  const fetchTelegramStatus = async (refresh = false, silent = false) => {
+    if (!silent) {
+      setLoadingTelegram(true);
+    }
     try {
       const data = await apiFetch<TelegramStatusPayload>(
         `/api/media/telegram/status${refresh ? '?refresh=1' : ''}`
       );
       setTelegramStatus(data);
     } catch (err) {
-      setError(
-        err instanceof ApiError ? err.message : 'Could not check Telegram channel connection.'
-      );
+      if (!silent) {
+        setError(
+          err instanceof ApiError ? err.message : 'Could not check Telegram channel connection.'
+        );
+      }
     } finally {
-      setLoadingTelegram(false);
+      if (!silent) {
+        setLoadingTelegram(false);
+      }
     }
   };
 
   useEffect(() => {
     if (tab !== 'telegram') return;
-    void fetchTelegramStatus(true);
+    void fetchTelegramStatus(true, false);
   }, [tab]);
 
+  const hasActiveTelegramJob =
+    Boolean(importingTelegramId) ||
+    Boolean(
+      telegramStatus?.videos.some((v) => v.status === 'downloading' || v.status === 'converting')
+    );
+
   useEffect(() => {
-    if (tab !== 'telegram') return;
-    const hasActiveJob =
-      Boolean(importingTelegramId) ||
-      Boolean(
-        telegramStatus?.videos.some((v) => v.status === 'downloading' || v.status === 'converting')
-      );
-    if (!hasActiveJob) return;
+    if (tab !== 'telegram' || !hasActiveTelegramJob) return;
     const timer = window.setInterval(() => {
-      void fetchTelegramStatus(false);
-    }, 2500);
+      void fetchTelegramStatus(false, true);
+    }, 900);
     return () => window.clearInterval(timer);
-  }, [tab, importingTelegramId, telegramStatus]);
+  }, [tab, hasActiveTelegramJob]);
 
   const handleImportTelegramVideo = async (item: TelegramVideoItem, playNow: boolean) => {
     const effectivePlayNow = playNow && !isTargetingOtherRoom;
+    cancelledTelegramIdsRef.current.delete(item.id);
     setImportingTelegramId(item.id);
     setError(null);
+    // Optimistically show downloading state immediately so speed/Pause/Cancel render right away
+    setTelegramStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            videos: prev.videos.map((v) =>
+              v.id === item.id
+                ? { ...v, status: 'downloading', progressPercent: 1, speedBytesPerSec: 0, error: undefined }
+                : v
+            ),
+          }
+        : prev
+    );
     try {
-      const data = await apiFetch<{ roomName?: string; media?: UploadedMediaRecord }>(
+      const data = await apiFetch<{
+        ok?: boolean;
+        cancelled?: boolean;
+        roomName?: string;
+        media?: UploadedMediaRecord;
+      }>(
         `/api/media/rooms/${encodeURIComponent(targetRoomCode)}/telegram/${encodeURIComponent(
           item.id
         )}/import`,
@@ -245,6 +275,9 @@ export function AddMusicModal({
           body: JSON.stringify({ playNow: effectivePlayNow }),
         }
       );
+      if (data.cancelled || cancelledTelegramIdsRef.current.has(item.id)) {
+        return;
+      }
       const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
       onNotify(
         effectivePlayNow
@@ -258,13 +291,66 @@ export function AddMusicModal({
         void fetchTelegramStatus(false);
       }
     } catch (err) {
+      if (cancelledTelegramIdsRef.current.has(item.id)) {
+        return;
+      }
       setError(
         err instanceof ApiError
           ? err.message
           : 'Could not load video from Telegram channel. Please try again.'
       );
+      void fetchTelegramStatus(false);
     } finally {
-      setImportingTelegramId(null);
+      setImportingTelegramId((prev) => (prev === item.id ? null : prev));
+    }
+  };
+
+  const handleTelegramTransferAction = async (
+    item: TelegramVideoItem,
+    action: 'pause' | 'resume' | 'cancel'
+  ) => {
+    setControllingTelegramId(item.id);
+    setError(null);
+    try {
+      if (action === 'cancel') {
+        cancelledTelegramIdsRef.current.add(item.id);
+      }
+      const data = await apiFetch<{ ok: boolean; item?: TelegramVideoItem }>(
+        `/api/media/telegram/${encodeURIComponent(item.id)}/${action}`,
+        { method: 'POST' }
+      );
+      setTelegramStatus((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          videos: prev.videos.map((v) => {
+            if (v.id !== item.id) return v;
+            if (data.item) return data.item;
+            if (action === 'pause') return { ...v, status: 'paused', speedBytesPerSec: 0 };
+            if (action === 'resume') return { ...v, status: 'downloading' };
+            return {
+              ...v,
+              status: 'available',
+              progressPercent: 0,
+              speedBytesPerSec: 0,
+              downloadedBytes: 0,
+            };
+          }),
+        };
+      });
+      if (action === 'cancel') {
+        setImportingTelegramId((prev) => (prev === item.id ? null : prev));
+        onNotify(`Cancelled "${item.title}" download.`, 'info');
+      }
+    } catch (err) {
+      if (action === 'cancel') {
+        cancelledTelegramIdsRef.current.delete(item.id);
+      }
+      setError(
+        err instanceof ApiError ? err.message : `Could not ${action} Telegram download.`
+      );
+    } finally {
+      setControllingTelegramId(null);
     }
   };
 
@@ -1493,81 +1579,155 @@ export function AddMusicModal({
                   className="divide-y divide-slate-200 dark:divide-[#1E2636]"
                 >
                   {(telegramStatus?.videos || []).map((item) => {
-                    const isWorking =
-                      importingTelegramId === item.id ||
-                      item.status === 'downloading' ||
-                      item.status === 'converting';
-                    const isBusy = Boolean(importingTelegramId);
+                    const isDownloading = item.status === 'downloading';
+                    const isPaused = item.status === 'paused';
+                    const isConverting = item.status === 'converting';
+                    const isActiveTransfer =
+                      isDownloading ||
+                      isPaused ||
+                      isConverting ||
+                      importingTelegramId === item.id;
+                    const isAnotherTransferRunning = Boolean(
+                      telegramStatus?.videos.some(
+                        (v) =>
+                          v.id !== item.id &&
+                          (v.status === 'downloading' ||
+                            v.status === 'paused' ||
+                            v.status === 'converting' ||
+                            importingTelegramId === v.id)
+                      )
+                    );
+                    const isControlling = controllingTelegramId === item.id;
                     const isMkv = item.filename.toLowerCase().endsWith('.mkv');
+                    const speedLabel = formatTelegramTransferSpeed(item.speedBytesPerSec);
 
                     return (
                       <li key={item.id} className="space-y-2 py-3">
-                        <div className="flex items-center gap-2.5">
-                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400">
-                            <Film className="h-4 w-4" aria-hidden="true" />
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:bg-sky-500/15 dark:text-sky-400">
+                              <Film className="h-4 w-4" aria-hidden="true" />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {item.title}
+                              </p>
+                              <p className="truncate text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                                {formatFileSize(item.sizeBytes)}
+                                {item.durationSec > 0 ? ` · ${formatDuration(item.durationSec)}` : ''}
+                                {isMkv ? ' · MKV (auto-MP4)' : ''}
+                              </p>
+                            </div>
                           </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
-                              {item.title}
-                            </p>
-                            <p className="truncate text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                              {formatFileSize(item.sizeBytes)}
-                              {item.durationSec > 0 ? ` · ${formatDuration(item.durationSec)}` : ''}
-                              {isMkv ? ' · MKV (auto-MP4)' : ''}
-                            </p>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {!isTargetingOtherRoom && (
-                              <button
-                                type="button"
-                                disabled={isBusy || isWorking}
-                                onClick={() => void handleImportTelegramVideo(item, true)}
-                                className="inline-flex h-8 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
-                              >
-                                {isWorking ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                          <div className="flex shrink-0 items-center justify-end gap-1.5">
+                            {isActiveTransfer ? (
+                              <>
+                                {isPaused ? (
+                                  <button
+                                    type="button"
+                                    data-testid="telegram-resume-btn"
+                                    disabled={isControlling}
+                                    onClick={() => void handleTelegramTransferAction(item, 'resume')}
+                                    className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                                  >
+                                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                                    Resume
+                                  </button>
+                                ) : isDownloading ? (
+                                  <button
+                                    type="button"
+                                    data-testid="telegram-pause-btn"
+                                    disabled={isControlling}
+                                    onClick={() => void handleTelegramTransferAction(item, 'pause')}
+                                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-500/15 px-2.5 text-xs font-semibold text-amber-700 hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-200"
+                                  >
+                                    <Pause className="h-3 w-3" aria-hidden="true" />
+                                    Pause
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  data-testid="telegram-cancel-btn"
+                                  disabled={isControlling}
+                                  onClick={() => void handleTelegramTransferAction(item, 'cancel')}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-400/40 bg-red-500/10 px-2.5 text-xs font-semibold text-red-600 hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
+                                >
+                                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                {!isTargetingOtherRoom && (
+                                  <button
+                                    type="button"
+                                    disabled={isAnotherTransferRunning}
+                                    onClick={() => void handleImportTelegramVideo(item, true)}
+                                    className="inline-flex h-8 items-center gap-1 rounded-lg bg-orange-600 px-2.5 text-xs font-semibold text-white hover:bg-orange-500 disabled:opacity-50"
+                                  >
+                                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                                    {item.status === 'ready' ? 'Play' : 'Load & Play'}
+                                  </button>
                                 )}
-                                {item.status === 'ready' ? 'Play' : 'Load & Play'}
-                              </button>
+                                <button
+                                  type="button"
+                                  disabled={isAnotherTransferRunning}
+                                  onClick={() => void handleImportTelegramVideo(item, false)}
+                                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]"
+                                >
+                                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Queue
+                                </button>
+                              </>
                             )}
-                            <button
-                              type="button"
-                              disabled={isBusy || isWorking}
-                              onClick={() => void handleImportTelegramVideo(item, false)}
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-100 dark:hover:bg-[#242C3D]"
-                            >
-                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                              Queue
-                            </button>
                           </div>
                         </div>
 
-                        {isWorking && (
-                          <div className="space-y-1 pl-11">
-                            <div className="flex items-center justify-between text-[11px] font-medium text-slate-600 tabular-nums dark:text-slate-300">
-                              <span>
-                                {item.status === 'converting'
+                        {isActiveTransfer && (
+                          <div className="space-y-1.5 sm:pl-11" data-testid="telegram-transfer-progress">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-slate-600 tabular-nums dark:text-slate-300">
+                              <span className="truncate">
+                                {isConverting
                                   ? 'Fast-remuxing MKV → MP4 (video copy · fast AAC)...'
-                                  : item.activeLanes && item.activeLanes > 1
-                                    ? `Pulling from Telegram (${item.activeLanes} lanes${
-                                        item.activeSessions && item.activeSessions > 1
-                                          ? ` · ${item.activeSessions} sessions`
-                                          : ''
-                                      })...`
-                                    : 'Pulling from Telegram (turbo multi-session)...'}
+                                  : isPaused
+                                    ? 'Download paused'
+                                    : item.activeLanes && item.activeLanes > 1
+                                      ? `Downloading (${item.activeLanes} lanes${
+                                          item.activeSessions && item.activeSessions > 1
+                                            ? ` · ${item.activeSessions} sessions`
+                                            : ''
+                                        })`
+                                      : 'Downloading from Telegram...'}
                               </span>
-                              <span>
-                                {item.progressPercent}%
-                                {item.speedBytesPerSec > 0
-                                  ? ` · ${(item.speedBytesPerSec / 1048576).toFixed(1)} MB/s`
-                                  : ''}
-                              </span>
+                              <div className="flex items-center gap-2">
+                                {!isConverting && (
+                                  <span
+                                    data-testid="telegram-download-speed"
+                                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                      isPaused
+                                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {isPaused ? 'Paused · 0 KB/s' : speedLabel}
+                                  </span>
+                                )}
+                                <span>
+                                  {typeof item.downloadedBytes === 'number' &&
+                                  item.downloadedBytes > 0 &&
+                                  item.sizeBytes > 0 &&
+                                  !isConverting
+                                    ? `${formatFileSize(item.downloadedBytes)} / ${formatFileSize(item.sizeBytes)} · `
+                                    : ''}
+                                  {item.progressPercent}%
+                                </span>
+                              </div>
                             </div>
                             <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#1E2636]">
                               <div
-                                className="h-full rounded-full bg-emerald-500 transition-all duration-200"
+                                className={`h-full rounded-full transition-[width] duration-200 ${
+                                  isPaused ? 'bg-amber-500' : 'bg-emerald-500'
+                                }`}
                                 style={{ width: `${Math.max(4, item.progressPercent)}%` }}
                               />
                             </div>

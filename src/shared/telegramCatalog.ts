@@ -13,7 +13,7 @@ export interface TelegramCatalogVideoLike {
   filename: string;
   sizeBytes: number;
   dateIso: string;
-  status: 'available' | 'downloading' | 'converting' | 'ready' | 'error';
+  status: 'available' | 'downloading' | 'paused' | 'converting' | 'ready' | 'error';
 }
 
 export const TELEGRAM_ID_SCAN_BATCH_SIZE = 100;
@@ -71,7 +71,7 @@ export function deduplicateTelegramCatalog<T extends TelegramCatalogVideoLike>(i
   });
 
   const priorityRank = (status: TelegramCatalogVideoLike['status']): number => {
-    if (status === 'downloading' || status === 'converting') return 3;
+    if (status === 'downloading' || status === 'paused' || status === 'converting') return 3;
     if (status === 'ready') return 2;
     if (status === 'available') return 1;
     return 0;

@@ -183,3 +183,122 @@ export function parseTelegramFloodWaitSec(err: unknown): number | null {
   }
   return null;
 }
+
+/**
+ * Formats live byte throughput into human-readable download speed (B/s, KB/s, MB/s).
+ */
+export function formatTelegramTransferSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return '0 KB/s';
+  }
+  if (bytesPerSec < 1024) {
+    return `${Math.round(bytesPerSec)} B/s`;
+  }
+  if (bytesPerSec < 1024 * 1024) {
+    return `${Math.round(bytesPerSec / 1024)} KB/s`;
+  }
+  return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+export class TelegramTransferCancelledError extends Error {
+  constructor(message = 'Telegram download cancelled.') {
+    super(message);
+    this.name = 'TelegramTransferCancelledError';
+  }
+}
+
+export interface TelegramTransferGate {
+  readonly isPaused: boolean;
+  readonly isCancelled: boolean;
+  readonly signal: AbortSignal;
+  pause: () => boolean;
+  resume: () => boolean;
+  cancel: (reason?: string) => boolean;
+  throwIfCancelled: () => void;
+  waitIfPaused: () => Promise<void>;
+  sleepInterruptible: (ms: number) => Promise<void>;
+}
+
+/**
+ * Coordinates pause, resume, and immediate cancellation across parallel MTProto workers
+ * and ffmpeg remuxing without discarding already-downloaded chunks.
+ */
+export function createTelegramTransferGate(): TelegramTransferGate {
+  let paused = false;
+  let cancelled = false;
+  let cancelReason = 'Telegram download cancelled.';
+  const abortController = new AbortController();
+  const waiters = new Set<() => void>();
+
+  const wakeAll = () => {
+    for (const resolve of waiters) {
+      resolve();
+    }
+    waiters.clear();
+  };
+
+  const throwIfCancelled = () => {
+    if (cancelled) {
+      throw new TelegramTransferCancelledError(cancelReason);
+    }
+  };
+
+  return {
+    get isPaused() {
+      return paused;
+    },
+    get isCancelled() {
+      return cancelled;
+    },
+    get signal() {
+      return abortController.signal;
+    },
+    pause() {
+      if (cancelled || paused) return false;
+      paused = true;
+      return true;
+    },
+    resume() {
+      if (cancelled || !paused) return false;
+      paused = false;
+      wakeAll();
+      return true;
+    },
+    cancel(reason) {
+      if (cancelled) return false;
+      cancelled = true;
+      paused = false;
+      if (reason) cancelReason = reason;
+      abortController.abort(new TelegramTransferCancelledError(cancelReason));
+      wakeAll();
+      return true;
+    },
+    throwIfCancelled,
+    async waitIfPaused() {
+      throwIfCancelled();
+      while (paused && !cancelled) {
+        await new Promise<void>((resolve) => {
+          waiters.add(resolve);
+        });
+      }
+      throwIfCancelled();
+    },
+    async sleepInterruptible(ms: number) {
+      throwIfCancelled();
+      if (ms <= 0) return;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          waiters.delete(onWake);
+          resolve();
+        }, ms);
+        const onWake = () => {
+          clearTimeout(timer);
+          waiters.delete(onWake);
+          resolve();
+        };
+        waiters.add(onWake);
+      });
+      throwIfCancelled();
+    },
+  };
+}

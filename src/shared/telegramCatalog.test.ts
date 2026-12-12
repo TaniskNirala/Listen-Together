@@ -56,4 +56,10 @@ test('deduplicateTelegramCatalog collapses repeated forwards of the same movie w
   assert.equal(deduped.length, 2);
   assert.equal(deduped[0].messageId, 15);
   assert.equal(deduped[1].messageId, 11, 'active downloading copy takes priority over newer idle duplicate');
+
+  const pausedDeduped = deduplicateTelegramCatalog([
+    mk({ id: 'tg_5847954734_20', messageId: 20, filename: 'Movie.mkv', dateIso: '2026-12-12T20:00:00.000Z', status: 'paused' }),
+    mk({ id: 'tg_5847954734_21', messageId: 21, filename: 'Movie.mkv', dateIso: '2026-12-12T21:00:00.000Z', status: 'available' }),
+  ]);
+  assert.equal(pausedDeduped[0].messageId, 20, 'paused copy takes priority over newer idle duplicate');
 });

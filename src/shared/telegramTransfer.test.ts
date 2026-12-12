@@ -4,8 +4,11 @@ import {
   buildTelegramBotTokenList,
   computeRollingDownloadSpeed,
   computeTelegramChunkPlan,
+  createTelegramTransferGate,
+  formatTelegramTransferSpeed,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
+  TelegramTransferCancelledError,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
 } from './telegramTransfer';
@@ -91,4 +94,44 @@ test('parseTelegramFloodWaitSec detects GramJS FloodWaitError objects and messag
   assert.equal(parseTelegramFloodWaitSec(new Error('A wait of 7 seconds is required')), 7);
   assert.equal(parseTelegramFloodWaitSec(new Error('CONNECTION_RESET')), null);
   assert.equal(parseTelegramFloodWaitSec(null), null);
+});
+
+test('formatTelegramTransferSpeed formats B/s, KB/s, MB/s, and zero cleanly', () => {
+  assert.equal(formatTelegramTransferSpeed(0), '0 KB/s');
+  assert.equal(formatTelegramTransferSpeed(-50), '0 KB/s');
+  assert.equal(formatTelegramTransferSpeed(512), '512 B/s');
+  assert.equal(formatTelegramTransferSpeed(480 * 1024), '480 KB/s');
+  assert.equal(formatTelegramTransferSpeed(6.45 * 1024 * 1024), '6.5 MB/s');
+});
+
+test('createTelegramTransferGate coordinates pause, resume, and immediate cancel cleanly', async () => {
+  const gate = createTelegramTransferGate();
+  assert.equal(gate.isPaused, false);
+  assert.equal(gate.isCancelled, false);
+
+  await gate.waitIfPaused();
+
+  assert.equal(gate.pause(), true);
+  assert.equal(gate.pause(), false);
+  assert.equal(gate.isPaused, true);
+
+  let resumed = false;
+  const waiting = gate.waitIfPaused().then(() => {
+    resumed = true;
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(resumed, false);
+
+  assert.equal(gate.resume(), true);
+  assert.equal(gate.resume(), false);
+  await waiting;
+  assert.equal(resumed, true);
+
+  // Pausing then cancelling rejects pending waiters immediately and aborts signal
+  gate.pause();
+  const cancelledWait = gate.waitIfPaused();
+  assert.equal(gate.cancel(), true);
+  assert.equal(gate.signal.aborted, true);
+  await assert.rejects(cancelledWait, TelegramTransferCancelledError);
+  assert.equal(gate.resume(), false);
 });

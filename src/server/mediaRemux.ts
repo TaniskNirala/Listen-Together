@@ -87,6 +87,7 @@ export async function convertToBrowserPlayableMp4(
     needsVideoTranscode: boolean;
     needsAudioTranscode: boolean;
     videoTag?: 'hvc1' | null;
+    signal?: AbortSignal;
     onProgress?: (percent: number) => void;
   }
 ): Promise<void> {
@@ -163,6 +164,10 @@ export async function convertToBrowserPlayableMp4(
     outputPath
   );
 
+  if (options.signal?.aborted) {
+    throw new Error('Conversion cancelled.');
+  }
+
   const totalDurationMs = Math.max(1, (options.probe?.durationSec || 0) * 1000);
 
   await new Promise<void>((resolve, reject) => {
@@ -171,7 +176,23 @@ export async function convertToBrowserPlayableMp4(
       shell: false,
     });
 
+    let settled = false;
     let stderrTail = '';
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore kill errors
+      }
+      void fs.promises.unlink(outputPath).catch(() => {});
+      reject(new Error('Conversion cancelled.'));
+    };
+
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
     child.stdout.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8');
       const match = /out_time_ms=(\d+)/.exec(text);
@@ -187,11 +208,17 @@ export async function convertToBrowserPlayableMp4(
     });
 
     child.on('error', (err) => {
+      options.signal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       void fs.promises.unlink(outputPath).catch(() => {});
       reject(err);
     });
 
     child.on('close', (code) => {
+      options.signal?.removeEventListener('abort', onAbort);
+      if (settled) return;
+      settled = true;
       if (code === 0) {
         options.onProgress?.(100);
         resolve();

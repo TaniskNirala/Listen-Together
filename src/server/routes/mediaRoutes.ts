@@ -26,6 +26,7 @@ import {
 } from '../mediaRemux';
 import { streamH264CompatibilityVideo } from '../h264CompatStream';
 import { telegramChannelService } from '../telegramChannelService';
+import { TelegramTransferCancelledError } from '../../shared/telegramTransfer';
 import { isAllowedExternalProxyUrl } from '../../shared/externalMediaProxy';
 import { isUploadedMediaId, LOCAL_FILE_MEDIA_ID_PREFIX } from '../../shared/directMedia';
 import {
@@ -513,6 +514,10 @@ router.post('/rooms/:code/telegram/:itemId/import', uploadRateLimiter, async (re
       playedNow: playNow,
     });
   } catch (err) {
+    if (err instanceof TelegramTransferCancelledError) {
+      res.status(200).json({ ok: false, cancelled: true });
+      return;
+    }
     logger.error('telegram_import_error', {
       roomCode: req.params.code,
       itemId: req.params.itemId,
@@ -522,6 +527,103 @@ router.post('/rooms/:code/telegram/:itemId/import', uploadRateLimiter, async (re
       error: err instanceof Error ? err.message : 'Could not import Telegram video.',
     });
   }
+});
+
+async function ensureTelegramTransferControlAllowed(
+  req: AuthedRequest,
+  itemId: string
+): Promise<{ allowed: true } | { allowed: false; status: number; error: string }> {
+  const meta = telegramChannelService.getActiveTransferMeta(itemId);
+  if (!meta) {
+    return { allowed: false, status: 404, error: 'Telegram item not found.' };
+  }
+  if (req.user?.role === 'admin' || meta.startedByUserId === req.user?.id) {
+    return { allowed: true };
+  }
+  if (meta.targetRoomCode) {
+    const room = await roomManager.getOrLoadRoom(meta.targetRoomCode);
+    if (room) {
+      const member = room.members.get(req.user!.id);
+      const isCurrentMember = Boolean(
+        member && !member.kicked && (room.onlineSockets.get(req.user!.id)?.size ?? 0) > 0
+      );
+      const perm = canAddTracksToRoom({
+        actorUserId: req.user!.id,
+        actorGlobalRole: req.user!.role,
+        roomHostUserId: room.hostUserId,
+        roomHasPassword: room.hasPassword,
+        roomControlMode: room.controlMode,
+        memberRole: member?.role ?? null,
+        memberKicked: Boolean(member?.kicked),
+        isCurrentMember,
+      });
+      if (perm.allowed) {
+        return { allowed: true };
+      }
+    }
+  }
+  return {
+    allowed: false,
+    status: 403,
+    error: 'You do not have permission to control this Telegram download.',
+  };
+}
+
+router.post('/telegram/:itemId/pause', async (req: AuthedRequest, res) => {
+  const itemId = String(req.params.itemId || '').trim();
+  if (!/^tg_[a-zA-Z0-9_-]{1,32}_\d{1,12}$/.test(itemId)) {
+    res.status(400).json({ error: 'Invalid Telegram video ID.' });
+    return;
+  }
+  const access = await ensureTelegramTransferControlAllowed(req, itemId);
+  if (!access.allowed) {
+    res.status(access.status).json({ error: access.error });
+    return;
+  }
+  const result = telegramChannelService.pauseImport(itemId);
+  if (!result.ok) {
+    res.status(409).json({ error: result.error || 'Could not pause Telegram download.' });
+    return;
+  }
+  res.json({ ok: true, item: result.item });
+});
+
+router.post('/telegram/:itemId/resume', async (req: AuthedRequest, res) => {
+  const itemId = String(req.params.itemId || '').trim();
+  if (!/^tg_[a-zA-Z0-9_-]{1,32}_\d{1,12}$/.test(itemId)) {
+    res.status(400).json({ error: 'Invalid Telegram video ID.' });
+    return;
+  }
+  const access = await ensureTelegramTransferControlAllowed(req, itemId);
+  if (!access.allowed) {
+    res.status(access.status).json({ error: access.error });
+    return;
+  }
+  const result = telegramChannelService.resumeImport(itemId);
+  if (!result.ok) {
+    res.status(409).json({ error: result.error || 'Could not resume Telegram download.' });
+    return;
+  }
+  res.json({ ok: true, item: result.item });
+});
+
+router.post('/telegram/:itemId/cancel', async (req: AuthedRequest, res) => {
+  const itemId = String(req.params.itemId || '').trim();
+  if (!/^tg_[a-zA-Z0-9_-]{1,32}_\d{1,12}$/.test(itemId)) {
+    res.status(400).json({ error: 'Invalid Telegram video ID.' });
+    return;
+  }
+  const access = await ensureTelegramTransferControlAllowed(req, itemId);
+  if (!access.allowed) {
+    res.status(access.status).json({ error: access.error });
+    return;
+  }
+  const result = telegramChannelService.cancelImport(itemId);
+  if (!result.ok) {
+    res.status(409).json({ error: result.error || 'Could not cancel Telegram download.' });
+    return;
+  }
+  res.json({ ok: true, item: result.item });
 });
 
 /**

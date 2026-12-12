@@ -681,19 +681,26 @@ export function RoomView({
                     ];
                   const special = getSpecialReaction(r.emoji);
                   if (special) {
-                    const isLove = special.id === 'love_you';
+                    const cardToneClass =
+                      special.id === 'love_you'
+                        ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_12px_32px_rgba(244,63,94,0.45)]'
+                        : special.id === 'us'
+                        ? 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_12px_32px_rgba(217,70,239,0.4)]'
+                        : 'border-cyan-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-cyan-500/95 shadow-[0_12px_32px_rgba(99,102,241,0.45)]';
+                    const badgeToneClass =
+                      special.id === 'love_you'
+                        ? 'text-rose-600'
+                        : special.id === 'us'
+                        ? 'text-fuchsia-600'
+                        : 'text-indigo-600';
                     return (
                       <div
                         key={r.id}
                         data-testid={`reaction-burst-special-${special.id}`}
-                        className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${
-                          isLove
-                            ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_12px_32px_rgba(244,63,94,0.45)]'
-                            : 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_12px_32px_rgba(217,70,239,0.4)]'
-                        } ${laneClass}`}
+                        className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${cardToneClass} ${laneClass}`}
                       >
                         {r.comboCount && r.comboCount >= 2 && (
-                          <span className="absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-rose-600 shadow-sm tabular-nums">
+                          <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${badgeToneClass}`}>
                             ×{r.comboCount}
                           </span>
                         )}
@@ -1313,19 +1320,26 @@ export function RoomView({
             ];
           const special = getSpecialReaction(r.emoji);
           if (special) {
-            const isLove = special.id === 'love_you';
+            const cardToneClass =
+              special.id === 'love_you'
+                ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_10px_28px_rgba(244,63,94,0.45)]'
+                : special.id === 'us'
+                ? 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_10px_28px_rgba(217,70,239,0.4)]'
+                : 'border-cyan-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-cyan-500/95 shadow-[0_10px_28px_rgba(99,102,241,0.45)]';
+            const badgeToneClass =
+              special.id === 'love_you'
+                ? 'text-rose-600'
+                : special.id === 'us'
+                ? 'text-fuchsia-600'
+                : 'text-indigo-600';
             return (
               <div
                 key={r.id}
                 data-testid={`reaction-burst-mobile-special-${special.id}`}
-                className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${
-                  isLove
-                    ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_10px_28px_rgba(244,63,94,0.45)]'
-                    : 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_10px_28px_rgba(217,70,239,0.4)]'
-                } ${laneClass}`}
+                className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${cardToneClass} ${laneClass}`}
               >
                 {r.comboCount && r.comboCount >= 2 && (
-                  <span className="absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-rose-600 shadow-sm tabular-nums">
+                  <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${badgeToneClass}`}>
                     ×{r.comboCount}
                   </span>
                 )}

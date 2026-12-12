@@ -36,8 +36,8 @@ export function validateUsername(raw: string): UsernameValidationResult {
 export const QUICK_REACTION_EMOJIS = ['🔥', '❤️', '😂', '👏', '🎵', '😭'] as const;
 
 export interface SpecialReactionDefinition {
-  id: 'love_you' | 'us';
-  token: '❤️ I Love You' | '🫶 Us';
+  id: 'love_you' | 'us' | 'relatable';
+  token: '❤️ I Love You' | '🫶 Us' | '🎯 Relatable';
   label: string;
   shortLabel: string;
   emoji: string;
@@ -64,6 +64,15 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     accentEmoji: '♾️',
     subtitle: 'Just the two of us',
   },
+  {
+    id: 'relatable',
+    token: '🎯 Relatable',
+    label: 'Relatable',
+    shortLabel: 'Relatable',
+    emoji: '🥹',
+    accentEmoji: '🎯',
+    subtitle: 'Hit right in the feels',
+  },
 ] as const;
 
 export const REACTION_GROUPS = [
@@ -74,6 +83,7 @@ export const REACTION_GROUPS = [
       '🔥', '🎉', '🚀', '⚡', '💯', '🙌',
       '🤩', '🥳', '💥', '👑', '🫡', '🤌',
       '🏆', '🥇', '🧨', '🪄', '📢', '😤',
+      '💪',
     ],
   },
   {
@@ -92,6 +102,7 @@ export const REACTION_GROUPS = [
       '😂', '🤣', '😭', '💀', '🤯', '😱',
       '😮', '😳', '🫣', '👀', '🤭', '🤨',
       '😜', '🤪', '😝', '🙃', '🤠', '😵‍💫',
+      '🥲', '🤧', '🤐', '😫',
     ],
   },
   {
@@ -101,6 +112,7 @@ export const REACTION_GROUPS = [
       '❤️', '🩷', '🧡', '💜', '💙', '🩵',
       '🤍', '❤️‍🔥', '💖', '💘', '💝', '😍',
       '🥹', '🥰', '😘', '🥺', '💔', '🫂',
+      '😉',
     ],
   },
   {
@@ -110,6 +122,7 @@ export const REACTION_GROUPS = [
       '😊', '😌', '🤗', '🫶', '🤝', '🌸',
       '🌹', '🦋', '🐣', '🧸', '🍓', '☁️',
       '🫧', '🫠', '😴', '🤔', '🙄', '😈',
+      '😋', '👻',
     ],
   },
   {
@@ -119,6 +132,7 @@ export const REACTION_GROUPS = [
       '🍿', '🎬', '📽️', '🎟️', '😎', '🥶',
       '🥵', '🤡', '👍', '👎', '✌️', '🤞',
       '🤙', '🥂', '☕', '🍕', '🌟', '💎',
+      '🍦', '🔫', '🔪',
     ],
   },
 ] as const;
@@ -159,6 +173,8 @@ const REACTION_ALIAS_MAP: Record<string, ReactionEmoji> = {
   '❤️ i love you': '❤️ I Love You',
   'us': '🫶 Us',
   '🫶 us': '🫶 Us',
+  'relatable': '🎯 Relatable',
+  '🎯 relatable': '🎯 Relatable',
 };
 
 export function getSpecialReaction(raw: string): SpecialReactionDefinition | null {

@@ -458,6 +458,139 @@ export function selectTelegramDcCandidates(
   return endpoints;
 }
 
+export interface RuntimeDownloadCaps {
+  maxSessions: number;
+  socketsPerSession: number;
+  maxSenders: number;
+  pipelinePerSender: number;
+  preferredChunkSize: number;
+}
+
+/**
+ * Bounds MTProto concurrency safely for low-RAM hosts (e.g. 512 MB / 0.1 vCPU containers)
+ * while still allowing multi-bot scaling when distinct extra bot tokens are configured.
+ */
+export function computeSafeRuntimeDownloadLimits(options: {
+  botTokenCount: number;
+  allowExtraSessions?: boolean;
+  configuredWorkerSessions?: number;
+  configuredParallelSenders?: number;
+  configuredPipelineDepth?: number;
+  chunkSizeBytes?: number;
+}): RuntimeDownloadCaps {
+  const botTokens = Math.max(1, Math.floor(options.botTokenCount || 1));
+  const hasExtraBotTokens = botTokens > 1 && options.allowExtraSessions !== false;
+
+  const preferredChunkSize =
+    options.chunkSizeBytes && options.chunkSizeBytes > 0
+      ? options.chunkSizeBytes
+      : TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES;
+
+  if (!hasExtraBotTokens) {
+    const maxSenders = Math.max(1, Math.min(2, options.configuredParallelSenders ?? 2));
+    const pipelinePerSender = Math.max(1, Math.min(2, options.configuredPipelineDepth ?? 2));
+    return {
+      maxSessions: 1,
+      socketsPerSession: maxSenders,
+      maxSenders,
+      pipelinePerSender,
+      preferredChunkSize,
+    };
+  }
+
+  const maxSessions = Math.max(
+    1,
+    Math.min(botTokens, 4, options.configuredWorkerSessions ?? botTokens)
+  );
+  const maxSenders = Math.max(
+    maxSessions,
+    Math.min(8, maxSessions * 2, options.configuredParallelSenders ?? maxSessions * 2)
+  );
+  const socketsPerSession = Math.max(1, Math.min(2, Math.floor(maxSenders / maxSessions) || 1));
+  const pipelinePerSender = Math.max(1, Math.min(2, options.configuredPipelineDepth ?? 2));
+
+  return {
+    maxSessions,
+    socketsPerSession,
+    maxSenders,
+    pipelinePerSender,
+    preferredChunkSize,
+  };
+}
+
+/**
+ * Extracts error messages and codes from Error, AggregateError, and nested cause chains
+ * so Node Dual-Stack / pg connection errors never appear blank (message: "").
+ */
+export function collectErrorDetails(
+  err: unknown,
+  depth = 0,
+  seen = new Set<unknown>()
+): { messages: string[]; codes: string[] } {
+  const messages: string[] = [];
+  const codes: string[] = [];
+  if (!err || depth > 4 || seen.has(err)) {
+    return { messages, codes };
+  }
+  seen.add(err);
+
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    if (trimmed) messages.push(trimmed);
+    return { messages, codes };
+  }
+
+  if (typeof err === 'object') {
+    const obj = err as {
+      message?: unknown;
+      code?: unknown;
+      name?: unknown;
+      errors?: unknown;
+      cause?: unknown;
+    };
+    if (typeof obj.code === 'string' && obj.code.trim()) {
+      codes.push(obj.code.trim());
+    }
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      messages.push(obj.message.trim());
+    }
+    if (Array.isArray(obj.errors)) {
+      for (const nested of obj.errors) {
+        const sub = collectErrorDetails(nested, depth + 1, seen);
+        messages.push(...sub.messages);
+        codes.push(...sub.codes);
+      }
+    }
+    if (obj.cause !== undefined) {
+      const sub = collectErrorDetails(obj.cause, depth + 1, seen);
+      messages.push(...sub.messages);
+      codes.push(...sub.codes);
+    }
+    if (messages.length === 0 && typeof obj.name === 'string' && obj.name.trim()) {
+      messages.push(codes.length > 0 ? `${obj.name.trim()} (${codes[0]})` : obj.name.trim());
+    }
+  } else {
+    const str = String(err).trim();
+    if (str) messages.push(str);
+  }
+
+  return {
+    messages: Array.from(new Set(messages)),
+    codes: Array.from(new Set(codes)),
+  };
+}
+
+export function formatServerError(err: unknown, fallback = 'Unknown server error'): string {
+  const { messages, codes } = collectErrorDetails(err);
+  if (messages.length > 0) {
+    return messages.join('; ');
+  }
+  if (codes.length > 0) {
+    return codes.join(', ');
+  }
+  return fallback;
+}
+
 /**
  * Formats primary + fallback MTProto failure reasons without burying the primary root cause
  * behind a generic stall message when both fail.
@@ -466,14 +599,8 @@ export function formatTelegramTransferFailure(
   primaryErr: unknown,
   fallbackErr?: unknown
 ): string {
-  const extract = (err: unknown): string => {
-    if (!err) return '';
-    if (err instanceof Error) return err.message.trim();
-    return String(err).trim();
-  };
-
-  const primaryMsg = extract(primaryErr);
-  const fallbackMsg = extract(fallbackErr);
+  const primaryMsg = primaryErr ? formatServerError(primaryErr, '') : '';
+  const fallbackMsg = fallbackErr ? formatServerError(fallbackErr, '') : '';
 
   if (!primaryMsg && !fallbackMsg) {
     return 'Telegram download failed.';

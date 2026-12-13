@@ -66,6 +66,7 @@ import { ListenersPanel } from './ListenersPanel';
 import { PlaybackControlsPopover } from './PlaybackControlsPopover';
 import { QueuePanel } from './QueuePanel';
 import { ReactionPicker } from './ReactionPicker';
+import { getReactionAnimationClass, getSpecialReactionTheme } from './reactionStyles';
 import { SendToRoomModal } from './SendToRoomModal';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 
@@ -680,32 +681,22 @@ export function RoomView({
                         DESKTOP_REACTION_LANES.length
                     ];
                   const special = getSpecialReaction(r.emoji);
+                  const emojiAnimClass = getReactionAnimationClass(r.emoji);
                   if (special) {
-                    const cardToneClass =
-                      special.id === 'love_you'
-                        ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_12px_32px_rgba(244,63,94,0.45)]'
-                        : special.id === 'us'
-                        ? 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_12px_32px_rgba(217,70,239,0.4)]'
-                        : 'border-cyan-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-cyan-500/95 shadow-[0_12px_32px_rgba(99,102,241,0.45)]';
-                    const badgeToneClass =
-                      special.id === 'love_you'
-                        ? 'text-rose-600'
-                        : special.id === 'us'
-                        ? 'text-fuchsia-600'
-                        : 'text-indigo-600';
+                    const theme = getSpecialReactionTheme(special.id);
                     return (
                       <div
                         key={r.id}
                         data-testid={`reaction-burst-special-${special.id}`}
-                        className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${cardToneClass} ${laneClass}`}
+                        className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${theme.burstCardClass} ${laneClass}`}
                       >
                         {r.comboCount && r.comboCount >= 2 && (
-                          <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${badgeToneClass}`}>
+                          <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                             ×{r.comboCount}
                           </span>
                         )}
-                        <div className="flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
-                          <span className="animate-pulse">{special.emoji}</span>
+                        <div className="font-emoji flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
+                          <span className={emojiAnimClass || 'animate-pulse'}>{special.emoji}</span>
                           <span className="text-xl">{special.accentEmoji}</span>
                         </div>
                         <span className="mt-1 font-display text-xs font-bold tracking-wide text-white drop-shadow-sm">
@@ -728,7 +719,9 @@ export function RoomView({
                           ×{r.comboCount}
                         </span>
                       )}
-                      <span className="text-3xl leading-none drop-shadow-sm">{r.emoji}</span>
+                      <span className={`font-emoji text-3xl leading-none drop-shadow-sm ${emojiAnimClass}`}>
+                        {r.emoji}
+                      </span>
                       <span className="mt-1 max-w-[96px] truncate text-[10px] font-medium text-slate-100">
                         {r.username}
                       </span>
@@ -1319,32 +1312,22 @@ export function RoomView({
                 MOBILE_REACTION_LANES.length
             ];
           const special = getSpecialReaction(r.emoji);
+          const emojiAnimClass = getReactionAnimationClass(r.emoji);
           if (special) {
-            const cardToneClass =
-              special.id === 'love_you'
-                ? 'border-rose-200/70 bg-gradient-to-br from-rose-600/95 via-pink-600/95 to-red-600/95 shadow-[0_10px_28px_rgba(244,63,94,0.45)]'
-                : special.id === 'us'
-                ? 'border-amber-200/70 bg-gradient-to-br from-fuchsia-600/95 via-rose-500/95 to-amber-500/95 shadow-[0_10px_28px_rgba(217,70,239,0.4)]'
-                : 'border-cyan-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-cyan-500/95 shadow-[0_10px_28px_rgba(99,102,241,0.45)]';
-            const badgeToneClass =
-              special.id === 'love_you'
-                ? 'text-rose-600'
-                : special.id === 'us'
-                ? 'text-fuchsia-600'
-                : 'text-indigo-600';
+            const theme = getSpecialReactionTheme(special.id);
             return (
               <div
                 key={r.id}
                 data-testid={`reaction-burst-mobile-special-${special.id}`}
-                className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${cardToneClass} ${laneClass}`}
+                className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${theme.burstMobileCardClass} ${laneClass}`}
               >
                 {r.comboCount && r.comboCount >= 2 && (
-                  <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${badgeToneClass}`}>
+                  <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                     ×{r.comboCount}
                   </span>
                 )}
-                <div className="flex items-center gap-1 text-xl leading-none">
-                  <span className="animate-pulse">{special.emoji}</span>
+                <div className="font-emoji flex items-center gap-1 text-xl leading-none">
+                  <span className={emojiAnimClass || 'animate-pulse'}>{special.emoji}</span>
                   <span className="text-base">{special.accentEmoji}</span>
                 </div>
                 <span className="mt-1 font-display text-[11px] font-bold tracking-wide text-white">
@@ -1367,7 +1350,7 @@ export function RoomView({
                   ×{r.comboCount}
                 </span>
               )}
-              <span className="text-2xl leading-none">{r.emoji}</span>
+              <span className={`font-emoji text-2xl leading-none ${emojiAnimClass}`}>{r.emoji}</span>
               <span className="mt-1 max-w-[84px] truncate text-[10px] font-medium text-slate-100">
                 {r.username}
               </span>

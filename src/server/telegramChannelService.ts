@@ -10,19 +10,21 @@ import { ConnectionTCPFull, ConnectionTCPObfuscated } from 'telegram/network/con
 import { LAYER } from 'telegram/tl/AllTLObjects';
 import { config } from './config';
 import { db } from './db';
+import { FastPromisedNetSockets } from './fastPromisedNetSocket';
 import { logger } from './logger';
 import {
   buildTelegramBotTokenList,
   computeRollingDownloadSpeed,
+  computeSafeRuntimeDownloadLimits,
   computeTelegramChunkPlan,
   createTelegramTransferGate,
+  formatServerError,
   formatTelegramTransferFailure,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
   raceWithGateAndTimeout,
   selectTelegramDcCandidates,
   TelegramTransferCancelledError,
-  TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
   type SpeedSample,
   type TelegramDcEndpoint,
@@ -391,6 +393,7 @@ class TelegramChannelService {
       config.telegramApiHash,
       {
         connection: ConnectionClass,
+        networkSocket: FastPromisedNetSockets,
         connectionRetries,
         retryDelay: 500,
         timeout: 10,
@@ -483,6 +486,15 @@ class TelegramChannelService {
         logger.info('telegram_mtproto_connected', {
           channelId: config.telegramChannelId || 'any-bot-channel',
         });
+
+        // Pre-warm distinct extra bot sessions in background right after boot so DC migration/auth finishes before downloads start
+        const extraBotTokens = buildTelegramBotTokenList(
+          config.telegramBotToken,
+          config.telegramExtraBotTokens
+        );
+        if (extraBotTokens.length > 1) {
+          void this.ensureWorkerSessions(extraBotTokens.length).catch(() => {});
+        }
       } catch (err) {
         this.connected = false;
         this.lastError =
@@ -890,12 +902,12 @@ class TelegramChannelService {
       config.telegramBotToken,
       config.telegramExtraBotTokens
     );
-    // Single bot token: cap at 2 sessions total so we don't trigger bot-auth flood/stalls on Telegram.
-    // Multiple bot tokens: allow scaling up to unique token count (bounded by desiredSessions/config).
-    const maxSafeSessions =
-      botTokens.length > 1
-        ? Math.min(desiredSessions, config.telegramWorkerSessions, botTokens.length)
-        : Math.min(2, desiredSessions, config.telegramWorkerSessions);
+    // Single bot token: never open a second session with the same token (which triggers
+    // duplicate bot logins, 8s auth timeouts, and extra TCP sockets on Telegram).
+    if (botTokens.length <= 1) {
+      return result;
+    }
+    const maxSafeSessions = Math.min(desiredSessions, config.telegramWorkerSessions, botTokens.length);
     const targetExtra = Math.max(0, maxSafeSessions - 1);
     if (targetExtra === 0) {
       return result;
@@ -917,22 +929,23 @@ class TelegramChannelService {
             }
             const workerClient = this.createMtProtoClient(ConnectionTCPFull, 2);
             try {
+              // Bot auth often migrates DC4 -> DC5 before signing in (~12-16s on low-CPU hosts), so allow 25s
               const startPromise = workerClient.start({ botAuthToken: botToken });
               await (gate
                 ? raceWithGateAndTimeout(startPromise, {
                     gate,
-                    timeoutMs: 8_000,
+                    timeoutMs: 25_000,
                     label: 'Worker bot session connect',
                   })
                 : Promise.race([
                     startPromise,
                     new Promise<never>((_, reject) =>
-                      setTimeout(() => reject(new Error('Worker bot session start timeout')), 8_000)
+                      setTimeout(() => reject(new Error('Worker bot session start timeout (25s)')), 25_000)
                     ),
                   ]));
               this.workerSessions.push({ client: workerClient, botToken });
             } catch (err) {
-              await workerClient.disconnect().catch(() => {});
+              await workerClient.destroy().catch(() => workerClient.disconnect().catch(() => {}));
               if (err instanceof TelegramTransferCancelledError) {
                 break;
               }
@@ -940,7 +953,7 @@ class TelegramChannelService {
               logger.warn('telegram_worker_session_connect_skipped', {
                 sessionIndex: i + 1,
                 floodWaitSec: floodWait ?? undefined,
-                message: err instanceof Error ? err.message : String(err),
+                message: formatServerError(err),
               });
               if (floodWait) break;
             }
@@ -1096,10 +1109,23 @@ class TelegramChannelService {
       thumbSize: '',
     });
 
-    let chunkSize = TELEGRAM_MTPROTO_CHUNK_BYTES; // Start at 1 MB; auto-fallback to 512 KB if DC rejects or stalls
+    const botTokens = buildTelegramBotTokenList(
+      config.telegramBotToken,
+      config.telegramExtraBotTokens
+    );
+    const runtimeCaps = computeSafeRuntimeDownloadLimits({
+      botTokenCount: botTokens.length,
+      allowExtraSessions,
+      configuredWorkerSessions: config.telegramWorkerSessions,
+      configuredParallelSenders: config.telegramParallelSenders,
+      configuredPipelineDepth: config.telegramPipelineDepth,
+    });
+
+    let chunkSize = runtimeCaps.preferredChunkSize;
     let usePrecise = true;
     let activeDcId = doc.dcId || primaryClient.session.dcId;
     let receivedBytes = 0;
+    let lastProgressLogAt = Date.now();
     let liveTelemetry: { activeLanes: number; activeSessions: number } = {
       activeLanes: 1,
       activeSessions: 1,
@@ -1115,6 +1141,17 @@ class TelegramChannelService {
         speedSamples.shift();
       }
       const speed = gate.isPaused ? 0 : computeRollingDownloadSpeed(speedSamples, now, 4_000);
+      if (now - lastProgressLogAt >= 15_000 && totalSizeBytes > 0) {
+        lastProgressLogAt = now;
+        logger.info('telegram_download_progress', {
+          dcId: activeDcId,
+          percent: Math.min(99, Math.round((receivedBytes / totalSizeBytes) * 100)),
+          receivedMB: Number((receivedBytes / 1048576).toFixed(1)),
+          sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
+          speedMBs: Number((speed / 1048576).toFixed(2)),
+          lanes: liveTelemetry.activeLanes,
+        });
+      }
       onProgress(receivedBytes, speed, liveTelemetry);
     };
 
@@ -1148,10 +1185,10 @@ class TelegramChannelService {
       return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
     };
 
-    const dedicatedSenders: MTProtoSender[] = [];
+    const dedicatedSenders = new Set<MTProtoSender>();
     const registerOwned = (acquired: { sender: MTProtoSender; owned: boolean }) => {
       if (acquired.owned) {
-        dedicatedSenders.push(acquired.sender);
+        dedicatedSenders.add(acquired.sender);
       }
       return acquired.sender;
     };
@@ -1250,9 +1287,10 @@ class TelegramChannelService {
 
       const plan = computeTelegramChunkPlan(totalSizeBytes, {
         chunkSize,
-        maxSessions: config.telegramWorkerSessions,
-        maxSenders: config.telegramParallelSenders,
-        pipelinePerSender: config.telegramPipelineDepth,
+        maxSessions: runtimeCaps.maxSessions,
+        socketsPerSession: runtimeCaps.socketsPerSession,
+        maxSenders: runtimeCaps.maxSenders,
+        pipelinePerSender: runtimeCaps.pipelinePerSender,
       });
       const totalChunks = plan.totalChunks;
 
@@ -1261,6 +1299,17 @@ class TelegramChannelService {
       try {
         await fd.write(firstChunkBytes, 0, firstChunkBytes.length, 0);
         recordBytes(firstChunkBytes.length);
+
+        logger.info('telegram_download_chunk0_complete', {
+          dcId: activeDcId,
+          transport: ConnectionClass.name,
+          chunkKB: Math.round(chunkSize / 1024),
+          totalChunks,
+          sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
+          plannedSessions: plan.sessionCount,
+          plannedSockets: plan.senderCount,
+          plannedWorkers: plan.totalWorkers,
+        });
 
         // If the entire file fit in chunk 0, we're done!
         if (totalChunks <= 1 || firstChunkBytes.length < chunkSize) {
@@ -1271,6 +1320,7 @@ class TelegramChannelService {
           client: TelegramClient;
           sender: MTProtoSender;
           location: Api.InputDocumentFileLocation;
+          owned: boolean;
         }
 
         // Start immediately on primarySender so progress & speed climb in < 1s without blocking on worker logins.
@@ -1279,6 +1329,7 @@ class TelegramChannelService {
             client: primaryClient,
             sender: primarySender,
             location: primaryLocation,
+            owned: dedicatedSenders.has(primarySender),
           },
         ];
         let activeSessionCount = 1;
@@ -1359,17 +1410,34 @@ class TelegramChannelService {
                   continue;
                 }
                 if (attempt < MAX_RETRIES - 1) {
-                  const failedSlot = lanePool[(slotIndex + attempt) % lanePool.length];
-                  if (!failedSlot.sender.isConnected()) {
+                  const failedIdx = (slotIndex + attempt) % lanePool.length;
+                  const failedSlot = lanePool[failedIdx];
+                  const errMsg = formatServerError(err);
+                  const isTimeout = /timed out/i.test(errMsg);
+                  if (attempt === 0 || isTimeout) {
+                    logger.warn('telegram_download_worker_retry', {
+                      chunkIdx,
+                      attempt: attempt + 1,
+                      dcId: activeDcId,
+                      reason: errMsg,
+                    });
+                  }
+                  if (isTimeout || !failedSlot.sender.isConnected()) {
+                    const staleSender = failedSlot.sender;
+                    const wasOwned = failedSlot.owned;
                     try {
-                      failedSlot.sender = registerOwned(
-                        await this.getSafeDcSender(failedSlot.client, activeDcId, gate, {
-                          preferPrimarySocket: false,
-                          ConnectionClass,
-                          endpointIndex: endpointOffset + attempt + 1,
-                          timeoutMs: 8_000,
-                        })
-                      );
+                      const replaced = await this.getSafeDcSender(failedSlot.client, activeDcId, gate, {
+                        preferPrimarySocket: false,
+                        ConnectionClass,
+                        endpointIndex: endpointOffset + attempt + 1,
+                        timeoutMs: 8_000,
+                      });
+                      failedSlot.sender = registerOwned(replaced);
+                      failedSlot.owned = replaced.owned;
+                      if (wasOwned && staleSender !== failedSlot.sender) {
+                        dedicatedSenders.delete(staleSender);
+                        void staleSender.disconnect().catch(() => {});
+                      }
                     } catch {
                       // next retry will try alternate slot or throw
                     }
@@ -1397,17 +1465,16 @@ class TelegramChannelService {
         // Dynamically warm extra sockets/sessions in parallel while chunk 1..N are already downloading!
         const extraSlotsTask = (async () => {
           try {
-            const sessions = allowExtraSessions
-              ? await this.ensureWorkerSessions(plan.sessionCount, gate)
-              : [{ client: primaryClient, botToken: config.telegramBotToken }];
+            const sessions =
+              allowExtraSessions && plan.sessionCount > 1
+                ? await this.ensureWorkerSessions(plan.sessionCount, gate)
+                : [{ client: primaryClient, botToken: config.telegramBotToken }];
             if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
 
-            const maxExtraPerSession = buildTelegramBotTokenList(
-              config.telegramBotToken,
-              config.telegramExtraBotTokens
-            ).length > 1
-              ? Math.max(0, Math.min(3, plan.socketsPerSession - 1))
-              : Math.max(0, Math.min(2, plan.socketsPerSession - 1));
+            const maxExtraPerSession = Math.max(
+              0,
+              Math.min(runtimeCaps.socketsPerSession - 1, plan.socketsPerSession - 1)
+            );
 
             const addSlotAndWorkers = (slot: LaneSlot, isNewSession: boolean) => {
               if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
@@ -1470,9 +1537,14 @@ class TelegramChannelService {
                       ConnectionClass,
                       endpointIndex: endpointOffset,
                     });
-                    if (acquired.owned) dedicatedSenders.push(acquired.sender);
+                    if (acquired.owned) dedicatedSenders.add(acquired.sender);
                     addSlotAndWorkers(
-                      { client: session.client, sender: acquired.sender, location: slotLocation },
+                      {
+                        client: session.client,
+                        sender: acquired.sender,
+                        location: slotLocation,
+                        owned: acquired.owned,
+                      },
                       true
                     );
                     addedSessionSlot = true;
@@ -1490,7 +1562,7 @@ class TelegramChannelService {
                       ConnectionClass,
                       gate,
                       {
-                        endpointIndex: endpointOffset + e,
+                        endpointIndex: endpointOffset + e + 1,
                         timeoutMs: 8_000,
                       }
                     );
@@ -1498,9 +1570,14 @@ class TelegramChannelService {
                       await connected.sender.disconnect().catch(() => {});
                       break;
                     }
-                    dedicatedSenders.push(connected.sender);
+                    dedicatedSenders.add(connected.sender);
                     addSlotAndWorkers(
-                      { client: session.client, sender: connected.sender, location: slotLocation },
+                      {
+                        client: session.client,
+                        sender: connected.sender,
+                        location: slotLocation,
+                        owned: true,
+                      },
                       sessionIdx > 0 && !addedSessionSlot
                     );
                     addedSessionSlot = true;
@@ -1538,7 +1615,7 @@ class TelegramChannelService {
         await fd.close().catch(() => {});
       }
     } finally {
-      await Promise.all(dedicatedSenders.map((s) => s.disconnect().catch(() => {})));
+      await Promise.all(Array.from(dedicatedSenders).map((s) => s.disconnect().catch(() => {})));
     }
   }
 
@@ -1559,7 +1636,15 @@ class TelegramChannelService {
     }
 
     await this.ensureCatalogLoadedFromDb();
-    await this.ensureConnected();
+    const hasActiveTransfer = Array.from(this.entries.values()).some(
+      (e) =>
+        e.item.status === 'downloading' ||
+        e.item.status === 'paused' ||
+        e.item.status === 'converting'
+    );
+    if (refresh || (!this.connected && !hasActiveTransfer)) {
+      await this.ensureConnected();
+    }
     if (refresh && this.connected && config.telegramChannelId) {
       await this.refreshChannelHistory();
     }

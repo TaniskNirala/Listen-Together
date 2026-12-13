@@ -22,17 +22,18 @@ import statsRoutes from './src/server/routes/statsRoutes';
 import nicknameRoutes from './src/server/routes/nicknameRoutes';
 import { listeningStatsService } from './src/server/statsService';
 import { telegramChannelService } from './src/server/telegramChannelService';
+import { formatServerError } from './src/shared/telegramTransfer';
 
 const startedAt = Date.now();
 
 // Global process-level guards so unexpected bad input never crashes the Render free service
 process.on('uncaughtException', (err) => {
-  logger.error('uncaught_exception', { message: err.message, stack: err.stack });
+  logger.error('uncaught_exception', { message: formatServerError(err), stack: err.stack });
 });
 
 process.on('unhandledRejection', (reason) => {
   logger.error('unhandled_rejection', {
-    reason: reason instanceof Error ? reason.message : String(reason),
+    reason: formatServerError(reason),
   });
 });
 
@@ -219,7 +220,7 @@ async function bootstrap() {
 
   // Global Express error middleware
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    logger.error('express_unhandled_error', { message: err.message });
+    logger.error('express_unhandled_error', { message: formatServerError(err) });
     if (res.headersSent) return;
     res.status(500).json({ error: 'An unexpected server error occurred.' });
   });
@@ -270,7 +271,7 @@ async function bootstrap() {
 
 bootstrap().catch((err) => {
   logger.error('server_bootstrap_fatal', {
-    message: err instanceof Error ? err.message : String(err),
+    message: formatServerError(err),
     stack: err instanceof Error ? err.stack : undefined,
   });
   process.exit(1);

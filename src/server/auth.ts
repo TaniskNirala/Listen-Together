@@ -4,6 +4,7 @@ import { db } from './db';
 import { config } from './config';
 import { logger } from './logger';
 import { validateUsername } from '../shared/validation';
+import { formatServerError } from '../shared/telegramTransfer';
 import type { AuthUser, GlobalRole } from '../shared/types';
 
 declare module 'express-session' {
@@ -209,7 +210,7 @@ export async function requireAuth(
     next();
   } catch (err) {
     logger.error('require_auth_error', {
-      message: err instanceof Error ? err.message : String(err),
+      message: formatServerError(err),
     });
     res.status(500).json({ error: 'Failed to verify session.' });
   }

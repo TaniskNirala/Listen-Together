@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTelegramBotTokenList,
+  collectErrorDetails,
   computeRollingDownloadSpeed,
+  computeSafeRuntimeDownloadLimits,
   computeTelegramChunkPlan,
   createTelegramTransferGate,
+  formatServerError,
   formatTelegramTransferFailure,
   formatTelegramTransferSpeed,
   isTelegramChunkLimitError,
@@ -219,3 +222,50 @@ test('formatTelegramTransferFailure preserves root cause diagnostics when fallba
     'Telegram download stalled (no bytes received for 25s).'
   );
 });
+
+test('computeSafeRuntimeDownloadLimits prevents duplicate single-bot sessions and caps in-flight RAM', () => {
+  const singleBot = computeSafeRuntimeDownloadLimits({
+    botTokenCount: 1,
+    configuredWorkerSessions: 4,
+    configuredParallelSenders: 10,
+    configuredPipelineDepth: 3,
+  });
+  assert.equal(singleBot.maxSessions, 1);
+  assert.equal(singleBot.maxSenders, 2);
+  assert.equal(singleBot.socketsPerSession, 2);
+  assert.equal(singleBot.pipelinePerSender, 2);
+  assert.equal(singleBot.preferredChunkSize, TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES);
+
+  const multiBot = computeSafeRuntimeDownloadLimits({
+    botTokenCount: 3,
+    configuredWorkerSessions: 4,
+    configuredParallelSenders: 10,
+    configuredPipelineDepth: 3,
+  });
+  assert.equal(multiBot.maxSessions, 3);
+  assert.equal(multiBot.maxSenders, 6);
+  assert.equal(multiBot.socketsPerSession, 2);
+  assert.equal(multiBot.pipelinePerSender, 2);
+
+  const obfuscatedFallback = computeSafeRuntimeDownloadLimits({
+    botTokenCount: 3,
+    allowExtraSessions: false,
+  });
+  assert.equal(obfuscatedFallback.maxSessions, 1);
+  assert.equal(obfuscatedFallback.maxSenders, 2);
+});
+
+test('formatServerError and collectErrorDetails unwrap AggregateError messages and codes', () => {
+  const inner1 = Object.assign(new Error('connect ETIMEDOUT 192.0.2.1:5432'), { code: 'ETIMEDOUT' });
+  const inner2 = Object.assign(new Error('connect ENETUNREACH 2001:db8::1:5432'), { code: 'ENETUNREACH' });
+  const agg = new AggregateError([inner1, inner2], '');
+
+  const details = collectErrorDetails(agg);
+  assert.deepEqual(details.codes, ['ETIMEDOUT', 'ENETUNREACH']);
+  assert.equal(
+    formatServerError(agg),
+    'connect ETIMEDOUT 192.0.2.1:5432; connect ENETUNREACH 2001:db8::1:5432'
+  );
+  assert.equal(formatServerError(new Error('Connection terminated')), 'Connection terminated');
+});
+

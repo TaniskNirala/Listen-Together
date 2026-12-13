@@ -3,9 +3,10 @@
 
 @layer base {
   :root {
-    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, 'Noto Color Emoji', sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, 'Noto Color Emoji', sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-emoji: 'Noto Color Emoji', 'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
   }
 
   html {
@@ -24,6 +25,10 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.font-emoji {
+  font-family: var(--font-emoji);
 }
 
 .pb-safe {
@@ -145,6 +150,150 @@
   animation: eq-bar 0.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+@keyframes emoji-laugh {
+  0%, 100% {
+    transform: rotate(0deg) scale(1);
+  }
+  15% {
+    transform: rotate(-12deg) translateY(-2px) scale(1.12);
+  }
+  30% {
+    transform: rotate(12deg) translateY(-3px) scale(1.15);
+  }
+  45% {
+    transform: rotate(-10deg) translateY(-1px) scale(1.1);
+  }
+  60% {
+    transform: rotate(10deg) translateY(-2px) scale(1.12);
+  }
+  75% {
+    transform: rotate(-5deg) scale(1.04);
+  }
+}
+
+@keyframes emoji-fire {
+  0%, 100% {
+    transform: scale(1) skewX(0deg);
+  }
+  25% {
+    transform: scale(1.14, 1.18) skewX(-3deg) translateY(-2px);
+  }
+  55% {
+    transform: scale(1.05, 1.12) skewX(3deg) translateY(-1px);
+  }
+  80% {
+    transform: scale(1.14, 1.15) skewX(-2deg);
+  }
+}
+
+@keyframes emoji-heartbeat {
+  0%, 100% {
+    transform: scale(1);
+  }
+  14% {
+    transform: scale(1.22);
+  }
+  28% {
+    transform: scale(1.02);
+  }
+  42% {
+    transform: scale(1.18);
+  }
+  70% {
+    transform: scale(1);
+  }
+}
+
+@keyframes emoji-tremble {
+  0%, 100% {
+    transform: translateX(0) rotate(0deg);
+  }
+  15% {
+    transform: translateX(-1.5px) rotate(-6deg);
+  }
+  30% {
+    transform: translateX(1.5px) rotate(6deg);
+  }
+  45% {
+    transform: translateX(-1.5px) rotate(-5deg);
+  }
+  60% {
+    transform: translateX(1.5px) rotate(5deg);
+  }
+  75% {
+    transform: translateY(1.5px) scale(1.08);
+  }
+}
+
+@keyframes emoji-party {
+  0%, 100% {
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+  25% {
+    transform: translateY(-3.5px) rotate(-10deg) scale(1.14);
+  }
+  55% {
+    transform: translateY(-1.5px) rotate(10deg) scale(1.12);
+  }
+  80% {
+    transform: translateY(-2.5px) rotate(-5deg) scale(1.06);
+  }
+}
+
+@keyframes emoji-shock {
+  0%, 100% {
+    transform: scale(1) rotate(0deg);
+  }
+  30% {
+    transform: scale(1.18) rotate(-6deg);
+  }
+  60% {
+    transform: scale(1.06) rotate(6deg);
+  }
+}
+
+.animate-emoji-laugh {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+  animation: emoji-laugh 1.15s ease-in-out infinite;
+}
+
+.animate-emoji-fire {
+  display: inline-block;
+  transform-origin: bottom center;
+  will-change: transform;
+  animation: emoji-fire 1.2s ease-in-out infinite;
+}
+
+.animate-emoji-heartbeat {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+  animation: emoji-heartbeat 1.3s ease-in-out infinite;
+}
+
+.animate-emoji-tremble {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+  animation: emoji-tremble 1.05s ease-in-out infinite;
+}
+
+.animate-emoji-party {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+  animation: emoji-party 1.2s ease-in-out infinite;
+}
+
+.animate-emoji-shock {
+  display: inline-block;
+  transform-origin: center;
+  will-change: transform;
+  animation: emoji-shock 1.35s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-reaction-float,
   .animate-reaction-float-special {
@@ -154,5 +303,14 @@
   .animate-eq-bar {
     animation: none;
     transform: scaleY(0.65);
+  }
+
+  .animate-emoji-laugh,
+  .animate-emoji-fire,
+  .animate-emoji-heartbeat,
+  .animate-emoji-tremble,
+  .animate-emoji-party,
+  .animate-emoji-shock {
+    animation: none;
   }
 }

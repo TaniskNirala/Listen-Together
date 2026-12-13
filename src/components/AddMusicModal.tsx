@@ -242,10 +242,36 @@ export function AddMusicModal({
 
   useEffect(() => {
     if (tab !== 'telegram' || !hasActiveTelegramJob) return;
-    const timer = window.setInterval(() => {
-      void fetchTelegramStatus(false, true);
-    }, 900);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timerId: number | null = null;
+
+    const pollOnce = async () => {
+      try {
+        const data = await apiFetch<TelegramStatusPayload>('/api/media/telegram/status');
+        if (!cancelled) {
+          setTelegramStatus(data);
+        }
+      } catch {
+        // Silent background poll retry on next tick
+      } finally {
+        if (!cancelled) {
+          timerId = window.setTimeout(() => {
+            void pollOnce();
+          }, 1000);
+        }
+      }
+    };
+
+    timerId = window.setTimeout(() => {
+      void pollOnce();
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
   }, [tab, hasActiveTelegramJob]);
 
   const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;

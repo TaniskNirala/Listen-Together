@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildReplySnippet,
+  getReactionAnimationVariant,
   getSpecialReaction,
   normalizeReactionEmoji,
   REACTION_EMOJIS,
@@ -28,8 +29,8 @@ test('validateUsername rejects short, overly long, or invalid-character username
   assert.equal(validateUsername('<script>').ok, false);
 });
 
-test('normalizeReactionEmoji accepts 100+ unique emojis, special I Love You & Us reactions, and aliases', () => {
-  assert.equal(REACTION_EMOJIS.length >= 105, true);
+test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised reactions, and aliases', () => {
+  assert.equal(REACTION_EMOJIS.length >= 110, true);
   assert.equal(new Set(REACTION_EMOJIS).size, REACTION_EMOJIS.length);
 
   const expected = [
@@ -61,14 +62,42 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special I Love You & Us
   assert.equal(normalizeReactionEmoji('us'), '🫶 Us');
   assert.equal(normalizeReactionEmoji('🎯 Relatable'), '🎯 Relatable');
   assert.equal(normalizeReactionEmoji('relatable'), '🎯 Relatable');
+  assert.equal(normalizeReactionEmoji('👀 Dikho Seekho Kuch'), '👀 Dikho Seekho Kuch');
+  assert.equal(normalizeReactionEmoji('dikho seekho kuch'), '👀 Dikho Seekho Kuch');
+  assert.equal(normalizeReactionEmoji('dekho seekho kuch'), '👀 Dikho Seekho Kuch');
+  assert.equal(normalizeReactionEmoji('🙏 Aap'), '🙏 Aap');
+  assert.equal(normalizeReactionEmoji('aap'), '🙏 Aap');
+  assert.equal(normalizeReactionEmoji('👉 Tu'), '👉 Tu');
+  assert.equal(normalizeReactionEmoji('tu'), '👉 Tu');
+  assert.equal(normalizeReactionEmoji('🔥 Kya Baat'), '🔥 Kya Baat');
+  assert.equal(normalizeReactionEmoji('kya baat'), '🔥 Kya Baat');
+  assert.equal(normalizeReactionEmoji('🤍 Dil Se'), '🤍 Dil Se');
+  assert.equal(normalizeReactionEmoji('dil se'), '🤍 Dil Se');
 
   assert.equal(getSpecialReaction('❤️ I Love You')?.id, 'love_you');
   assert.equal(getSpecialReaction('🫶 Us')?.id, 'us');
   assert.equal(getSpecialReaction('🎯 Relatable')?.id, 'relatable');
+  assert.equal(getSpecialReaction('👀 Dikho Seekho Kuch')?.id, 'dikho_seekho_kuch');
+  assert.equal(getSpecialReaction('🙏 Aap')?.id, 'aap');
+  assert.equal(getSpecialReaction('👉 Tu')?.id, 'tu');
   assert.equal(getSpecialReaction('🔥'), null);
 
   assert.equal(normalizeReactionEmoji('💩'), null);
   assert.equal(normalizeReactionEmoji(''), null);
+});
+
+test('getReactionAnimationVariant maps laughing, hype, heart, sob, and personalised reactions to motion styles', () => {
+  assert.equal(getReactionAnimationVariant('😂'), 'laugh');
+  assert.equal(getReactionAnimationVariant('🤣'), 'laugh');
+  assert.equal(getReactionAnimationVariant('🔥'), 'fire');
+  assert.equal(getReactionAnimationVariant('❤️'), 'love');
+  assert.equal(getReactionAnimationVariant('😭'), 'sob');
+  assert.equal(getReactionAnimationVariant('👏'), 'party');
+  assert.equal(getReactionAnimationVariant('🤯'), 'shock');
+  assert.equal(getReactionAnimationVariant('👀 Dikho Seekho Kuch'), 'shock');
+  assert.equal(getReactionAnimationVariant('🙏 Aap'), 'party');
+  assert.equal(getReactionAnimationVariant('👉 Tu'), 'laugh');
+  assert.equal(getReactionAnimationVariant('☕'), null);
 });
 
 test('buildReplySnippet collapses whitespace and truncates cleanly with ellipsis', () => {

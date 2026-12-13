@@ -4,6 +4,7 @@ import { Pool, type QueryResultRow } from 'pg';
 import { PGlite } from '@electric-sql/pglite';
 import { config } from './config';
 import { logger } from './logger';
+import { collectErrorDetails, formatServerError } from '../shared/telegramTransfer';
 
 export interface DbQueryResult<T extends QueryResultRow = QueryResultRow> {
   rows: T[];
@@ -21,22 +22,28 @@ const TRANSIENT_PG_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
   'ETIMEDOUT',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
   'EPIPE',
 ]);
 
 function isTransientConnectionError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: string; message?: string };
-  if (e.code && TRANSIENT_PG_CODES.has(e.code)) return true;
-  const msg = (e.message || '').toLowerCase();
+  const { messages, codes } = collectErrorDetails(err);
+  if (codes.some((code) => TRANSIENT_PG_CODES.has(code))) {
+    return true;
+  }
+  const combined = messages.join(' ').toLowerCase();
   return (
-    msg.includes('connection terminated') ||
-    msg.includes('connection timeout') ||
-    msg.includes('socket hang up') ||
-    msg.includes('the database system is starting up') ||
-    msg.includes('terminating connection') ||
-    msg.includes('endpoint is disabled') ||
-    msg.includes('could not connect')
+    combined.includes('connection terminated') ||
+    combined.includes('connection timeout') ||
+    combined.includes('timeout exceeded when trying to connect') ||
+    combined.includes('socket hang up') ||
+    combined.includes('the database system is starting up') ||
+    combined.includes('terminating connection') ||
+    combined.includes('endpoint is disabled') ||
+    combined.includes('could not connect')
   );
 }
 
@@ -73,12 +80,14 @@ class Database {
         connectionString: config.databaseUrl,
         max: 5,
         idleTimeoutMillis: 30_000,
-        connectionTimeoutMillis: 15_000,
+        connectionTimeoutMillis: 20_000,
+        keepAlive: true,
+        keepAliveInitialDelayMillis: 10_000,
         ssl: useSsl ? { rejectUnauthorized: false } : false,
       });
 
       this.pgPool.on('error', (err) => {
-        logger.error('db_pool_idle_error', { message: err.message });
+        logger.error('db_pool_idle_error', { message: formatServerError(err) });
       });
 
       logger.info('db_initialized', { mode: 'pg', maxPool: 5, ssl: useSsl });
@@ -149,7 +158,7 @@ class Database {
           logger.warn('db_query_retry_neon_wake', {
             attempt,
             delayMs,
-            message: err instanceof Error ? err.message : String(err),
+            message: formatServerError(err),
           });
           await sleep(delayMs);
           continue;

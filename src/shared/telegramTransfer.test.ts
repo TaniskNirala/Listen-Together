@@ -5,10 +5,12 @@ import {
   computeRollingDownloadSpeed,
   computeTelegramChunkPlan,
   createTelegramTransferGate,
+  formatTelegramTransferFailure,
   formatTelegramTransferSpeed,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
   raceWithGateAndTimeout,
+  selectTelegramDcCandidates,
   TelegramTransferCancelledError,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
@@ -160,4 +162,60 @@ test('raceWithGateAndTimeout aborts hung promises immediately on cancel or timeo
   });
   gate.cancel();
   await assert.rejects(hungPromise, TelegramTransferCancelledError);
+});
+
+test('selectTelegramDcCandidates filters cdn/tcpoOnly, prefers standard DCs before mediaOnly, and provides port fallbacks', () => {
+  const dcOptions = [
+    { id: 5, ipAddress: '149.154.171.99', port: 443, cdn: true },
+    { id: 5, ipAddress: '91.108.56.200', port: 443, tcpoOnly: true },
+    { id: 5, ipAddress: '91.108.56.155', port: 443, mediaOnly: true },
+    { id: 5, ipAddress: '91.108.56.139', port: 443 },
+    { id: 5, ipAddress: '2001:b28:f23f:f005::a', port: 443, ipv6: true },
+    { id: 4, ipAddress: '149.154.167.91', port: 443 },
+  ];
+
+  const ipv4Standard = selectTelegramDcCandidates(dcOptions, 5, {
+    useIpv6: false,
+    preferObfuscated: false,
+  });
+  assert.deepEqual(
+    ipv4Standard.map((e) => `${e.ipAddress}:${e.port}`),
+    ['91.108.56.139:443', '91.108.56.139:80', '91.108.56.155:443', '91.108.56.155:80']
+  );
+
+  // When preferObfuscated is true, tcpoOnly non-media endpoints are kept
+  const ipv4Obf = selectTelegramDcCandidates(dcOptions, 5, {
+    useIpv6: false,
+    preferObfuscated: true,
+  });
+  assert.equal(ipv4Obf.some((e) => e.ipAddress === '91.108.56.200'), true);
+  assert.equal(ipv4Obf.some((e) => e.ipAddress === '149.154.171.99'), false);
+
+  // thisPortOnly skips adding alternate ports
+  const pinnedPort = selectTelegramDcCandidates(
+    [{ id: 2, ipAddress: '149.154.167.50', port: 5222, thisPortOnly: true }],
+    2
+  );
+  assert.deepEqual(
+    pinnedPort.map((e) => `${e.ipAddress}:${e.port}`),
+    ['149.154.167.50:5222']
+  );
+});
+
+test('formatTelegramTransferFailure preserves root cause diagnostics when fallback also stalls', () => {
+  assert.equal(
+    formatTelegramTransferFailure(
+      new Error('Connect to Telegram DC 4 timed out after 10s.'),
+      new Error('Telegram download stalled (no bytes received for 25s).')
+    ),
+    'Connect to Telegram DC 4 timed out after 10s. Fallback stream also stalled before receiving bytes.'
+  );
+  assert.equal(
+    formatTelegramTransferFailure(new Error('AUTH_KEY_UNREGISTERED'), new Error('ETIMEDOUT')),
+    'AUTH_KEY_UNREGISTERED (Fallback: ETIMEDOUT)'
+  );
+  assert.equal(
+    formatTelegramTransferFailure(null, new Error('Telegram download stalled (no bytes received for 25s).')),
+    'Telegram download stalled (no bytes received for 25s).'
+  );
 });

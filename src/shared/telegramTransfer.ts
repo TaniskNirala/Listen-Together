@@ -374,3 +374,120 @@ export function raceWithGateAndTimeout<T>(
     );
   });
 }
+
+export interface TelegramDcOptionLike {
+  id: number;
+  ipAddress: string;
+  port: number;
+  ipv6?: boolean;
+  mediaOnly?: boolean;
+  tcpoOnly?: boolean;
+  cdn?: boolean;
+  thisPortOnly?: boolean;
+}
+
+export interface TelegramDcEndpoint {
+  id: number;
+  ipAddress: string;
+  port: number;
+  mediaOnly: boolean;
+  tcpoOnly: boolean;
+}
+
+/**
+ * Selects and orders Telegram DC endpoints from `help.Config.dcOptions`.
+ * GramJS's default `getDC()` ignores flags (tcpoOnly, cdn, mediaOnly) and hardcodes port 443,
+ * which can route file transfers to broken/CDN endpoints or block port-80 TCP connections.
+ */
+export function selectTelegramDcCandidates(
+  dcOptions: readonly TelegramDcOptionLike[],
+  dcId: number,
+  options: {
+    useIpv6?: boolean;
+    preferObfuscated?: boolean;
+  } = {}
+): TelegramDcEndpoint[] {
+  const useIpv6 = Boolean(options.useIpv6);
+  const preferObfuscated = Boolean(options.preferObfuscated);
+
+  const matching = dcOptions.filter(
+    (opt) =>
+      opt.id === dcId &&
+      Boolean(opt.ipv6) === useIpv6 &&
+      !opt.cdn &&
+      typeof opt.ipAddress === 'string' &&
+      opt.ipAddress.length > 0
+  );
+
+  // If not using obfuscated transport, exclude tcpoOnly entries unless no standard entries exist.
+  const hasStandard = matching.some((opt) => !opt.tcpoOnly);
+  const filtered =
+    !preferObfuscated && hasStandard ? matching.filter((opt) => !opt.tcpoOnly) : matching;
+
+  // Prefer regular DCs first (support both auth & download), then mediaOnly (-1) DCs as fallback
+  const ordered = [
+    ...filtered.filter((opt) => !opt.mediaOnly),
+    ...filtered.filter((opt) => Boolean(opt.mediaOnly)),
+  ];
+
+  const endpoints: TelegramDcEndpoint[] = [];
+  const seen = new Set<string>();
+  const pushEndpoint = (opt: TelegramDcOptionLike, port: number) => {
+    if (!Number.isFinite(port) || port <= 0) return;
+    const key = `${opt.ipAddress}:${port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    endpoints.push({
+      id: opt.id,
+      ipAddress: opt.ipAddress,
+      port,
+      mediaOnly: Boolean(opt.mediaOnly),
+      tcpoOnly: Boolean(opt.tcpoOnly),
+    });
+  };
+
+  for (const opt of ordered) {
+    const primaryPort = Number(opt.port) || 443;
+    pushEndpoint(opt, primaryPort);
+    if (!opt.thisPortOnly) {
+      if (primaryPort !== 80) pushEndpoint(opt, 80);
+      if (primaryPort !== 443) pushEndpoint(opt, 443);
+    }
+  }
+
+  return endpoints;
+}
+
+/**
+ * Formats primary + fallback MTProto failure reasons without burying the primary root cause
+ * behind a generic stall message when both fail.
+ */
+export function formatTelegramTransferFailure(
+  primaryErr: unknown,
+  fallbackErr?: unknown
+): string {
+  const extract = (err: unknown): string => {
+    if (!err) return '';
+    if (err instanceof Error) return err.message.trim();
+    return String(err).trim();
+  };
+
+  const primaryMsg = extract(primaryErr);
+  const fallbackMsg = extract(fallbackErr);
+
+  if (!primaryMsg && !fallbackMsg) {
+    return 'Telegram download failed.';
+  }
+  if (!primaryMsg) {
+    return fallbackMsg;
+  }
+  if (!fallbackMsg || fallbackMsg === primaryMsg) {
+    return primaryMsg;
+  }
+
+  const isGenericStall = /Telegram download stalled \(no bytes received/i.test(fallbackMsg);
+  if (isGenericStall) {
+    return `${primaryMsg} Fallback stream also stalled before receiving bytes.`;
+  }
+  return `${primaryMsg} (Fallback: ${fallbackMsg})`;
+}

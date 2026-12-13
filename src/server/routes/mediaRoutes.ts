@@ -482,33 +482,84 @@ router.post('/rooms/:code/telegram/:itemId/import', uploadRateLimiter, async (re
       return;
     }
 
-    const record = await telegramChannelService.importVideoToRoom({
+    const result = await telegramChannelService.startImportToRoom({
       telegramItemId: itemId,
       roomCode: room.code,
       uploadedByUserId: req.user!.id,
       uploadedByUsername: req.user!.username,
     });
 
-    const added = await roomManager.enqueueTracks(
-      room,
-      [buildUploadedTrackMetadata(record)],
-      req.user!,
-      { playNow }
-    );
-    broadcastRoomPlayback(room);
-    if (room.autoplay.enabled) {
-      void ensureAutoplayQueueFilled(room);
+    if (result.alreadyCompleted) {
+      const record = result.alreadyCompleted;
+      const added = await roomManager.enqueueTracks(
+        room,
+        [buildUploadedTrackMetadata(record)],
+        req.user!,
+        { playNow }
+      );
+      broadcastRoomPlayback(room);
+      if (room.autoplay.enabled) {
+        void ensureAutoplayQueueFilled(room);
+      }
+
+      broadcastRoomToast(
+        room.code,
+        `${req.user!.username} loaded "${record.title}" from Telegram for 0% buffer playback.`,
+        'info'
+      );
+
+      res.status(201).json({
+        started: false,
+        media: record,
+        track: added[0] ?? null,
+        roomCode: room.code,
+        roomName: room.name,
+        playedNow: playNow,
+      });
+      return;
     }
 
-    broadcastRoomToast(
-      room.code,
-      `${req.user!.username} loaded "${record.title}" from Telegram for 0% buffer playback.`,
-      'info'
-    );
+    if (!result.alreadyRunning) {
+      const actor = req.user!;
+      const initialRoomCode = room.code;
+      void result.promise
+        .then(async (record) => {
+          const currentRoom = (await roomManager.getOrLoadRoom(initialRoomCode)) || room;
+          await roomManager.enqueueTracks(
+            currentRoom,
+            [buildUploadedTrackMetadata(record)],
+            actor,
+            { playNow }
+          );
+          broadcastRoomPlayback(currentRoom);
+          if (currentRoom.autoplay.enabled) {
+            void ensureAutoplayQueueFilled(currentRoom);
+          }
+          broadcastRoomToast(
+            currentRoom.code,
+            `${actor.username} loaded "${record.title}" from Telegram for 0% buffer playback.`,
+            'info'
+          );
+        })
+        .catch((err) => {
+          if (err instanceof TelegramTransferCancelledError) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message : 'Could not import Telegram video.';
+          logger.error('telegram_import_error', {
+            roomCode: initialRoomCode,
+            itemId,
+            message: msg,
+          });
+          broadcastRoomToast(initialRoomCode, `Telegram load failed: ${msg}`, 'error');
+        });
+    }
 
-    res.status(201).json({
-      media: record,
-      track: added[0] ?? null,
+    res.status(202).json({
+      ok: true,
+      started: true,
+      alreadyRunning: result.alreadyRunning,
+      item: result.item,
       roomCode: room.code,
       roomName: room.name,
       playedNow: playNow,

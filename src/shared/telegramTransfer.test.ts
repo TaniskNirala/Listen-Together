@@ -8,6 +8,7 @@ import {
   formatTelegramTransferSpeed,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
+  raceWithGateAndTimeout,
   TelegramTransferCancelledError,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
@@ -134,4 +135,29 @@ test('createTelegramTransferGate coordinates pause, resume, and immediate cancel
   assert.equal(gate.signal.aborted, true);
   await assert.rejects(cancelledWait, TelegramTransferCancelledError);
   assert.equal(gate.resume(), false);
+});
+
+test('raceWithGateAndTimeout aborts hung promises immediately on cancel or timeout', async () => {
+  const gate = createTelegramTransferGate();
+  const ok = await raceWithGateAndTimeout(Promise.resolve(42), { gate, timeoutMs: 200 });
+  assert.equal(ok, 42);
+
+  // Never-settling promise times out cleanly
+  await assert.rejects(
+    raceWithGateAndTimeout(new Promise(() => {}), {
+      gate,
+      timeoutMs: 20,
+      label: 'Chunk fetch',
+    }),
+    /Chunk fetch timed out/
+  );
+
+  // Never-settling promise rejects immediately on gate.cancel()
+  const hungPromise = raceWithGateAndTimeout(new Promise(() => {}), {
+    gate,
+    timeoutMs: 10_000,
+    label: 'Hung socket',
+  });
+  gate.cancel();
+  await assert.rejects(hungPromise, TelegramTransferCancelledError);
 });

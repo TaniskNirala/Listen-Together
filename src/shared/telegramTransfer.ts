@@ -302,3 +302,75 @@ export function createTelegramTransferGate(): TelegramTransferGate {
     },
   };
 }
+
+/**
+ * Races an async network/IO promise against transfer cancellation (`gate.signal`)
+ * and an optional hard timeout so hung MTProto sockets never trap downloads or Cancel clicks.
+ */
+export function raceWithGateAndTimeout<T>(
+  promise: Promise<T>,
+  options: {
+    gate: TelegramTransferGate;
+    timeoutMs?: number;
+    label?: string;
+  }
+): Promise<T> {
+  const { gate, timeoutMs = 0, label = 'Telegram operation' } = options;
+  if (gate.isCancelled) {
+    return Promise.reject(new TelegramTransferCancelledError());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      gate.signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new TelegramTransferCancelledError());
+    };
+
+    gate.signal.addEventListener('abort', onAbort, { once: true });
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`${label} timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s.`));
+      }, timeoutMs);
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (gate.isCancelled) {
+          reject(new TelegramTransferCancelledError());
+        } else {
+          resolve(value);
+        }
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (gate.isCancelled) {
+          reject(new TelegramTransferCancelledError());
+        } else {
+          reject(err);
+        }
+      }
+    );
+  });
+}

@@ -16,6 +16,7 @@ import {
   createTelegramTransferGate,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
+  raceWithGateAndTimeout,
   TelegramTransferCancelledError,
   TELEGRAM_MTPROTO_CHUNK_BYTES,
   TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES,
@@ -39,6 +40,7 @@ import {
   createUploadedMediaRecord,
   enforceUploadStorageQuota,
   generateUploadedMediaId,
+  getUploadedMediaById,
   resolveConfinedMediaPath,
 } from './uploadedMediaStore';
 import { roomManager } from './roomManager';
@@ -203,7 +205,7 @@ class TelegramChannelService {
     };
   }
 
-  private async ensureCatalogLoadedFromDb(): Promise<void> {
+  async ensureCatalogLoadedFromDb(): Promise<void> {
     if (this.dbLoaded) return;
     try {
       const res = await db.query<TelegramVideoDbRow>(
@@ -337,6 +339,11 @@ class TelegramChannelService {
       this.connected = false;
       return false;
     }
+    if (this.client && !this.client.connected) {
+      this.connected = false;
+      this.channelEntity = null;
+      this.client = null;
+    }
     if (this.connected && this.client) return true;
     if (this.connectingPromise) {
       await this.connectingPromise;
@@ -410,27 +417,85 @@ class TelegramChannelService {
     return entity;
   }
 
+  private clearStuckExportedSender(client: TelegramClient, dcId: number): void {
+    try {
+      const internal = client as unknown as {
+        _exportedSenderPromises?: Map<number, Promise<unknown>>;
+      };
+      internal._exportedSenderPromises?.delete(dcId);
+    } catch {
+      // ignore internal GramJS cache reset errors
+    }
+  }
+
+  private async getSafeDcSender(
+    client: TelegramClient,
+    dcId: number,
+    gate: TelegramTransferGate,
+    preferDirectOnHomeDc = true
+  ): Promise<MTProtoSender> {
+    if (!client.connected) {
+      await raceWithGateAndTimeout(client.connect(), {
+        gate,
+        timeoutMs: 10_000,
+        label: 'Reconnect Telegram client',
+      });
+    }
+    const homeDcId = client.session?.dcId;
+    if (preferDirectOnHomeDc && homeDcId && dcId === homeDcId) {
+      const directSender = await raceWithGateAndTimeout(
+        client.getSender(undefined as unknown as number),
+        { gate, timeoutMs: 8_000, label: 'Acquire primary Telegram sender' }
+      );
+      if (directSender) return directSender;
+    }
+
+    try {
+      return await raceWithGateAndTimeout(client.getSender(dcId), {
+        gate,
+        timeoutMs: 12_000,
+        label: `Connect to Telegram DC ${dcId}`,
+      });
+    } catch (err) {
+      this.clearStuckExportedSender(client, dcId);
+      throw err;
+    }
+  }
+
   /**
    * Fetches a live Api.Message (with a fresh fileReference) for a stored channel video ID.
    * Essential after Render spin-down or when Telegram file references expire.
    */
-  private async resolveFreshMessage(entry: InternalTelegramEntry): Promise<Api.Message> {
+  private async resolveFreshMessage(
+    entry: InternalTelegramEntry,
+    gate?: TelegramTransferGate
+  ): Promise<Api.Message> {
     if (!this.client || !this.connected) {
       throw new Error('Telegram client is not connected.');
     }
-    const entity = await this.resolveChannelEntity();
-    if (!entity) {
-      throw new Error('Telegram channel could not be resolved.');
-    }
-    const fetched = await this.client.getMessages(entity, { ids: [entry.item.messageId] });
-    const fresh = fetched.find((m): m is Api.Message => Boolean(m && m.className === 'Message'));
-    if (!fresh || !fresh.media) {
-      throw new Error(
-        'This video message could not be found in your Telegram channel anymore. Re-forward it and click Refresh.'
-      );
-    }
-    entry.rawMessage = fresh;
-    return fresh;
+    const runFetch = async () => {
+      const entity = await this.resolveChannelEntity();
+      if (!entity) {
+        throw new Error('Telegram channel could not be resolved.');
+      }
+      const fetched = await this.client!.getMessages(entity, { ids: [entry.item.messageId] });
+      const fresh = fetched.find((m): m is Api.Message => Boolean(m && m.className === 'Message'));
+      if (!fresh || !fresh.media) {
+        throw new Error(
+          'This video message could not be found in your Telegram channel anymore. Re-forward it and click Refresh.'
+        );
+      }
+      entry.rawMessage = fresh;
+      return fresh;
+    };
+
+    return gate
+      ? raceWithGateAndTimeout(runFetch(), {
+          gate,
+          timeoutMs: 12_000,
+          label: 'Fetch video info from Telegram',
+        })
+      : runFetch();
   }
 
   /**
@@ -505,7 +570,8 @@ class TelegramChannelService {
    * reusing sessions across downloads so `importBotAuthorization` only runs once per server boot.
    */
   private async ensureWorkerSessions(
-    desiredSessions: number
+    desiredSessions: number,
+    gate?: TelegramTransferGate
   ): Promise<Array<{ client: TelegramClient; botToken: string }>> {
     const primary = this.client;
     if (!primary) return [];
@@ -513,7 +579,17 @@ class TelegramChannelService {
     const result: Array<{ client: TelegramClient; botToken: string }> = [
       { client: primary, botToken: config.telegramBotToken },
     ];
-    const targetExtra = Math.max(0, Math.min(desiredSessions, config.telegramWorkerSessions) - 1);
+    const botTokens = buildTelegramBotTokenList(
+      config.telegramBotToken,
+      config.telegramExtraBotTokens
+    );
+    // Single bot token: cap at 2 sessions total so we don't trigger bot-auth flood/stalls on Telegram.
+    // Multiple bot tokens: allow scaling up to unique token count (bounded by desiredSessions/config).
+    const maxSafeSessions =
+      botTokens.length > 1
+        ? Math.min(desiredSessions, config.telegramWorkerSessions, botTokens.length)
+        : Math.min(2, desiredSessions, config.telegramWorkerSessions);
+    const targetExtra = Math.max(0, maxSafeSessions - 1);
     if (targetExtra === 0) {
       return result;
     }
@@ -524,16 +600,13 @@ class TelegramChannelService {
     if (this.workerSessions.length < targetExtra) {
       if (!this.workerPoolInitPromise) {
         this.workerPoolInitPromise = (async () => {
-          const botTokens = buildTelegramBotTokenList(
-            config.telegramBotToken,
-            config.telegramExtraBotTokens
-          );
           const needed = targetExtra - this.workerSessions.length;
           for (let i = 0; i < needed; i++) {
+            if (gate?.isCancelled) break;
             const tokenIdx = (this.workerSessions.length + 1) % botTokens.length;
             const botToken = botTokens[tokenIdx];
             if (i > 0) {
-              await new Promise((r) => setTimeout(r, 250));
+              await new Promise((r) => setTimeout(r, 200));
             }
             const workerClient = new TelegramClient(
               new StringSession(''),
@@ -546,22 +619,31 @@ class TelegramChannelService {
               }
             );
             try {
-              await Promise.race([
-                workerClient.start({ botAuthToken: botToken }),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('Worker bot session start timeout')), 12_000)
-                ),
-              ]);
+              const startPromise = workerClient.start({ botAuthToken: botToken });
+              await (gate
+                ? raceWithGateAndTimeout(startPromise, {
+                    gate,
+                    timeoutMs: 8_000,
+                    label: 'Worker bot session connect',
+                  })
+                : Promise.race([
+                    startPromise,
+                    new Promise<never>((_, reject) =>
+                      setTimeout(() => reject(new Error('Worker bot session start timeout')), 8_000)
+                    ),
+                  ]));
               this.workerSessions.push({ client: workerClient, botToken });
             } catch (err) {
               await workerClient.disconnect().catch(() => {});
+              if (err instanceof TelegramTransferCancelledError) {
+                break;
+              }
               const floodWait = parseTelegramFloodWaitSec(err);
               logger.warn('telegram_worker_session_connect_skipped', {
                 sessionIndex: i + 1,
                 floodWaitSec: floodWait ?? undefined,
                 message: err instanceof Error ? err.message : String(err),
               });
-              // Stop opening further sessions if Telegram asks for flood backoff
               if (floodWait) break;
             }
           }
@@ -580,11 +662,103 @@ class TelegramChannelService {
     return result;
   }
 
+  private async downloadWithGramJsFallback(
+    rawMessage: Api.Message,
+    destPath: string,
+    totalSizeBytes: number,
+    gate: TelegramTransferGate,
+    speedSamples: SpeedSample[],
+    onProgress: (
+      receivedBytes: number,
+      speedBytesPerSec: number,
+      telemetry?: { activeLanes: number; activeSessions: number }
+    ) => void
+  ): Promise<void> {
+    const client = this.client;
+    if (!client) throw new Error('Telegram client is not connected.');
+
+    let lastDownloaded = 0;
+    let lastProgressAt = Date.now();
+    const STALL_TIMEOUT_MS = 25_000;
+
+    logger.info('telegram_gramjs_fallback_started', {
+      messageId: rawMessage.id,
+      sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
+    });
+
+    const downloadPromise = client.downloadMedia(rawMessage, {
+      outputFile: destPath,
+      progressCallback: (downloaded: bigInt.BigInteger) => {
+        if (gate.isCancelled) {
+          throw new TelegramTransferCancelledError();
+        }
+        const now = Date.now();
+        const bytesNow = Number(downloaded.toString());
+        const delta = Math.max(0, bytesNow - lastDownloaded);
+        lastDownloaded = bytesNow;
+        if (delta > 0) {
+          lastProgressAt = now;
+          speedSamples.push({ ts: now, bytes: delta });
+          const cutoff = now - 5_000;
+          while (speedSamples.length > 0 && speedSamples[0].ts < cutoff) {
+            speedSamples.shift();
+          }
+        }
+        const speed = gate.isPaused ? 0 : computeRollingDownloadSpeed(speedSamples, now, 4_000);
+        onProgress(bytesNow, speed, { activeLanes: 1, activeSessions: 1 });
+      },
+    });
+
+    // Guard fallback download against silent stalls & support immediate cancel
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearInterval(stallTimer);
+        gate.signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new TelegramTransferCancelledError());
+      };
+      gate.signal.addEventListener('abort', onAbort, { once: true });
+
+      const stallTimer = setInterval(() => {
+        if (gate.isPaused || gate.isCancelled) {
+          lastProgressAt = Date.now();
+          return;
+        }
+        if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Telegram download stalled (no bytes received for 25s).'));
+        }
+      }, 2_000);
+
+      Promise.resolve(downloadPromise).then(
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
   /**
    * High-throughput multi-session parallel MTProto downloader.
-   * Uses independent MTProto bot auth_key sessions (bypassing Telegram's ~2 MB/s per-auth-key cap),
-   * 1 MB chunks (with automatic 512 KB fallback on LIMIT_INVALID), ConnectionTCPAbridged, and
-   * pipelined workers writing directly to positional disk offsets.
+   * Starts streaming chunks on the primary connection immediately (zero startup stall),
+   * scales extra MTProto sockets/sessions in parallel without blocking chunk 1, enforces strict
+   * per-chunk timeouts + abort signal racing, and falls back to 512 KB / GramJS native download if needed.
    */
   private async downloadDocumentParallel(
     rawMessage: Api.Message,
@@ -612,10 +786,14 @@ class TelegramChannelService {
       thumbSize: '',
     });
 
-    let chunkSize = TELEGRAM_MTPROTO_CHUNK_BYTES; // Start at 1 MB; auto-fallback to 512 KB if DC rejects
+    let chunkSize = TELEGRAM_MTPROTO_CHUNK_BYTES; // Start at 1 MB; auto-fallback to 512 KB if DC rejects or stalls
+    let usePrecise = true;
     let activeDcId = doc.dcId || primaryClient.session.dcId;
     let receivedBytes = 0;
-    let liveTelemetry: { activeLanes: number; activeSessions: number } | undefined;
+    let liveTelemetry: { activeLanes: number; activeSessions: number } = {
+      activeLanes: 1,
+      activeSessions: 1,
+    };
 
     const recordBytes = (n: number) => {
       if (gate.isCancelled) return;
@@ -635,15 +813,23 @@ class TelegramChannelService {
       sender: MTProtoSender,
       slotLocation: Api.InputDocumentFileLocation,
       offset: number,
-      limit: number
+      limit: number,
+      precise = usePrecise
     ): Promise<Buffer> => {
       const req = new Api.upload.GetFile({
         location: slotLocation,
         offset: bigInt(offset),
         limit,
-        precise: true,
+        precise,
       });
-      const result = await slotClient.invokeWithSender(req, sender);
+      const result = await raceWithGateAndTimeout(
+        slotClient.invokeWithSender(req, sender),
+        {
+          gate,
+          timeoutMs: 15_000,
+          label: 'Telegram chunk fetch',
+        }
+      );
       if (result instanceof Api.upload.FileCdnRedirect) {
         throw new Error('CDN_REDIRECT_UNSUPPORTED');
       }
@@ -651,11 +837,12 @@ class TelegramChannelService {
       return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
     };
 
-    // Step 1: Fetch chunk 0 using primaryClient.getSender(activeDcId) to warm & authorize the DC,
-    // resolve any FileMigrateError, and probe 1 MB chunk support (auto-fallback to 512 KB).
-    let primarySender = await primaryClient.getSender(activeDcId);
+    // Step 1: Fetch chunk 0 cleanly with timeouts, abort racing, DC migration, and 512 KB fallback.
+    let primarySender = await this.getSafeDcSender(primaryClient, activeDcId, gate, true);
     let firstChunkBytes: Buffer | null = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    let lastProbeErr: unknown = null;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
       await gate.waitIfPaused();
       try {
         firstChunkBytes = await fetchChunkWithSlot(
@@ -663,19 +850,31 @@ class TelegramChannelService {
           primarySender,
           primaryLocation,
           0,
-          chunkSize
+          chunkSize,
+          usePrecise
         );
         break;
       } catch (err) {
-        gate.throwIfCancelled();
+        if (err instanceof TelegramTransferCancelledError || gate.isCancelled) {
+          throw new TelegramTransferCancelledError();
+        }
+        lastProbeErr = err;
         if (err instanceof FileMigrateError) {
           activeDcId = err.newDc;
-          primarySender = await primaryClient.getSender(activeDcId);
+          primarySender = await this.getSafeDcSender(primaryClient, activeDcId, gate, true);
           continue;
         }
-        if (chunkSize > TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES && isTelegramChunkLimitError(err)) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (
+          chunkSize > TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES &&
+          (isTelegramChunkLimitError(err) || /timed out/i.test(errMsg))
+        ) {
           chunkSize = TELEGRAM_MTPROTO_FALLBACK_CHUNK_BYTES;
-          logger.info('telegram_chunk_size_fallback', { chunkSize });
+          logger.info('telegram_chunk_size_fallback', { chunkSize, reason: errMsg });
+          continue;
+        }
+        if (usePrecise && /LIMIT_INVALID|OFFSET_INVALID|PRECISE|timed out/i.test(errMsg)) {
+          usePrecise = false;
           continue;
         }
         const floodWait = parseTelegramFloodWaitSec(err);
@@ -683,12 +882,25 @@ class TelegramChannelService {
           await gate.sleepInterruptible(floodWait * 1000);
           continue;
         }
+        // Reset potentially stalled sender on DC error & retry once
+        this.clearStuckExportedSender(primaryClient, activeDcId);
+        if (attempt < 4) {
+          try {
+            primarySender = await this.getSafeDcSender(primaryClient, activeDcId, gate, false);
+          } catch {
+            // handled on next loop or throw
+          }
+          await gate.sleepInterruptible(400 * (attempt + 1));
+          continue;
+        }
         throw err;
       }
     }
 
     if (!firstChunkBytes) {
-      throw new Error('Could not fetch initial video chunk from Telegram.');
+      throw lastProbeErr instanceof Error
+        ? lastProbeErr
+        : new Error('Could not fetch initial video chunk from Telegram.');
     }
 
     const plan = computeTelegramChunkPlan(totalSizeBytes, {
@@ -711,137 +923,28 @@ class TelegramChannelService {
         return;
       }
 
-      // Step 2: Spin up independent bot auth-key sessions (each with its own Telegram bandwidth bucket)
-      // and sequentially open sockets per session so GramJS never races on shared `_initRequest.query`.
-      const sessions = await this.ensureWorkerSessions(plan.sessionCount);
-
       interface LaneSlot {
         client: TelegramClient;
         sender: MTProtoSender;
         location: Api.InputDocumentFileLocation;
       }
 
-      const resolveLocationForSession = async (
-        session: { client: TelegramClient; botToken: string }
-      ): Promise<Api.InputDocumentFileLocation | null> => {
-        if (session.botToken === config.telegramBotToken) {
-          return primaryLocation;
-        }
-        if (!config.telegramChannelId) return null;
-        try {
-          const entity = await session.client.getEntity(config.telegramChannelId);
-          const msgs = await session.client.getMessages(entity, { ids: [rawMessage.id] });
-          const msg = msgs.find((m): m is Api.Message => Boolean(m && m.className === 'Message'));
-          const mDoc = (msg?.media as Api.MessageMediaDocument | undefined)?.document as
-            | Api.Document
-            | undefined;
-          if (!mDoc || mDoc.className !== 'Document') return null;
-          return new Api.InputDocumentFileLocation({
-            id: mDoc.id,
-            accessHash: mDoc.accessHash,
-            fileReference: mDoc.fileReference,
-            thumbSize: '',
-          });
-        } catch (err) {
-          logger.warn('telegram_extra_bot_location_skipped', {
-            message: err instanceof Error ? err.message : String(err),
-          });
-          return null;
-        }
-      };
-
-      const buildSlotsForSession = async (
-        session: { client: TelegramClient; botToken: string },
-        sessionIdx: number
-      ): Promise<LaneSlot[]> => {
-        const slotLocation = await resolveLocationForSession(session);
-        if (!slotLocation) return [];
-
-        const slots: LaneSlot[] = [];
-        try {
-          // Warm & authorize this session's own auth key on activeDcId first
-          const baseSender =
-            sessionIdx === 0 ? primarySender : await session.client.getSender(activeDcId);
-          slots.push({ client: session.client, sender: baseSender, location: slotLocation });
-
-          // Open extra dedicated TCP sockets sequentially on this session (zero _initRequest race!)
-          const extraCount = Math.max(0, plan.socketsPerSession - 1);
-          for (let e = 0; e < extraCount; e++) {
-            const sender = session.client._createExportedSender(activeDcId);
-            const rawSender = sender as unknown as {
-              _onConnectionBreak?: unknown;
-              _autoReconnect?: boolean;
-            };
-            rawSender._onConnectionBreak = undefined;
-            rawSender._autoReconnect = false;
-            try {
-              await Promise.race([
-                session.client._connectSender(sender, activeDcId),
-                new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('Parallel sender connect timeout')), 10_000)
-                ),
-              ]);
-              dedicatedSenders.push(sender);
-              slots.push({ client: session.client, sender, location: slotLocation });
-            } catch (err) {
-              await sender.disconnect().catch(() => {});
-              logger.warn('telegram_parallel_sender_connect_skipped', {
-                sessionIdx,
-                dcId: activeDcId,
-                message: err instanceof Error ? err.message : String(err),
-              });
-            }
-          }
-        } catch (err) {
-          logger.warn('telegram_worker_dc_init_skipped', {
-            sessionIdx,
-            dcId: activeDcId,
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-        return slots;
-      };
-
-      const perSessionSlots = await Promise.all(
-        sessions.map((session, idx) => buildSlotsForSession(session, idx))
-      );
-      const lanePool: LaneSlot[] = [];
-      let activeSessionCount = 0;
-      for (const sessionSlots of perSessionSlots) {
-        if (sessionSlots.length > 0) {
-          activeSessionCount += 1;
-          lanePool.push(...sessionSlots);
-        }
-      }
-
-      if (lanePool.length === 0) {
-        activeSessionCount = 1;
-        lanePool.push({
+      // Start immediately on primarySender so progress & speed climb in < 1s without blocking on worker logins.
+      const lanePool: LaneSlot[] = [
+        {
           client: primaryClient,
           sender: primarySender,
           location: primaryLocation,
-        });
-      }
-
-      const activeLanes = Math.min(totalChunks - 1, lanePool.length * plan.workersPerSender);
+        },
+      ];
+      let activeSessionCount = 1;
+      const initialLanes = Math.min(totalChunks - 1, plan.workersPerSender);
       liveTelemetry = {
-        activeLanes: Math.max(1, activeLanes),
-        activeSessions: Math.max(1, activeSessionCount),
+        activeLanes: Math.max(1, initialLanes),
+        activeSessions: 1,
       };
-      onProgress(receivedBytes, 0, liveTelemetry);
+      onProgress(receivedBytes, computeRollingDownloadSpeed(speedSamples, Date.now(), 4_000), liveTelemetry);
 
-      logger.info('telegram_parallel_download_started', {
-        dcId: activeDcId,
-        sessions: liveTelemetry.activeSessions,
-        sockets: lanePool.length,
-        workers: liveTelemetry.activeLanes,
-        chunkKB: Math.round(chunkSize / 1024),
-        totalChunks,
-        sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
-      });
-
-      // Step 3: Pull remaining chunks 1..totalChunks-1 across all independent auth-key slots
-      // with pipelined lanes and coordinated FLOOD_WAIT backoff.
       let nextChunkIdx = 1;
       let fatalError: Error | null = null;
       let sharedFloodPauseUntilMs = 0;
@@ -875,7 +978,8 @@ class TelegramChannelService {
                 slot.sender,
                 slot.location,
                 offset,
-                chunkSize
+                chunkSize,
+                usePrecise
               );
               gate.throwIfCancelled();
               if (buf.length > 0) {
@@ -901,7 +1005,7 @@ class TelegramChannelService {
               if (err instanceof FileMigrateError) {
                 activeDcId = err.newDc;
                 const slot = lanePool[slotIndex % lanePool.length];
-                slot.sender = await slot.client.getSender(activeDcId);
+                slot.sender = await this.getSafeDcSender(slot.client, activeDcId, gate, false);
                 continue;
               }
               if (attempt < MAX_RETRIES - 1) {
@@ -921,12 +1025,143 @@ class TelegramChannelService {
       };
 
       const workerPromises: Array<Promise<void>> = [];
-      for (let s = 0; s < lanePool.length; s++) {
-        for (let p = 0; p < plan.workersPerSender; p++) {
-          workerPromises.push(runWorker(s));
-        }
+      for (let p = 0; p < plan.workersPerSender; p++) {
+        workerPromises.push(runWorker(0));
       }
+
+      // Dynamically warm extra sockets/sessions in parallel while chunk 1..N are already downloading!
+      const extraSlotsTask = (async () => {
+        try {
+          const sessions = await this.ensureWorkerSessions(plan.sessionCount, gate);
+          if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
+
+          const maxExtraPerSession = buildTelegramBotTokenList(
+            config.telegramBotToken,
+            config.telegramExtraBotTokens
+          ).length > 1
+            ? Math.max(0, Math.min(3, plan.socketsPerSession - 1))
+            : Math.max(0, Math.min(2, plan.socketsPerSession - 1));
+
+          const addSlotAndWorkers = (slot: LaneSlot, isNewSession: boolean) => {
+            if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
+            const slotIdx = lanePool.length;
+            lanePool.push(slot);
+            if (isNewSession) {
+              activeSessionCount += 1;
+            }
+            liveTelemetry = {
+              activeLanes: Math.min(totalChunks - 1, lanePool.length * plan.workersPerSender),
+              activeSessions: activeSessionCount,
+            };
+            for (let p = 0; p < plan.workersPerSender; p++) {
+              workerPromises.push(runWorker(slotIdx));
+            }
+          };
+
+          const resolveLocationForSession = async (
+            session: { client: TelegramClient; botToken: string }
+          ): Promise<Api.InputDocumentFileLocation | null> => {
+            if (session.botToken === config.telegramBotToken) {
+              return primaryLocation;
+            }
+            if (!config.telegramChannelId) return null;
+            try {
+              const msgs = await raceWithGateAndTimeout(
+                (async () => {
+                  const entity = await session.client.getEntity(config.telegramChannelId);
+                  return session.client.getMessages(entity, { ids: [rawMessage.id] });
+                })(),
+                { gate, timeoutMs: 8_000, label: 'Worker bot location lookup' }
+              );
+              const msg = msgs.find((m): m is Api.Message => Boolean(m && m.className === 'Message'));
+              const mDoc = (msg?.media as Api.MessageMediaDocument | undefined)?.document as
+                | Api.Document
+                | undefined;
+              if (!mDoc || mDoc.className !== 'Document') return null;
+              return new Api.InputDocumentFileLocation({
+                id: mDoc.id,
+                accessHash: mDoc.accessHash,
+                fileReference: mDoc.fileReference,
+                thumbSize: '',
+              });
+            } catch {
+              return null;
+            }
+          };
+
+          await Promise.all(
+            sessions.map(async (session, sessionIdx) => {
+              if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
+              const slotLocation = await resolveLocationForSession(session);
+              if (!slotLocation) return;
+
+              let addedSessionSlot = false;
+              if (sessionIdx > 0) {
+                try {
+                  const baseSender = await this.getSafeDcSender(
+                    session.client,
+                    activeDcId,
+                    gate,
+                    true
+                  );
+                  addSlotAndWorkers(
+                    { client: session.client, sender: baseSender, location: slotLocation },
+                    true
+                  );
+                  addedSessionSlot = true;
+                } catch (err) {
+                  if (err instanceof TelegramTransferCancelledError) return;
+                }
+              }
+
+              for (let e = 0; e < maxExtraPerSession; e++) {
+                if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) break;
+                const sender = session.client._createExportedSender(activeDcId);
+                const rawSender = sender as unknown as {
+                  _onConnectionBreak?: unknown;
+                  _autoReconnect?: boolean;
+                };
+                rawSender._onConnectionBreak = undefined;
+                rawSender._autoReconnect = false;
+                try {
+                  await raceWithGateAndTimeout(
+                    session.client._connectSender(sender, activeDcId),
+                    { gate, timeoutMs: 8_000, label: 'Parallel sender connect' }
+                  );
+                  if (gate.isCancelled || fatalError) {
+                    await sender.disconnect().catch(() => {});
+                    break;
+                  }
+                  dedicatedSenders.push(sender);
+                  addSlotAndWorkers(
+                    { client: session.client, sender, location: slotLocation },
+                    sessionIdx > 0 && !addedSessionSlot
+                  );
+                  addedSessionSlot = true;
+                } catch {
+                  await sender.disconnect().catch(() => {});
+                }
+              }
+            })
+          );
+        } catch {
+          // Primary lane continues uninterrupted even if extra worker expansion skips
+        }
+      })();
+
+      // Wait for extra slot discovery AND all active workers (including workers dynamically pushed by extraSlotsTask)
+      await extraSlotsTask;
       await Promise.all(workerPromises);
+
+      logger.info('telegram_parallel_download_complete', {
+        dcId: activeDcId,
+        sessions: liveTelemetry.activeSessions,
+        sockets: lanePool.length,
+        workers: liveTelemetry.activeLanes,
+        chunkKB: Math.round(chunkSize / 1024),
+        totalChunks,
+        sizeMB: Number((totalSizeBytes / 1048576).toFixed(1)),
+      });
 
       gate.throwIfCancelled();
       if (fatalError) {
@@ -986,6 +1221,36 @@ class TelegramChannelService {
     };
   }
 
+  getItemSnapshot(telegramItemId: string): TelegramChannelVideoItem | null {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry) return null;
+    const snapshot = { ...entry.item };
+    if (snapshot.status === 'downloading' && entry.speedSamples) {
+      snapshot.speedBytesPerSec = computeRollingDownloadSpeed(entry.speedSamples, Date.now(), 4_000);
+    } else if (snapshot.status === 'paused') {
+      snapshot.speedBytesPerSec = 0;
+    }
+    return snapshot;
+  }
+
+  async findReusableReadyMedia(telegramItemId: string): Promise<UploadedMediaRecord | null> {
+    const entry = this.entries.get(telegramItemId);
+    if (!entry || entry.item.status !== 'ready' || !entry.item.uploadedMediaId) {
+      return null;
+    }
+    const record = await getUploadedMediaById(entry.item.uploadedMediaId);
+    const filePath = record ? resolveConfinedMediaPath(record.id, record.extension) : null;
+    if (!record || !filePath || !fs.existsSync(filePath)) {
+      entry.item.status = 'available';
+      entry.item.uploadedMediaId = undefined;
+      entry.item.progressPercent = 0;
+      entry.item.downloadedBytes = 0;
+      entry.item.speedBytesPerSec = 0;
+      return null;
+    }
+    return record;
+  }
+
   getActiveTransferMeta(telegramItemId: string): {
     status: TelegramChannelVideoItem['status'];
     startedByUserId?: number;
@@ -1037,6 +1302,7 @@ class TelegramChannelService {
       return { ok: false, error: 'No active Telegram transfer found to cancel.' };
     }
     entry.gate.cancel('Telegram download cancelled.');
+    entry.importPromise = undefined;
     entry.item.status = 'available';
     entry.item.progressPercent = 0;
     entry.item.speedBytesPerSec = 0;
@@ -1052,12 +1318,17 @@ class TelegramChannelService {
    * local server storage, automatically fast-remuxing MKV / HEVC / DDP 5.1
    * into browser-playable faststart MP4 so every friend watches buffer-free.
    */
-  async importVideoToRoom(params: {
+  async startImportToRoom(params: {
     telegramItemId: string;
     roomCode: string;
     uploadedByUserId: number;
     uploadedByUsername: string;
-  }): Promise<UploadedMediaRecord> {
+  }): Promise<{
+    alreadyCompleted?: UploadedMediaRecord;
+    alreadyRunning: boolean;
+    item: TelegramChannelVideoItem;
+    promise: Promise<UploadedMediaRecord>;
+  }> {
     await this.ensureCatalogLoadedFromDb();
     const ok = await this.ensureConnected();
     if (!ok || !this.client) {
@@ -1069,8 +1340,22 @@ class TelegramChannelService {
       throw new Error('Forwarded Telegram video not found. Refresh the channel list and try again.');
     }
 
-    if (entry.importPromise) {
-      return entry.importPromise;
+    if (entry.importPromise && entry.gate && !entry.gate.isCancelled) {
+      return {
+        alreadyRunning: true,
+        item: this.getItemSnapshot(params.telegramItemId)!,
+        promise: entry.importPromise,
+      };
+    }
+
+    const reusable = await this.findReusableReadyMedia(params.telegramItemId);
+    if (reusable) {
+      return {
+        alreadyCompleted: reusable,
+        alreadyRunning: false,
+        item: this.getItemSnapshot(params.telegramItemId)!,
+        promise: Promise.resolve(reusable),
+      };
     }
 
     const gate = createTelegramTransferGate();
@@ -1079,6 +1364,15 @@ class TelegramChannelService {
     entry.speedSamples = speedSamples;
     entry.startedByUserId = params.uploadedByUserId;
     entry.targetRoomCode = params.roomCode;
+
+    // Activate 'downloading' state synchronously before starting background pipeline
+    entry.item.status = 'downloading';
+    entry.item.progressPercent = 1;
+    entry.item.speedBytesPerSec = 0;
+    entry.item.downloadedBytes = 0;
+    entry.item.activeLanes = undefined;
+    entry.item.activeSessions = undefined;
+    entry.item.error = undefined;
 
     entry.importPromise = (async () => {
       const { item } = entry;
@@ -1094,46 +1388,68 @@ class TelegramChannelService {
         throw new Error('Could not allocate storage path for Telegram video.');
       }
 
-      item.status = 'downloading';
-      item.progressPercent = 1;
-      item.speedBytesPerSec = 0;
-      item.downloadedBytes = 0;
-      item.activeLanes = undefined;
-      item.activeSessions = undefined;
-      item.error = undefined;
-
       try {
         const protectedIds = roomManager.getActiveMediaIds();
         protectedIds.add(mediaId);
         await enforceUploadStorageQuota(protectedIds);
+        gate.throwIfCancelled();
 
         // Fetch a fresh Api.Message (valid fileReference) if loaded from DB after restart/spin-down
-        let activeMessage = entry.rawMessage || (await this.resolveFreshMessage(entry));
+        let activeMessage = entry.rawMessage || (await this.resolveFreshMessage(entry, gate));
 
-        const runParallelDownload = async (msg: Api.Message) => {
-          await this.downloadDocumentParallel(
-            msg,
-            rawPath,
-            item.sizeBytes,
-            gate,
-            speedSamples,
-            (received, speedBytesPerSec, telemetry) => {
-              if (gate.isCancelled) return;
-              item.downloadedBytes = received;
-              item.speedBytesPerSec = gate.isPaused ? 0 : speedBytesPerSec;
-              if (telemetry) {
-                item.activeLanes = telemetry.activeLanes;
-                item.activeSessions = telemetry.activeSessions;
-              }
-              if (item.sizeBytes > 0) {
-                item.progressPercent = Math.min(99, Math.round((received / item.sizeBytes) * 100));
-              }
+        const handleProgress = (
+          received: number,
+          speedBytesPerSec: number,
+          telemetry?: { activeLanes: number; activeSessions: number }
+        ) => {
+          if (gate.isCancelled) return;
+          item.downloadedBytes = received;
+          item.speedBytesPerSec = gate.isPaused ? 0 : speedBytesPerSec;
+          if (telemetry) {
+            item.activeLanes = telemetry.activeLanes;
+            item.activeSessions = telemetry.activeSessions;
+          }
+          if (item.sizeBytes > 0) {
+            item.progressPercent = Math.max(1, Math.min(99, Math.round((received / item.sizeBytes) * 100)));
+          }
+        };
+
+        const runParallelOrFallbackDownload = async (msg: Api.Message) => {
+          try {
+            await this.downloadDocumentParallel(
+              msg,
+              rawPath,
+              item.sizeBytes,
+              gate,
+              speedSamples,
+              handleProgress
+            );
+          } catch (parallelErr) {
+            if (parallelErr instanceof TelegramTransferCancelledError || gate.isCancelled) {
+              throw new TelegramTransferCancelledError();
             }
-          );
+            const pMsg = parallelErr instanceof Error ? parallelErr.message : String(parallelErr);
+            if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/i.test(pMsg)) {
+              throw parallelErr;
+            }
+            logger.warn('telegram_parallel_fallback_to_native', {
+              itemId: item.id,
+              reason: pMsg,
+            });
+            await fs.promises.unlink(rawPath).catch(() => {});
+            await this.downloadWithGramJsFallback(
+              msg,
+              rawPath,
+              item.sizeBytes,
+              gate,
+              speedSamples,
+              handleProgress
+            );
+          }
         };
 
         try {
-          await runParallelDownload(activeMessage);
+          await runParallelOrFallbackDownload(activeMessage);
         } catch (dlErr) {
           if (dlErr instanceof TelegramTransferCancelledError || gate.isCancelled) {
             await fs.promises.unlink(rawPath).catch(() => {});
@@ -1143,8 +1459,8 @@ class TelegramChannelService {
           // Automatically refresh expired Telegram fileReference and retry once seamlessly
           if (/FILE_REFERENCE_EXPIRED|FILE_REFERENCE_INVALID/i.test(msgText)) {
             await fs.promises.unlink(rawPath).catch(() => {});
-            activeMessage = await this.resolveFreshMessage(entry);
-            await runParallelDownload(activeMessage);
+            activeMessage = await this.resolveFreshMessage(entry, gate);
+            await runParallelOrFallbackDownload(activeMessage);
           } else {
             await fs.promises.unlink(rawPath).catch(() => {});
             throw dlErr;
@@ -1217,29 +1533,49 @@ class TelegramChannelService {
         await fs.promises.unlink(finalMp4Path).catch(() => {});
         await fs.promises.unlink(finalNativePath).catch(() => {});
         if (err instanceof TelegramTransferCancelledError || gate.isCancelled) {
-          item.status = 'available';
-          item.progressPercent = 0;
-          item.speedBytesPerSec = 0;
-          item.downloadedBytes = 0;
-          item.activeLanes = undefined;
-          item.activeSessions = undefined;
-          item.error = undefined;
+          if (entry.gate === gate) {
+            item.status = 'available';
+            item.progressPercent = 0;
+            item.speedBytesPerSec = 0;
+            item.downloadedBytes = 0;
+            item.activeLanes = undefined;
+            item.activeSessions = undefined;
+            item.error = undefined;
+          }
           throw new TelegramTransferCancelledError();
         }
-        item.status = 'error';
-        item.speedBytesPerSec = 0;
-        item.error = err instanceof Error ? err.message : 'Failed to prepare Telegram video.';
+        if (entry.gate === gate) {
+          item.status = 'error';
+          item.speedBytesPerSec = 0;
+          item.error = err instanceof Error ? err.message : 'Failed to prepare Telegram video.';
+        }
         throw err;
       } finally {
-        entry.importPromise = undefined;
-        entry.gate = undefined;
-        entry.speedSamples = undefined;
-        entry.startedByUserId = undefined;
-        entry.targetRoomCode = undefined;
+        if (entry.gate === gate) {
+          entry.importPromise = undefined;
+          entry.gate = undefined;
+          entry.speedSamples = undefined;
+          entry.startedByUserId = undefined;
+          entry.targetRoomCode = undefined;
+        }
       }
     })();
 
-    return entry.importPromise;
+    return {
+      alreadyRunning: false,
+      item: this.getItemSnapshot(params.telegramItemId)!,
+      promise: entry.importPromise,
+    };
+  }
+
+  async importVideoToRoom(params: {
+    telegramItemId: string;
+    roomCode: string;
+    uploadedByUserId: number;
+    uploadedByUsername: string;
+  }): Promise<UploadedMediaRecord> {
+    const started = await this.startImportToRoom(params);
+    return started.promise;
   }
 }
 

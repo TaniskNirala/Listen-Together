@@ -137,6 +137,12 @@ export function AddMusicModal({
   const [importingTelegramId, setImportingTelegramId] = useState<string | null>(null);
   const [controllingTelegramId, setControllingTelegramId] = useState<string | null>(null);
   const cancelledTelegramIdsRef = useRef<Set<string>>(new Set());
+  const pendingTelegramImportRef = useRef<{
+    itemId: string;
+    title: string;
+    playNow: boolean;
+    roomLabel: string;
+  } | null>(null);
 
   useEffect(() => {
     return () => {
@@ -242,9 +248,48 @@ export function AddMusicModal({
     return () => window.clearInterval(timer);
   }, [tab, hasActiveTelegramJob]);
 
+  const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;
+  const targetRoomLabel = targetRoom?.name || (targetRoomCode === roomCode ? roomName || roomCode : targetRoomCode);
+  const isTargetingOtherRoom = !isCurrentRoom || targetRoomCode !== roomCode;
+
+  useEffect(() => {
+    const pending = pendingTelegramImportRef.current;
+    if (!pending || !telegramStatus) return;
+    const currentItem = telegramStatus.videos.find((v) => v.id === pending.itemId);
+    if (!currentItem) return;
+
+    if (currentItem.status === 'ready') {
+      pendingTelegramImportRef.current = null;
+      const destSuffix = isTargetingOtherRoom ? ` in ${pending.roomLabel}` : '';
+      onNotify(
+        pending.playNow
+          ? `Loaded "${pending.title}" from Telegram — playing buffer-free for everyone!`
+          : `Queued "${pending.title}" from Telegram${destSuffix}.`,
+        'success'
+      );
+      if (pending.playNow) {
+        onClose();
+      }
+    } else if (currentItem.status === 'error') {
+      pendingTelegramImportRef.current = null;
+      setError(
+        currentItem.error ||
+          `Could not load "${pending.title}" from Telegram channel. Please try again.`
+      );
+    } else if (currentItem.status === 'available' && importingTelegramId !== pending.itemId) {
+      pendingTelegramImportRef.current = null;
+    }
+  }, [telegramStatus, importingTelegramId, isTargetingOtherRoom, onClose, onNotify]);
+
   const handleImportTelegramVideo = async (item: TelegramVideoItem, playNow: boolean) => {
     const effectivePlayNow = playNow && !isTargetingOtherRoom;
     cancelledTelegramIdsRef.current.delete(item.id);
+    pendingTelegramImportRef.current = {
+      itemId: item.id,
+      title: item.title,
+      playNow: effectivePlayNow,
+      roomLabel: targetRoomLabel,
+    };
     setImportingTelegramId(item.id);
     setError(null);
     // Optimistically show downloading state immediately so speed/Pause/Cancel render right away
@@ -263,7 +308,9 @@ export function AddMusicModal({
     try {
       const data = await apiFetch<{
         ok?: boolean;
+        started?: boolean;
         cancelled?: boolean;
+        item?: TelegramVideoItem;
         roomName?: string;
         media?: UploadedMediaRecord;
       }>(
@@ -276,8 +323,25 @@ export function AddMusicModal({
         }
       );
       if (data.cancelled || cancelledTelegramIdsRef.current.has(item.id)) {
+        pendingTelegramImportRef.current = null;
         return;
       }
+      if (data.started) {
+        if (data.item) {
+          const startedItem = data.item;
+          setTelegramStatus((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  videos: prev.videos.map((v) => (v.id === item.id ? startedItem : v)),
+                }
+              : prev
+          );
+        }
+        return;
+      }
+
+      pendingTelegramImportRef.current = null;
       const destSuffix = isTargetingOtherRoom ? ` in ${data.roomName || targetRoomLabel}` : '';
       onNotify(
         effectivePlayNow
@@ -291,6 +355,9 @@ export function AddMusicModal({
         void fetchTelegramStatus(false);
       }
     } catch (err) {
+      if (pendingTelegramImportRef.current?.itemId === item.id) {
+        pendingTelegramImportRef.current = null;
+      }
       if (cancelledTelegramIdsRef.current.has(item.id)) {
         return;
       }
@@ -314,6 +381,9 @@ export function AddMusicModal({
     try {
       if (action === 'cancel') {
         cancelledTelegramIdsRef.current.add(item.id);
+        if (pendingTelegramImportRef.current?.itemId === item.id) {
+          pendingTelegramImportRef.current = null;
+        }
       }
       const data = await apiFetch<{ ok: boolean; item?: TelegramVideoItem }>(
         `/api/media/telegram/${encodeURIComponent(item.id)}/${action}`,
@@ -334,6 +404,7 @@ export function AddMusicModal({
               progressPercent: 0,
               speedBytesPerSec: 0,
               downloadedBytes: 0,
+              error: undefined,
             };
           }),
         };
@@ -344,6 +415,11 @@ export function AddMusicModal({
       }
     } catch (err) {
       if (action === 'cancel') {
+        setImportingTelegramId((prev) => (prev === item.id ? null : prev));
+        void fetchTelegramStatus(false, true);
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+          return;
+        }
         cancelledTelegramIdsRef.current.delete(item.id);
       }
       setError(
@@ -354,9 +430,7 @@ export function AddMusicModal({
     }
   };
 
-  const targetRoom = availableRooms.find((r) => r.code === targetRoomCode) || null;
-  const targetRoomLabel = targetRoom?.name || (targetRoomCode === roomCode ? roomName || roomCode : targetRoomCode);
-  const isTargetingOtherRoom = !isCurrentRoom || targetRoomCode !== roomCode;
+  // Room destination helpers defined above for Telegram callbacks
 
   const handleChooseFile = async (file: File | null) => {
     setError(null);
@@ -1582,6 +1656,7 @@ export function AddMusicModal({
                     const isDownloading = item.status === 'downloading';
                     const isPaused = item.status === 'paused';
                     const isConverting = item.status === 'converting';
+                    const isStarting = importingTelegramId === item.id && !isPaused && !isConverting;
                     const isActiveTransfer =
                       isDownloading ||
                       isPaused ||
@@ -1633,11 +1708,11 @@ export function AddMusicModal({
                                     <Play className="h-3 w-3 fill-current" aria-hidden="true" />
                                     Resume
                                   </button>
-                                ) : isDownloading ? (
+                                ) : isDownloading || isStarting ? (
                                   <button
                                     type="button"
                                     data-testid="telegram-pause-btn"
-                                    disabled={isControlling}
+                                    disabled={isControlling || (!isDownloading && isStarting)}
                                     onClick={() => void handleTelegramTransferAction(item, 'pause')}
                                     className="inline-flex h-8 items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-500/15 px-2.5 text-xs font-semibold text-amber-700 hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-200"
                                   >
@@ -1682,6 +1757,15 @@ export function AddMusicModal({
                             )}
                           </div>
                         </div>
+
+                        {item.status === 'error' && item.error && !isActiveTransfer && (
+                          <p
+                            data-testid="telegram-item-error"
+                            className="text-xs text-rose-600 dark:text-rose-400 sm:pl-11"
+                          >
+                            {item.error}
+                          </p>
+                        )}
 
                         {isActiveTransfer && (
                           <div className="space-y-1.5 sm:pl-11" data-testid="telegram-transfer-progress">

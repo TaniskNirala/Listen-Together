@@ -3,23 +3,71 @@ import {
   type SpecialReactionId,
 } from '../shared/validation';
 
+export interface ReactionBurstVisuals {
+  heroAnimClass: string;
+  ringClass: string;
+  leftParticle: string;
+  rightParticle: string;
+  isTearDrop?: boolean;
+}
+
 export function getReactionAnimationClass(emoji: string): string {
+  return getReactionBurstVisuals(emoji).heroAnimClass;
+}
+
+export function getReactionBurstVisuals(emoji: string): ReactionBurstVisuals {
   const variant = getReactionAnimationVariant(emoji);
   switch (variant) {
     case 'laugh':
-      return 'animate-emoji-laugh';
+      return {
+        heroAnimClass: 'animate-burst-laugh',
+        ringClass: 'border-amber-400/70 bg-amber-400/15',
+        leftParticle: '✨',
+        rightParticle: '😆',
+      };
     case 'fire':
-      return 'animate-emoji-fire';
+      return {
+        heroAnimClass: 'animate-burst-fire',
+        ringClass: 'border-orange-400/75 bg-orange-500/20',
+        leftParticle: '✨',
+        rightParticle: '🔥',
+      };
     case 'love':
-      return 'animate-emoji-heartbeat';
+      return {
+        heroAnimClass: 'animate-burst-love',
+        ringClass: 'border-rose-400/75 bg-rose-500/20',
+        leftParticle: '💕',
+        rightParticle: '✨',
+      };
     case 'sob':
-      return 'animate-emoji-tremble';
+      return {
+        heroAnimClass: 'animate-burst-sob',
+        ringClass: 'border-sky-400/65 bg-sky-400/15',
+        leftParticle: '💧',
+        rightParticle: '💧',
+        isTearDrop: true,
+      };
     case 'party':
-      return 'animate-emoji-party';
+      return {
+        heroAnimClass: 'animate-burst-party',
+        ringClass: 'border-emerald-400/70 bg-emerald-400/15',
+        leftParticle: '🎉',
+        rightParticle: '✨',
+      };
     case 'shock':
-      return 'animate-emoji-shock';
+      return {
+        heroAnimClass: 'animate-burst-shock',
+        ringClass: 'border-fuchsia-400/75 bg-fuchsia-500/20',
+        leftParticle: '⚡',
+        rightParticle: '💥',
+      };
     default:
-      return '';
+      return {
+        heroAnimClass: 'animate-burst-pop',
+        ringClass: 'border-white/50 bg-white/10',
+        leftParticle: '✨',
+        rightParticle: '✨',
+      };
   }
 }
 

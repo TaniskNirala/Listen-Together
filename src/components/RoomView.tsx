@@ -66,7 +66,7 @@ import { ListenersPanel } from './ListenersPanel';
 import { PlaybackControlsPopover } from './PlaybackControlsPopover';
 import { QueuePanel } from './QueuePanel';
 import { ReactionPicker } from './ReactionPicker';
-import { getReactionAnimationClass, getSpecialReactionTheme } from './reactionStyles';
+import { getReactionBurstVisuals, getSpecialReactionTheme } from './reactionStyles';
 import { SendToRoomModal } from './SendToRoomModal';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 
@@ -681,7 +681,13 @@ export function RoomView({
                         DESKTOP_REACTION_LANES.length
                     ];
                   const special = getSpecialReaction(r.emoji);
-                  const emojiAnimClass = getReactionAnimationClass(r.emoji);
+                  const visuals = getReactionBurstVisuals(r.emoji);
+                  const leftParticleClass = visuals.isTearDrop
+                    ? 'animate-burst-tear-left'
+                    : 'animate-burst-particle-left';
+                  const rightParticleClass = visuals.isTearDrop
+                    ? 'animate-burst-tear-right'
+                    : 'animate-burst-particle-right';
                   if (special) {
                     const theme = getSpecialReactionTheme(special.id);
                     return (
@@ -690,13 +696,29 @@ export function RoomView({
                         data-testid={`reaction-burst-special-${special.id}`}
                         className={`animate-reaction-float-special absolute bottom-4 flex min-w-[126px] flex-col items-center rounded-2xl border px-3.5 py-2.5 text-center text-white backdrop-blur-md ${theme.burstCardClass} ${laneClass}`}
                       >
+                        <span
+                          aria-hidden="true"
+                          className={`animate-burst-ring pointer-events-none absolute -inset-1 rounded-2xl border-2 ${visuals.ringClass}`}
+                        />
+                        <span
+                          aria-hidden="true"
+                          className={`font-emoji pointer-events-none absolute left-2 top-1 text-sm leading-none ${leftParticleClass}`}
+                        >
+                          {special.accentEmoji}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`font-emoji pointer-events-none absolute right-2 top-1 text-sm leading-none ${rightParticleClass}`}
+                        >
+                          {visuals.rightParticle}
+                        </span>
                         {r.comboCount && r.comboCount >= 2 && (
                           <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                             ×{r.comboCount}
                           </span>
                         )}
-                        <div className="font-emoji flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
-                          <span className={emojiAnimClass || 'animate-pulse'}>{special.emoji}</span>
+                        <div className="font-emoji relative flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
+                          <span className={visuals.heroAnimClass}>{special.emoji}</span>
                           <span className="text-xl">{special.accentEmoji}</span>
                         </div>
                         <span className="mt-1 font-display text-xs font-bold tracking-wide text-white drop-shadow-sm">
@@ -714,12 +736,28 @@ export function RoomView({
                       data-testid="reaction-burst"
                       className={`animate-reaction-float absolute bottom-4 flex flex-col items-center rounded-2xl border border-white/15 bg-slate-950/85 px-3 py-2 text-center shadow-xl backdrop-blur-md ${laneClass}`}
                     >
+                      <span
+                        aria-hidden="true"
+                        className={`animate-burst-ring pointer-events-none absolute inset-0 rounded-2xl border-2 ${visuals.ringClass}`}
+                      />
+                      <span
+                        aria-hidden="true"
+                        className={`font-emoji pointer-events-none absolute left-1 top-1 text-xs leading-none ${leftParticleClass}`}
+                      >
+                        {visuals.leftParticle}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className={`font-emoji pointer-events-none absolute right-1 top-1 text-xs leading-none ${rightParticleClass}`}
+                      >
+                        {visuals.rightParticle}
+                      </span>
                       {r.comboCount && r.comboCount >= 2 && (
                         <span className="absolute -right-2 -top-2 rounded-full bg-orange-600 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm tabular-nums">
                           ×{r.comboCount}
                         </span>
                       )}
-                      <span className={`font-emoji text-3xl leading-none drop-shadow-sm ${emojiAnimClass}`}>
+                      <span className={`font-emoji relative text-3xl leading-none drop-shadow-sm ${visuals.heroAnimClass}`}>
                         {r.emoji}
                       </span>
                       <span className="mt-1 max-w-[96px] truncate text-[10px] font-medium text-slate-100">
@@ -1312,7 +1350,13 @@ export function RoomView({
                 MOBILE_REACTION_LANES.length
             ];
           const special = getSpecialReaction(r.emoji);
-          const emojiAnimClass = getReactionAnimationClass(r.emoji);
+          const visuals = getReactionBurstVisuals(r.emoji);
+          const leftParticleClass = visuals.isTearDrop
+            ? 'animate-burst-tear-left'
+            : 'animate-burst-particle-left';
+          const rightParticleClass = visuals.isTearDrop
+            ? 'animate-burst-tear-right'
+            : 'animate-burst-particle-right';
           if (special) {
             const theme = getSpecialReactionTheme(special.id);
             return (
@@ -1321,13 +1365,29 @@ export function RoomView({
                 data-testid={`reaction-burst-mobile-special-${special.id}`}
                 className={`animate-reaction-float-special absolute bottom-0 flex min-w-[108px] flex-col items-center rounded-2xl border px-3 py-2 text-center text-white backdrop-blur-md ${theme.burstMobileCardClass} ${laneClass}`}
               >
+                <span
+                  aria-hidden="true"
+                  className={`animate-burst-ring pointer-events-none absolute -inset-1 rounded-2xl border-2 ${visuals.ringClass}`}
+                />
+                <span
+                  aria-hidden="true"
+                  className={`font-emoji pointer-events-none absolute left-1.5 top-1 text-xs leading-none ${leftParticleClass}`}
+                >
+                  {special.accentEmoji}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`font-emoji pointer-events-none absolute right-1.5 top-1 text-xs leading-none ${rightParticleClass}`}
+                >
+                  {visuals.rightParticle}
+                </span>
                 {r.comboCount && r.comboCount >= 2 && (
                   <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                     ×{r.comboCount}
                   </span>
                 )}
-                <div className="font-emoji flex items-center gap-1 text-xl leading-none">
-                  <span className={emojiAnimClass || 'animate-pulse'}>{special.emoji}</span>
+                <div className="font-emoji relative flex items-center gap-1 text-xl leading-none">
+                  <span className={visuals.heroAnimClass}>{special.emoji}</span>
                   <span className="text-base">{special.accentEmoji}</span>
                 </div>
                 <span className="mt-1 font-display text-[11px] font-bold tracking-wide text-white">
@@ -1345,12 +1405,30 @@ export function RoomView({
               data-testid="reaction-burst-mobile"
               className={`animate-reaction-float absolute bottom-0 flex flex-col items-center rounded-2xl border border-white/15 bg-slate-950/85 px-2.5 py-1.5 text-center shadow-xl backdrop-blur-md ${laneClass}`}
             >
+              <span
+                aria-hidden="true"
+                className={`animate-burst-ring pointer-events-none absolute inset-0 rounded-2xl border-2 ${visuals.ringClass}`}
+              />
+              <span
+                aria-hidden="true"
+                className={`font-emoji pointer-events-none absolute left-1 top-1 text-[11px] leading-none ${leftParticleClass}`}
+              >
+                {visuals.leftParticle}
+              </span>
+              <span
+                aria-hidden="true"
+                className={`font-emoji pointer-events-none absolute right-1 top-1 text-[11px] leading-none ${rightParticleClass}`}
+              >
+                {visuals.rightParticle}
+              </span>
               {r.comboCount && r.comboCount >= 2 && (
                 <span className="absolute -right-2 -top-2 rounded-full bg-orange-600 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm tabular-nums">
                   ×{r.comboCount}
                 </span>
               )}
-              <span className={`font-emoji text-2xl leading-none ${emojiAnimClass}`}>{r.emoji}</span>
+              <span className={`font-emoji relative text-2xl leading-none ${visuals.heroAnimClass}`}>
+                {r.emoji}
+              </span>
               <span className="mt-1 max-w-[84px] truncate text-[10px] font-medium text-slate-100">
                 {r.username}
               </span>

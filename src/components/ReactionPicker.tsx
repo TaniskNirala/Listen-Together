@@ -9,7 +9,7 @@ import {
   normalizeReactionEmoji,
   type SpecialReactionDefinition,
 } from '../shared/validation';
-import { getReactionAnimationClass, getSpecialReactionTheme } from './reactionStyles';
+import { getSpecialReactionTheme } from './reactionStyles';
 
 const RECENT_REACTIONS_STORAGE_KEY = 'pulseroom-recent-reactions';
 const MAX_RECENT_REACTIONS = 6;
@@ -30,7 +30,6 @@ function SpecialReactionCard({
   onSelect: () => void;
 }) {
   const theme = getSpecialReactionTheme(special.id);
-  const animClass = getReactionAnimationClass(special.token);
 
   return (
     <button
@@ -43,7 +42,7 @@ function SpecialReactionCard({
       }`}
     >
       <span className="font-emoji relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/75 text-base shadow-sm dark:bg-slate-950/60">
-        <span className={animClass}>{special.emoji}</span>
+        <span>{special.emoji}</span>
         <span className="absolute -right-1 -top-1 text-[10px] leading-none">
           {special.accentEmoji}
         </span>
@@ -152,11 +151,11 @@ export function ReactionPicker({
           type="button"
           onClick={() => triggerReaction(emoji)}
           aria-label={`React with ${emoji}`}
-          className={`${compact && idx >= 4 ? 'hidden sm:flex' : 'flex'} ${buttonSize} font-emoji items-center justify-center rounded-lg transition-transform hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
+          className={`${compact && idx >= 4 ? 'hidden sm:flex' : 'flex'} ${buttonSize} font-emoji items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
             lastPopped === emoji ? 'scale-125 bg-orange-500/15' : ''
           }`}
         >
-          <span className={getReactionAnimationClass(emoji)}>{emoji}</span>
+          <span>{emoji}</span>
         </button>
       ))}
 
@@ -283,7 +282,6 @@ export function ReactionPicker({
                 <div className="grid grid-cols-6 gap-1">
                   {recentEmojis.map((emoji) => {
                     const special = getSpecialReaction(emoji);
-                    const animClass = getReactionAnimationClass(emoji);
                     if (special) {
                       const theme = getSpecialReactionTheme(special.id);
                       return (
@@ -297,7 +295,7 @@ export function ReactionPicker({
                             lastPopped === emoji ? 'scale-110 ring-1 ring-rose-400' : ''
                           }`}
                         >
-                          <span className={`font-emoji text-sm leading-none ${animClass}`}>
+                          <span className="font-emoji text-sm leading-none">
                             {special.emoji}
                           </span>
                           <span className="mt-0.5 max-w-[36px] truncate text-[8px] font-bold leading-none">
@@ -316,7 +314,7 @@ export function ReactionPicker({
                           lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
                         }`}
                       >
-                        <span className={animClass}>{emoji}</span>
+                        <span>{emoji}</span>
                       </button>
                     );
                   })}
@@ -340,7 +338,7 @@ export function ReactionPicker({
                         lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
                       }`}
                     >
-                      <span className={getReactionAnimationClass(emoji)}>{emoji}</span>
+                      <span>{emoji}</span>
                     </button>
                   ))}
                 </div>

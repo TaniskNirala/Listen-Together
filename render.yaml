@@ -1,0 +1,38 @@
+# Exported from Render on 2026-12-13T13:03:12Z
+version: "1"
+projects:
+- name: Listen Together
+  environments:
+  - name: Production
+    services:
+    - type: web
+      name: Listen-Together
+      runtime: node
+      repo: https://github.com/TaniskNirala/Listen-Together
+      plan: free
+      envVars:
+      - key: TELEGRAM_EXTRA_BOT_TOKENS
+        sync: false
+      - key: TELEGRAM_CHANNEL_ID
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: NODE_ENV
+        sync: false
+      region: singapore
+      buildCommand: npm install && npm run build
+      startCommand: npm start
+      healthCheckPath: /health
+      autoDeployTrigger: commit

@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { requireAuth, type AuthedRequest } from '../auth';
 import { config } from '../config';
 import { logger } from '../logger';
-import { canAddTracksToRoom, canManageRoom } from '../permissions';
+import { canAddTracksToRoom, canInviteToRoom, canManageRoom, canRenameRoom } from '../permissions';
+import { validateRoomName } from '../../shared/validation';
 import { resolveBatchTrackLines, resolveMusicInput } from '../providers';
 import { sanitizeThumbnailUrl } from '../providers/youtubeSearchParsers';
 import type { ResolvedTrackMetadata } from '../providers/types';
@@ -12,8 +13,11 @@ import { roomManager } from '../roomManager';
 import {
   broadcastOnlineDirectory,
   broadcastRoomPlayback,
+  broadcastRoomRenamed,
+  broadcastRoomsUpdated,
   broadcastRoomToast,
   emitImportProgressToUser,
+  emitRoomInviteRevokedToUser,
   emitRoomInviteToUser,
   ensureAutoplayQueueFilled,
 } from '../socket';
@@ -77,7 +81,6 @@ router.post('/', async (req: AuthedRequest, res) => {
 
     const room = await roomManager.createRoom({
       name: parsed.data.name,
-      password: parsed.data.password,
       controlMode: parsed.data.controlMode,
       host: req.user!,
     });
@@ -85,15 +88,16 @@ router.post('/', async (req: AuthedRequest, res) => {
     logger.info('room_created', {
       roomCode: room.code,
       host: req.user!.username,
-      hasPassword: room.hasPassword,
     });
+
+    broadcastRoomsUpdated();
 
     res.status(201).json({
       room: {
         id: room.id,
         code: room.code,
         name: room.name,
-        hasPassword: room.hasPassword,
+        hasPassword: false,
         controlMode: room.controlMode,
       },
     });
@@ -104,6 +108,53 @@ router.post('/', async (req: AuthedRequest, res) => {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Failed to create room.',
     });
+  }
+});
+
+router.patch('/:code', async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    if (
+      !canRenameRoom({
+        actorUserId: req.user!.id,
+        actorGlobalRole: req.user!.role,
+        roomHostUserId: room.hostUserId,
+      })
+    ) {
+      res.status(403).json({ error: 'Only the room creator or an administrator can rename this room.' });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name : '';
+    const validation = validateRoomName(rawName);
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const updatedName = await roomManager.renameRoom(room, validation.name);
+    broadcastRoomRenamed(room);
+    broadcastOnlineDirectory();
+    broadcastRoomToast(room.code, `Room renamed to "${updatedName}".`, 'info');
+
+    res.json({
+      ok: true,
+      room: {
+        code: room.code,
+        name: updatedName,
+      },
+    });
+  } catch (err) {
+    logger.error('rename_room_error', {
+      roomCode: req.params.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Failed to rename room.' });
   }
 });
 
@@ -125,6 +176,7 @@ router.delete('/:code', async (req: AuthedRequest, res) => {
     await roomManager.deleteRoom(room.code);
     broadcastRoomToast(room.code, 'Room was closed by the host.', 'info');
     broadcastOnlineDirectory();
+    broadcastRoomsUpdated();
     res.json({ ok: true });
   } catch (err) {
     logger.error('delete_room_error', {
@@ -150,11 +202,12 @@ router.post('/:code/tracks', async (req: AuthedRequest, res) => {
       actorUserId: req.user!.id,
       actorGlobalRole: req.user!.role,
       roomHostUserId: room.hostUserId,
-      roomHasPassword: room.hasPassword,
+      roomHasPassword: false,
       roomControlMode: room.controlMode,
       memberRole: member?.role ?? null,
       memberKicked: Boolean(member?.kicked),
       isCurrentMember,
+      hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
     });
 
     if (!queuePerm.allowed) {
@@ -306,11 +359,12 @@ router.post('/:code/batch-tracks', async (req: AuthedRequest, res) => {
       actorUserId: req.user!.id,
       actorGlobalRole: req.user!.role,
       roomHostUserId: room.hostUserId,
-      roomHasPassword: room.hasPassword,
+      roomHasPassword: false,
       roomControlMode: room.controlMode,
       memberRole: member?.role ?? null,
       memberKicked: Boolean(member?.kicked),
       isCurrentMember,
+      hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
     });
     if (!queuePerm.allowed) {
       res.status(403).json({
@@ -397,9 +451,14 @@ router.get('/:code/invitable-users', async (req: AuthedRequest, res) => {
       return;
     }
 
-    const member = room.members.get(req.user!.id);
-    if (!member || member.kicked) {
-      res.status(403).json({ error: 'Join the room before inviting others.' });
+    if (
+      !canInviteToRoom({
+        actorUserId: req.user!.id,
+        actorGlobalRole: req.user!.role,
+        roomHostUserId: room.hostUserId,
+      })
+    ) {
+      res.status(403).json({ error: 'Only the room creator or an administrator can invite users to this room.' });
       return;
     }
 
@@ -423,9 +482,14 @@ router.post('/:code/invites', async (req: AuthedRequest, res) => {
       return;
     }
 
-    const member = room.members.get(req.user!.id);
-    if (!member || member.kicked) {
-      res.status(403).json({ error: 'Join the room before inviting others.' });
+    if (
+      !canInviteToRoom({
+        actorUserId: req.user!.id,
+        actorGlobalRole: req.user!.role,
+        roomHostUserId: room.hostUserId,
+      })
+    ) {
+      res.status(403).json({ error: 'Only the room creator or an administrator can invite users to this room.' });
       return;
     }
 
@@ -441,6 +505,7 @@ router.post('/:code/invites', async (req: AuthedRequest, res) => {
       parsed.data.targetUserId
     );
     emitRoomInviteToUser(parsed.data.targetUserId, invite);
+    broadcastRoomsUpdated([parsed.data.targetUserId]);
 
     logger.info('room_invite_sent', {
       roomCode: room.code,
@@ -457,6 +522,46 @@ router.post('/:code/invites', async (req: AuthedRequest, res) => {
     res.status(400).json({
       error: err instanceof Error ? err.message : 'Could not send invitation.',
     });
+  }
+});
+
+router.delete('/:code/invites/:userId', async (req: AuthedRequest, res) => {
+  try {
+    const room = await roomManager.getOrLoadRoom(req.params.code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found.' });
+      return;
+    }
+
+    if (
+      !canInviteToRoom({
+        actorUserId: req.user!.id,
+        actorGlobalRole: req.user!.role,
+        roomHostUserId: room.hostUserId,
+      })
+    ) {
+      res.status(403).json({ error: 'Only the room creator or an administrator can revoke invitations.' });
+      return;
+    }
+
+    const targetUserId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isFinite(targetUserId) || targetUserId <= 0) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+
+    const revoked = await roomManager.revokeRoomInvite(room, targetUserId);
+    if (revoked) {
+      emitRoomInviteRevokedToUser(targetUserId, room.code);
+      broadcastRoomsUpdated([targetUserId]);
+    }
+    res.json({ ok: true, revoked });
+  } catch (err) {
+    logger.warn('revoke_invite_error', {
+      roomCode: req.params.code,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    res.status(500).json({ error: 'Could not revoke invitation.' });
   }
 });
 

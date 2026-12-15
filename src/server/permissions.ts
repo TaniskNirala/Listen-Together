@@ -26,20 +26,78 @@ export function canAddTracks(ctx: PermissionContext): boolean {
   return ctx.controlMode === 'everyone';
 }
 
+export interface RoomVisibilityParams {
+  actorUserId: number;
+  actorGlobalRole: GlobalRole;
+  roomHostUserId: number;
+  isMember: boolean;
+  memberKicked: boolean;
+  hasInvite: boolean;
+  hasApprovedPass?: boolean;
+}
+
+/**
+ * Admins see all rooms. Everyone else sees only rooms they created, joined, or were invited to
+ * (unless kicked).
+ */
+export function canSeeRoom(params: RoomVisibilityParams): boolean {
+  if (params.actorGlobalRole === 'admin') return true;
+  if (params.actorUserId === params.roomHostUserId) return true;
+  if (params.memberKicked && !params.hasInvite && !params.hasApprovedPass) return false;
+  return params.isMember || params.hasInvite || Boolean(params.hasApprovedPass);
+}
+
+/**
+ * Evaluates whether a user may enter an invite-only room.
+ */
+export function canJoinInviteOnlyRoom(params: {
+  actorUserId: number;
+  actorGlobalRole: GlobalRole;
+  roomHostUserId: number;
+  isMember: boolean;
+  memberKicked: boolean;
+  hasPendingInvite: boolean;
+  hasAcceptedInvite: boolean;
+  hasApprovedPass: boolean;
+}): { allowed: boolean; reason?: string } {
+  if (params.actorGlobalRole === 'admin') {
+    return { allowed: true };
+  }
+  if (params.actorUserId === params.roomHostUserId) {
+    return { allowed: true };
+  }
+  if (params.memberKicked && !params.hasPendingInvite) {
+    return { allowed: false, reason: 'You have been removed from this room by the host.' };
+  }
+  if (
+    (params.isMember && !params.memberKicked) ||
+    params.hasPendingInvite ||
+    (params.hasAcceptedInvite && !params.memberKicked) ||
+    params.hasApprovedPass
+  ) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: 'This room is invite-only. Ask the room creator for an invite.',
+  };
+}
+
 export interface RoomQueueAccessParams {
   actorUserId: number;
   actorGlobalRole: GlobalRole;
   roomHostUserId: number;
-  roomHasPassword: boolean;
+  roomHasPassword?: boolean;
   roomControlMode: ControlMode;
   memberRole: RoomRole | null;
   memberKicked: boolean;
   isCurrentMember: boolean;
+  hasValidInvite?: boolean;
 }
 
 /**
  * Evaluates whether an authenticated user can queue tracks into a room (either their
- * current room or another room remotely) while strictly enforcing kick, password-privacy,
+ * current room or another room remotely) while strictly enforcing kick, invite-only access,
  * and host/DJ control-mode rules.
  */
 export function canAddTracksToRoom(params: RoomQueueAccessParams): {
@@ -47,7 +105,7 @@ export function canAddTracksToRoom(params: RoomQueueAccessParams): {
   canPlayNow: boolean;
   reason?: string;
 } {
-  if (params.memberKicked) {
+  if (params.memberKicked && params.actorGlobalRole !== 'admin' && params.actorUserId !== params.roomHostUserId) {
     return {
       allowed: false,
       canPlayNow: false,
@@ -60,17 +118,17 @@ export function canAddTracksToRoom(params: RoomQueueAccessParams): {
       ? 'host'
       : params.memberRole || 'listener';
 
-  const hasPasswordAccess =
-    !params.roomHasPassword ||
-    effectiveRole === 'host' ||
+  const hasRoomAccess =
     params.actorGlobalRole === 'admin' ||
-    params.memberRole !== null;
+    effectiveRole === 'host' ||
+    (params.memberRole !== null && !params.memberKicked) ||
+    Boolean(params.hasValidInvite);
 
-  if (!hasPasswordAccess) {
+  if (!hasRoomAccess) {
     return {
       allowed: false,
       canPlayNow: false,
-      reason: 'This room is password-protected. Join it first to add songs to its queue.',
+      reason: 'This room is invite-only. Ask the room creator to invite you first.',
     };
   }
 
@@ -91,7 +149,8 @@ export function canAddTracksToRoom(params: RoomQueueAccessParams): {
   const canPlayNow =
     params.isCurrentMember ||
     effectiveRole === 'host' ||
-    effectiveRole === 'dj';
+    effectiveRole === 'dj' ||
+    params.actorGlobalRole === 'admin';
 
   return { allowed: true, canPlayNow };
 }
@@ -101,6 +160,28 @@ export function canAddTracksToRoom(params: RoomQueueAccessParams): {
  */
 export function canManageRoom(ctx: PermissionContext): boolean {
   return ctx.roomRole === 'host' || ctx.globalRole === 'admin';
+}
+
+/**
+ * Only the room creator (host) or an admin can invite users to an invite-only room.
+ */
+export function canInviteToRoom(params: {
+  actorUserId: number;
+  actorGlobalRole: GlobalRole;
+  roomHostUserId: number;
+}): boolean {
+  return params.actorGlobalRole === 'admin' || params.actorUserId === params.roomHostUserId;
+}
+
+/**
+ * Only the room creator (host) or an admin can rename a room.
+ */
+export function canRenameRoom(params: {
+  actorUserId: number;
+  actorGlobalRole: GlobalRole;
+  roomHostUserId: number;
+}): boolean {
+  return params.actorGlobalRole === 'admin' || params.actorUserId === params.roomHostUserId;
 }
 
 /**

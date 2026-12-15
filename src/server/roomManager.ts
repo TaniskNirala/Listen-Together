@@ -2,8 +2,7 @@ import crypto from 'node:crypto';
 import { db } from './db';
 import { config } from './config';
 import { logger } from './logger';
-import { hashPassword, verifyPassword } from './auth';
-import { canAddTracksToRoom } from './permissions';
+import { canAddTracksToRoom, canInviteToRoom, canJoinInviteOnlyRoom, canRenameRoom, canSeeRoom } from './permissions';
 import { prewarmAudioStream } from './providers/audioStream';
 import { warmExternalMediaUrl } from './externalMediaCache';
 import { isDirectMediaId } from '../shared/directMedia';
@@ -64,10 +63,12 @@ import type {
   InvitableUser,
   OnlineMemberPresence,
   RepeatMode,
+  RoomAccessStatus,
   RoomFullState,
   RoomInvite,
   RoomJoinRequest,
   RoomListener,
+  RoomOfflineMember,
   RoomPlaybackState,
   RoomRole,
   RoomSummary,
@@ -160,6 +161,7 @@ export interface RoomRuntime {
   autoplayRotationIndex: number;
   autoplayInFlight: boolean;
   members: Map<number, { userId: number; username: string; role: RoomRole; kicked: boolean }>;
+  invitedUserIds: Set<number>;
   onlineSockets: Map<number, Set<string>>;
   chat: ChatMessage[];
   chatTotalCount: number;
@@ -278,7 +280,9 @@ class RoomManager {
     return { ...next };
   }
 
-  getOnlineMembersDirectory(): OnlineMemberPresence[] {
+  getOnlineMembersDirectoryForViewer(viewer?: AuthUser | null): OnlineMemberPresence[] {
+    this.pruneExpiredJoinState();
+    const now = Date.now();
     const byUser = new Map<
       number,
       {
@@ -311,19 +315,32 @@ class RoomManager {
       }
 
       let roomActivity: OnlineMemberPresence['room'] = null;
-      if (pref.showRoomActivity && entry.roomCode) {
+      if (pref.showRoomActivity && entry.roomCode && viewer) {
         const room = this.roomsByCode.get(entry.roomCode);
         if (room && room.onlineSockets.has(entry.userId)) {
-          const track = room.playback.currentTrack;
-          roomActivity = {
-            code: room.code,
-            name: room.name,
-            hasPassword: room.hasPassword,
-            listenerCount: room.onlineSockets.size,
-            currentTrackTitle: track?.title ?? null,
-            currentTrackArtist: track?.artist ?? null,
-            isPlaying: Boolean(track && room.playback.isPlaying),
-          };
+          const viewerMember = room.members.get(viewer.id);
+          const hasApprovedPass = (this.approvedJoinPasses.get(`${room.id}:${viewer.id}`) ?? 0) > now;
+          const visibleToViewer = canSeeRoom({
+            actorUserId: viewer.id,
+            actorGlobalRole: viewer.role,
+            roomHostUserId: room.hostUserId,
+            isMember: Boolean(viewerMember && !viewerMember.kicked),
+            memberKicked: Boolean(viewerMember?.kicked),
+            hasInvite: room.invitedUserIds.has(viewer.id),
+            hasApprovedPass,
+          });
+          if (visibleToViewer) {
+            const track = room.playback.currentTrack;
+            roomActivity = {
+              code: room.code,
+              name: room.name,
+              hasPassword: false,
+              listenerCount: room.onlineSockets.size,
+              currentTrackTitle: track?.title ?? null,
+              currentTrackArtist: track?.artist ?? null,
+              isPlaying: Boolean(track && room.playback.isPlaying),
+            };
+          }
         }
       }
 
@@ -338,6 +355,10 @@ class RoomManager {
     }
 
     return members;
+  }
+
+  getOnlineMembersDirectory(): OnlineMemberPresence[] {
+    return this.getOnlineMembersDirectoryForViewer(null);
   }
 
   private pruneExpiredJoinState(): void {
@@ -420,9 +441,7 @@ class RoomManager {
     const approverUserIds = this.getEligibleApproverUserIds(room);
     if (approverUserIds.length === 0) {
       throw new Error(
-        room.hasPassword
-          ? 'No host or DJ is currently online in that room to approve your request.'
-          : 'No one is currently in that room to approve your request.'
+        'The room creator is not currently online in that room to approve your request.'
       );
     }
 
@@ -443,7 +462,7 @@ class RoomManager {
       roomId: room.id,
       roomCode: room.code,
       roomName: room.name,
-      hasPassword: room.hasPassword,
+      hasPassword: false,
       requesterUserId: params.requester.id,
       requesterUsername: params.requester.username,
       targetUserId:
@@ -518,7 +537,7 @@ class RoomManager {
       roomHasPassword: room.hasPassword,
     });
     if (!allowed) {
-      throw new Error('Only the host or DJs can approve join requests for this room.');
+      throw new Error('Only the room creator or an administrator can approve join requests.');
     }
 
     this.pendingJoinRequests.delete(params.requestId);
@@ -675,6 +694,7 @@ class RoomManager {
   }
 
   async listRooms(actor?: AuthUser): Promise<RoomSummary[]> {
+    this.pruneExpiredJoinState();
     const res = await db.query<{
       id: number;
       code: string;
@@ -696,18 +716,56 @@ class RoomManager {
     );
 
     const membershipByRoomId = new Map<number, { role: RoomRole; kicked: boolean }>();
+    const inviteByRoomId = new Map<number, 'pending' | 'accepted'>();
     if (actor) {
-      const memRes = await db.query<{ room_id: number; role: RoomRole; kicked: boolean }>(
-        `SELECT room_id, role, kicked FROM room_members WHERE user_id = $1`,
-        [actor.id]
-      );
+      const [memRes, invRes] = await Promise.all([
+        db.query<{ room_id: number; role: RoomRole; kicked: boolean }>(
+          `SELECT room_id, role, kicked FROM room_members WHERE user_id = $1`,
+          [actor.id]
+        ),
+        db.query<{ room_id: number; status: 'pending' | 'accepted' }>(
+          `SELECT room_id, status FROM room_invites WHERE invitee_user_id = $1 AND status IN ('pending', 'accepted')`,
+          [actor.id]
+        ),
+      ]);
       for (const m of memRes.rows) {
         membershipByRoomId.set(m.room_id, { role: m.role, kicked: Boolean(m.kicked) });
       }
+      for (const inv of invRes.rows) {
+        inviteByRoomId.set(inv.room_id, inv.status);
+      }
     }
 
-    return res.rows.map((row) => {
+    const now = Date.now();
+    const visibleRooms: RoomSummary[] = [];
+
+    for (const row of res.rows) {
       const live = this.roomsByCode.get(row.code);
+      const liveMember = actor ? live?.members.get(actor.id) : undefined;
+      const dbMember = actor ? membershipByRoomId.get(row.id) : undefined;
+      const memberRole = liveMember?.role ?? dbMember?.role ?? null;
+      const memberKicked = Boolean(liveMember?.kicked ?? dbMember?.kicked ?? false);
+      const isMember = Boolean((liveMember && !liveMember.kicked) || (dbMember && !dbMember.kicked));
+      const hasInvite = actor
+        ? Boolean(inviteByRoomId.has(row.id) || live?.invitedUserIds.has(actor.id))
+        : false;
+      const hasApprovedPass = actor
+        ? (this.approvedJoinPasses.get(`${row.id}:${actor.id}`) ?? 0) > now
+        : false;
+
+      if (actor) {
+        const visible = canSeeRoom({
+          actorUserId: actor.id,
+          actorGlobalRole: actor.role,
+          roomHostUserId: row.host_user_id,
+          isMember,
+          memberKicked,
+          hasInvite,
+          hasApprovedPass,
+        });
+        if (!visible) continue;
+      }
+
       const currentTrack = live
         ? live.playback.currentTrack
         : parseJsonField<Track>(row.current_track_json);
@@ -715,14 +773,15 @@ class RoomManager {
       const storeAllTimeHistory = live
         ? live.storeAllTimeHistory
         : Boolean(row.store_all_time_history);
-      const hasPassword = Boolean(row.password_hash);
 
       let canAddToQueue = false;
+      let accessStatus: RoomAccessStatus | undefined;
+      let myRole: RoomRole | null = null;
+      let canRename = false;
+      let canInvite = false;
+      let canDelete = false;
+
       if (actor) {
-        const liveMember = live?.members.get(actor.id);
-        const dbMember = membershipByRoomId.get(row.id);
-        const memberRole = liveMember?.role ?? dbMember?.role ?? null;
-        const memberKicked = Boolean(liveMember?.kicked ?? dbMember?.kicked ?? false);
         const isCurrentMember = Boolean(
           live && liveMember && !liveMember.kicked && live.onlineSockets.size > 0
         );
@@ -730,29 +789,64 @@ class RoomManager {
           actorUserId: actor.id,
           actorGlobalRole: actor.role,
           roomHostUserId: row.host_user_id,
-          roomHasPassword: hasPassword,
+          roomHasPassword: false,
           roomControlMode: controlMode,
           memberRole,
           memberKicked,
           isCurrentMember,
+          hasValidInvite: hasInvite || hasApprovedPass,
         }).allowed;
+
+        if (row.host_user_id === actor.id) {
+          accessStatus = 'created';
+          myRole = 'host';
+        } else if (isMember) {
+          accessStatus = 'joined';
+          myRole = memberRole ?? 'listener';
+        } else if (hasInvite || hasApprovedPass) {
+          accessStatus = 'invited';
+          myRole = null;
+        } else {
+          accessStatus = 'admin';
+          myRole = null;
+        }
+
+        canRename = canRenameRoom({
+          actorUserId: actor.id,
+          actorGlobalRole: actor.role,
+          roomHostUserId: row.host_user_id,
+        });
+        canInvite = canInviteToRoom({
+          actorUserId: actor.id,
+          actorGlobalRole: actor.role,
+          roomHostUserId: row.host_user_id,
+        });
+        canDelete = actor.role === 'admin' || row.host_user_id === actor.id;
       }
 
-      return {
+      visibleRooms.push({
         id: row.id,
         code: row.code,
-        name: row.name,
-        hasPassword,
+        name: live ? live.name : row.name,
+        hasPassword: false,
+        hostUserId: row.host_user_id,
         hostUsername: row.host_username,
         controlMode,
         onlineCount: live ? live.onlineSockets.size : 0,
         currentTrackTitle: currentTrack ? currentTrack.title : null,
         isPlaying: live ? live.playback.isPlaying : row.is_playing,
         createdAt: row.created_at,
+        myRole,
+        accessStatus,
+        canRename,
+        canInvite,
+        canDelete,
         canAddToQueue,
         storeAllTimeHistory,
-      };
-    });
+      });
+    }
+
+    return visibleRooms;
   }
 
   async listRoomsForAdmin(): Promise<AdminRoomRecord[]> {
@@ -789,8 +883,8 @@ class RoomManager {
       return {
         id: row.id,
         code: row.code,
-        name: row.name,
-        hasPassword: Boolean(row.password_hash),
+        name: live ? live.name : row.name,
+        hasPassword: false,
         hostUsername: row.host_username,
         onlineCount: live ? live.onlineSockets.size : 0,
         storeAllTimeHistory: live ? live.storeAllTimeHistory : Boolean(row.store_all_time_history),
@@ -871,9 +965,7 @@ class RoomManager {
       code = generateRoomCode();
     }
 
-    const passwordHash = params.password?.trim()
-      ? await hashPassword(params.password.trim())
-      : null;
+    const passwordHash: string | null = null;
 
     const now = Date.now();
     const roomRes = await db.query<RoomRow>(
@@ -895,8 +987,8 @@ class RoomManager {
       id: row.id,
       code: row.code,
       name: row.name,
-      hasPassword: Boolean(row.password_hash),
-      passwordHash: row.password_hash,
+      hasPassword: false,
+      passwordHash: null,
       hostUserId: row.host_user_id,
       controlMode: row.control_mode,
       storeAllTimeHistory: Boolean(row.store_all_time_history),
@@ -920,6 +1012,7 @@ class RoomManager {
           { userId: params.host.id, username: params.host.username, role: 'host', kicked: false },
         ],
       ]),
+      invitedUserIds: new Set(),
       onlineSockets: new Map(),
       chat: [],
       chatTotalCount: 0,
@@ -931,6 +1024,34 @@ class RoomManager {
 
     this.roomsByCode.set(runtime.code, runtime);
     return runtime;
+  }
+
+  async renameRoom(room: RoomRuntime, nextName: string): Promise<string> {
+    const cleanName = nextName.trim();
+    await db.query(
+      `UPDATE rooms
+       SET name = $2, updated_at = NOW()
+       WHERE id = $1`,
+      [room.id, cleanName]
+    );
+    room.name = cleanName;
+    for (const p of this.socketPresence.values()) {
+      if (p.roomCode === room.code) {
+        p.roomName = cleanName;
+      }
+    }
+    for (const req of this.pendingJoinRequests.values()) {
+      if (req.roomCode === room.code) {
+        req.roomName = cleanName;
+      }
+    }
+    return cleanName;
+  }
+
+  hasValidInvite(room: RoomRuntime, userId: number): boolean {
+    if (room.invitedUserIds.has(userId)) return true;
+    const expiry = this.approvedJoinPasses.get(`${room.id}:${userId}`) ?? 0;
+    return expiry > Date.now();
   }
 
   async deleteRoom(code: string): Promise<boolean> {
@@ -969,7 +1090,7 @@ class RoomManager {
     if (roomRes.rows.length === 0) return null;
     const row = roomRes.rows[0];
 
-    const [membersRes, queueRes, historyRes, chatRes, chatCountRes, likesRes] = await Promise.all([
+    const [membersRes, queueRes, historyRes, chatRes, chatCountRes, likesRes, invitesRes] = await Promise.all([
       db.query<MemberRow>(
         `SELECT rm.room_id, rm.user_id, u.username, rm.role, rm.kicked
          FROM room_members rm
@@ -1016,7 +1137,15 @@ class RoomManager {
          LIMIT 200`,
         [row.id]
       ),
+      db.query<{ invitee_user_id: number }>(
+        `SELECT invitee_user_id
+         FROM room_invites
+         WHERE room_id = $1 AND status IN ('pending', 'accepted')`,
+        [row.id]
+      ),
     ]);
+
+    const invitedUserIds = new Set<number>(invitesRes.rows.map((r) => r.invitee_user_id));
 
     const members = new Map<number, { userId: number; username: string; role: RoomRole; kicked: boolean }>();
     for (const m of membersRes.rows) {
@@ -1092,8 +1221,8 @@ class RoomManager {
       id: row.id,
       code: row.code,
       name: row.name,
-      hasPassword: Boolean(row.password_hash),
-      passwordHash: row.password_hash,
+      hasPassword: false,
+      passwordHash: null,
       hostUserId: row.host_user_id,
       controlMode: row.control_mode,
       storeAllTimeHistory: Boolean(row.store_all_time_history),
@@ -1113,6 +1242,7 @@ class RoomManager {
       autoplayRotationIndex: 0,
       autoplayInFlight: false,
       members,
+      invitedUserIds,
       onlineSockets: new Map(),
       chat,
       chatTotalCount: Math.max(chat.length, Number(chatCountRes.rows[0]?.total) || 0),
@@ -1145,53 +1275,42 @@ class RoomManager {
     }
 
     const existingMember = room.members.get(params.user.id);
-    if (existingMember?.kicked && params.user.role !== 'admin') {
-      throw new Error('You have been removed from this room by the host.');
-    }
 
-    // Check if the user has a valid room invitation (allows passwordless entry when invited)
-    let hasValidInvite = false;
-    if (params.inviteId) {
-      const inviteRes = await db.query<{ id: number }>(
-        `SELECT id FROM room_invites
-         WHERE id = $1 AND room_id = $2 AND invitee_user_id = $3 AND status IN ('pending', 'accepted')`,
-        [params.inviteId, room.id, params.user.id]
-      );
-      if (inviteRes.rows.length > 0) {
-        hasValidInvite = true;
-      }
-    } else if (room.passwordHash && !existingMember) {
-      // Also allow passwordless join if user has a pending invite to this room
-      const pendingInviteRes = await db.query<{ id: number }>(
-        `SELECT id FROM room_invites
-         WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'`,
-        [room.id, params.user.id]
-      );
-      if (pendingInviteRes.rows.length > 0) {
-        hasValidInvite = true;
-      }
-    }
+    const inviteRes = await db.query<{ id: number; status: 'pending' | 'accepted' }>(
+      `SELECT id, status
+       FROM room_invites
+       WHERE room_id = $1
+         AND invitee_user_id = $2
+         AND status IN ('pending', 'accepted')
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [room.id, params.user.id]
+    );
+    const inviteStatus = inviteRes.rows[0]?.status ?? null;
+    const hasPendingInvite = inviteStatus === 'pending';
+    const hasAcceptedInvite = inviteStatus === 'accepted';
 
     this.pruneExpiredJoinState();
     const passKey = `${room.id}:${params.user.id}`;
     const passExpiry = this.approvedJoinPasses.get(passKey);
     const hasApprovedJoinPass = Boolean(passExpiry && passExpiry > Date.now());
 
-    const alreadyMember = Boolean(existingMember && !existingMember.kicked);
-    if (
-      room.passwordHash &&
-      !alreadyMember &&
-      !hasValidInvite &&
-      !hasApprovedJoinPass &&
-      params.user.id !== room.hostUserId &&
-      params.user.role !== 'admin'
-    ) {
-      const ok = params.password ? await verifyPassword(params.password, room.passwordHash) : false;
-      if (!ok) {
-        const err = new Error('Room password required or incorrect.') as Error & { code?: string };
-        err.code = 'PASSWORD_REQUIRED';
-        throw err;
-      }
+    const accessCheck = canJoinInviteOnlyRoom({
+      actorUserId: params.user.id,
+      actorGlobalRole: params.user.role,
+      roomHostUserId: room.hostUserId,
+      isMember: Boolean(existingMember && !existingMember.kicked),
+      memberKicked: Boolean(existingMember?.kicked),
+      hasPendingInvite,
+      hasAcceptedInvite,
+      hasApprovedPass: hasApprovedJoinPass,
+    });
+    if (!accessCheck.allowed) {
+      const err = new Error(
+        accessCheck.reason || 'This room is invite-only. Ask the room creator for an invite.'
+      ) as Error & { code?: string };
+      err.code = 'INVITE_REQUIRED';
+      throw err;
     }
 
     if (hasApprovedJoinPass) {
@@ -1204,12 +1323,15 @@ class RoomManager {
     }
 
     // Mark any pending invite for this user + room as accepted upon joining
-    await db.query(
-      `UPDATE room_invites
-       SET status = 'accepted'
-       WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'`,
-      [room.id, params.user.id]
-    );
+    if (hasPendingInvite) {
+      await db.query(
+        `UPDATE room_invites
+         SET status = 'accepted'
+         WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'`,
+        [room.id, params.user.id]
+      );
+      room.invitedUserIds.add(params.user.id);
+    }
 
     const isAlreadyOnline = room.onlineSockets.has(params.user.id);
     if (!isAlreadyOnline && room.onlineSockets.size >= config.maxUsersPerRoom) {
@@ -1308,12 +1430,29 @@ class RoomManager {
     return list;
   }
 
+  getOfflineMembers(room: RoomRuntime): RoomOfflineMember[] {
+    const list: RoomOfflineMember[] = [];
+    for (const member of room.members.values()) {
+      if (member.kicked) continue;
+      if ((room.onlineSockets.get(member.userId)?.size ?? 0) > 0) continue;
+      list.push({
+        userId: member.userId,
+        username: member.username,
+        role: member.role,
+        online: false,
+      });
+    }
+    const order: Record<RoomRole, number> = { host: 0, dj: 1, listener: 2 };
+    list.sort((a, b) => order[a.role] - order[b.role] || a.username.localeCompare(b.username));
+    return list;
+  }
+
   buildFullState(room: RoomRuntime, myRole: RoomRole): RoomFullState {
     return {
       id: room.id,
       code: room.code,
       name: room.name,
-      hasPassword: room.hasPassword,
+      hasPassword: false,
       hostUserId: room.hostUserId,
       controlMode: room.controlMode,
       storeAllTimeHistory: room.storeAllTimeHistory,
@@ -1325,6 +1464,7 @@ class RoomManager {
         dislikedTracks: [...room.autoplay.dislikedTracks],
       },
       listeners: this.getListeners(room),
+      offlineMembers: this.getOfflineMembers(room),
       chat: [...room.chat],
       chatHasMore: room.chatTotalCount > room.chat.length,
       chatTotalCount: room.chatTotalCount,
@@ -2007,9 +2147,21 @@ class RoomManager {
 
   async kickMember(room: RoomRuntime, targetUserId: number): Promise<string[]> {
     await db.query(
-      'UPDATE room_members SET kicked = TRUE, role = \'listener\' WHERE room_id = $1 AND user_id = $2',
+      "UPDATE room_members SET kicked = TRUE, role = 'listener' WHERE room_id = $1 AND user_id = $2",
       [room.id, targetUserId]
     );
+    await db.query(
+      'DELETE FROM room_invites WHERE room_id = $1 AND invitee_user_id = $2',
+      [room.id, targetUserId]
+    );
+    room.invitedUserIds.delete(targetUserId);
+    this.approvedJoinPasses.delete(`${room.id}:${targetUserId}`);
+    for (const [reqId, req] of this.pendingJoinRequests.entries()) {
+      if (req.roomCode === room.code && req.requesterUserId === targetUserId) {
+        this.pendingJoinRequests.delete(reqId);
+      }
+    }
+
     const member = room.members.get(targetUserId);
     if (member) {
       member.kicked = true;
@@ -2488,8 +2640,6 @@ class RoomManager {
 
     const results: InvitableUser[] = [];
     for (const u of usersRes.rows) {
-      const member = room.members.get(u.id);
-      if (member?.kicked) continue;
       const presence = this.getUserOnlinePresence(u.id);
       const alreadyInRoom = room.onlineSockets.has(u.id);
       results.push({
@@ -2532,6 +2682,7 @@ class RoomManager {
       targetDisabled: target.disabled,
       targetKicked: Boolean(member?.kicked),
       targetAlreadyOnlineInRoom: room.onlineSockets.has(target.id),
+      allowReinviteKicked: true,
     });
     if (!check.ok) {
       throw new Error(check.reason);
@@ -2548,6 +2699,8 @@ class RoomManager {
       [room.id, inviter.id, target.id]
     );
 
+    room.invitedUserIds.add(target.id);
+
     const row = res.rows[0];
     return {
       targetUsername: target.username,
@@ -2556,12 +2709,23 @@ class RoomManager {
         roomId: room.id,
         roomCode: room.code,
         roomName: room.name,
-        hasPassword: room.hasPassword,
+        hasPassword: false,
         inviterUserId: inviter.id,
         inviterUsername: inviter.username,
         createdAt: row.created_at,
       },
     };
+  }
+
+  async revokeRoomInvite(room: RoomRuntime, targetUserId: number): Promise<boolean> {
+    const res = await db.query(
+      `DELETE FROM room_invites
+       WHERE room_id = $1 AND invitee_user_id = $2 AND status = 'pending'
+       RETURNING id`,
+      [room.id, targetUserId]
+    );
+    room.invitedUserIds.delete(targetUserId);
+    return res.rows.length > 0;
   }
 
   async listPendingInvitesForUser(userId: number): Promise<RoomInvite[]> {
@@ -2592,7 +2756,7 @@ class RoomManager {
       roomId: r.room_id,
       roomCode: r.room_code,
       roomName: r.room_name,
-      hasPassword: Boolean(r.password_hash),
+      hasPassword: false,
       inviterUserId: r.inviter_user_id,
       inviterUsername: r.inviter_username,
       createdAt: r.created_at,
@@ -2605,7 +2769,7 @@ class RoomManager {
     action: 'accept' | 'decline'
   ): Promise<{ roomCode: string; roomName: string } | null> {
     const nextStatus = action === 'accept' ? 'accepted' : 'declined';
-    const res = await db.query<{ room_code: string; room_name: string }>(
+    const res = await db.query<{ room_id: number; room_code: string; room_name: string }>(
       `UPDATE room_invites ri
        SET status = $3
        FROM rooms r
@@ -2613,11 +2777,27 @@ class RoomManager {
          AND ri.invitee_user_id = $2
          AND ri.status = 'pending'
          AND r.id = ri.room_id
-       RETURNING r.code AS room_code, r.name AS room_name`,
+       RETURNING r.id AS room_id, r.code AS room_code, r.name AS room_name`,
       [inviteId, userId, nextStatus]
     );
     const row = res.rows[0];
     if (!row) return null;
+
+    const live = this.roomsByCode.get(row.room_code);
+    if (action === 'accept') {
+      await db.query(
+        'UPDATE room_members SET kicked = FALSE WHERE room_id = $1 AND user_id = $2',
+        [row.room_id, userId]
+      );
+      if (live) {
+        live.invitedUserIds.add(userId);
+        const mem = live.members.get(userId);
+        if (mem) mem.kicked = false;
+      }
+    } else {
+      live?.invitedUserIds.delete(userId);
+    }
+
     return { roomCode: row.room_code, roomName: row.room_name };
   }
 

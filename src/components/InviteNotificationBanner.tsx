@@ -1,4 +1,4 @@
-import { ArrowRight, Lock, UserPlus, X } from 'lucide-react';
+import { ArrowRight, UserPlus, X } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import type { RoomInvite } from '../shared/types';
 
@@ -50,12 +50,6 @@ export function InviteNotificationBanner({
                 <p className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {invite.roomName}
                 </p>
-                {invite.hasPassword && (
-                  <Lock
-                    className="h-3 w-3 shrink-0 text-slate-400"
-                    aria-label="Password protected (skipped via invite)"
-                  />
-                )}
               </div>
               <div className="mt-2.5 flex items-center gap-2">
                 <button

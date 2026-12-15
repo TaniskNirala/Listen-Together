@@ -1,13 +1,20 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildReplySnippet,
+  emojiToTwemojiFilename,
+  EXTRA_BURST_EMOJIS,
+  getBundledEmojiAssetPath,
   getReactionAnimationVariant,
   getSpecialReaction,
   normalizeReactionEmoji,
   REACTION_EMOJIS,
   REACTION_GROUPS,
   SPECIAL_REACTIONS,
+  splitTextWithBundledEmojis,
+  validateRoomName,
   validateUsername,
 } from './validation';
 
@@ -27,6 +34,20 @@ test('validateUsername rejects short, overly long, or invalid-character username
   assert.equal(validateUsername('bad name').ok, false);
   assert.equal(validateUsername('user@name').ok, false);
   assert.equal(validateUsername('<script>').ok, false);
+});
+
+test('validateRoomName validates, trims, collapses whitespace, and enforces bounds', () => {
+  const valid = validateRoomName('  Midnight\n   Vinyl  ');
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.name, 'Midnight Vinyl');
+  }
+
+  assert.equal(validateRoomName(' ').ok, false);
+  assert.equal(validateRoomName('A').ok, false);
+  assert.equal(validateRoomName('X'.repeat(61)).ok, false);
+  const maxValid = validateRoomName('X'.repeat(60));
+  assert.equal(maxValid.ok, true);
 });
 
 test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised reactions, and aliases', () => {
@@ -84,6 +105,34 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised re
 
   assert.equal(normalizeReactionEmoji('💩'), null);
   assert.equal(normalizeReactionEmoji(''), null);
+});
+
+test('all reaction, special, and burst emojis resolve to existing local Twemoji SVG assets', () => {
+  const allEmojis = new Set<string>([
+    ...REACTION_GROUPS.flatMap((g) => [...g.emojis]),
+    ...SPECIAL_REACTIONS.flatMap((s) => [s.emoji, s.accentEmoji]),
+    ...EXTRA_BURST_EMOJIS,
+  ]);
+  for (const emoji of allEmojis) {
+    const assetPath = getBundledEmojiAssetPath(emoji);
+    assert.ok(assetPath, `Expected bundled SVG path for ${emoji}`);
+    const diskPath = path.join(process.cwd(), 'public', assetPath.replace(/^\//, ''));
+    assert.equal(fs.existsSync(diskPath), true, `Missing SVG file on disk: ${diskPath}`);
+  }
+  assert.equal(emojiToTwemojiFilename('🩷'), '1fa77.svg');
+  assert.equal(emojiToTwemojiFilename('❤️‍🔥'), '2764-fe0f-200d-1f525.svg');
+  assert.equal(getBundledEmojiAssetPath('plain-text'), null);
+});
+
+test('splitTextWithBundledEmojis extracts bundled emojis while preserving surrounding text', () => {
+  const segments = splitTextWithBundledEmojis('Hey 🩷🩵🫶 vibe!!');
+  assert.deepEqual(segments, [
+    { type: 'text', value: 'Hey ' },
+    { type: 'emoji', value: '🩷' },
+    { type: 'emoji', value: '🩵' },
+    { type: 'emoji', value: '🫶' },
+    { type: 'text', value: ' vibe!!' },
+  ]);
 });
 
 test('getReactionAnimationVariant maps laughing, hype, heart, sob, and personalised reactions to motion styles', () => {

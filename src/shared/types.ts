@@ -245,6 +245,15 @@ export interface InvitableUser {
   alreadyInvited: boolean;
 }
 
+export interface RoomOfflineMember {
+  userId: number;
+  username: string;
+  role: RoomRole;
+  online: false;
+}
+
+export type RoomAccessStatus = 'created' | 'joined' | 'invited' | 'admin';
+
 export interface RoomFullState {
   id: number;
   code: string;
@@ -257,6 +266,7 @@ export interface RoomFullState {
   playback: RoomPlaybackState;
   autoplay: AutoplayConfig;
   listeners: RoomListener[];
+  offlineMembers?: RoomOfflineMember[];
   chat: ChatMessage[];
   chatHasMore?: boolean;
   chatTotalCount?: number;
@@ -269,12 +279,18 @@ export interface RoomSummary {
   code: string;
   name: string;
   hasPassword: boolean;
+  hostUserId?: number;
   hostUsername: string;
   controlMode: ControlMode;
   onlineCount: number;
   currentTrackTitle: string | null;
   isPlaying: boolean;
   createdAt: string;
+  myRole?: RoomRole | null;
+  accessStatus?: RoomAccessStatus;
+  canRename?: boolean;
+  canInvite?: boolean;
+  canDelete?: boolean;
   canAddToQueue?: boolean;
   storeAllTimeHistory?: boolean;
 }

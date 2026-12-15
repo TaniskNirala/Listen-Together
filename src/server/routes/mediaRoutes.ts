@@ -108,8 +108,12 @@ router.get('/rooms/:code', async (req: AuthedRequest, res) => {
 
     const member = room.members.get(req.user!.id);
     const isHostOrAdmin = req.user!.role === 'admin' || req.user!.id === room.hostUserId;
-    if (room.hasPassword && !isHostOrAdmin && (!member || member.kicked)) {
-      res.status(403).json({ error: 'Join this password-protected room to view its uploads.' });
+    if (
+      !isHostOrAdmin &&
+      (!member || member.kicked) &&
+      !roomManager.hasValidInvite(room, req.user!.id)
+    ) {
+      res.status(403).json({ error: 'This room is invite-only.' });
       return;
     }
 
@@ -146,11 +150,12 @@ router.post('/rooms/:code/upload', uploadRateLimiter, async (req: AuthedRequest,
     actorUserId: req.user!.id,
     actorGlobalRole: req.user!.role,
     roomHostUserId: room.hostUserId,
-    roomHasPassword: room.hasPassword,
+    roomHasPassword: false,
     roomControlMode: room.controlMode,
     memberRole: member?.role ?? null,
     memberKicked: Boolean(member?.kicked),
     isCurrentMember,
+    hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
   });
 
   if (!queuePerm.allowed) {
@@ -455,11 +460,12 @@ router.post('/rooms/:code/telegram/:itemId/import', uploadRateLimiter, async (re
       actorUserId: req.user!.id,
       actorGlobalRole: req.user!.role,
       roomHostUserId: room.hostUserId,
-      roomHasPassword: room.hasPassword,
+      roomHasPassword: false,
       roomControlMode: room.controlMode,
       memberRole: member?.role ?? null,
       memberKicked: Boolean(member?.kicked),
       isCurrentMember,
+      hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
     });
     if (!queuePerm.allowed) {
       res.status(403).json({
@@ -602,11 +608,12 @@ async function ensureTelegramTransferControlAllowed(
         actorUserId: req.user!.id,
         actorGlobalRole: req.user!.role,
         roomHostUserId: room.hostUserId,
-        roomHasPassword: room.hasPassword,
+        roomHasPassword: false,
         roomControlMode: room.controlMode,
         memberRole: member?.role ?? null,
         memberKicked: Boolean(member?.kicked),
         isCurrentMember,
+        hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
       });
       if (perm.allowed) {
         return { allowed: true };
@@ -697,11 +704,12 @@ router.post('/rooms/:code/local-sync', async (req: AuthedRequest, res) => {
       actorUserId: req.user!.id,
       actorGlobalRole: req.user!.role,
       roomHostUserId: room.hostUserId,
-      roomHasPassword: room.hasPassword,
+      roomHasPassword: false,
       roomControlMode: room.controlMode,
       memberRole: member?.role ?? null,
       memberKicked: Boolean(member?.kicked),
       isCurrentMember,
+      hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
     });
     if (!queuePerm.allowed) {
       res.status(403).json({
@@ -794,11 +802,12 @@ router.post('/rooms/:code/:mediaId/enqueue', async (req: AuthedRequest, res) => 
       actorUserId: req.user!.id,
       actorGlobalRole: req.user!.role,
       roomHostUserId: room.hostUserId,
-      roomHasPassword: room.hasPassword,
+      roomHasPassword: false,
       roomControlMode: room.controlMode,
       memberRole: member?.role ?? null,
       memberKicked: Boolean(member?.kicked),
       isCurrentMember,
+      hasValidInvite: roomManager.hasValidInvite(room, req.user!.id),
     });
     if (!queuePerm.allowed) {
       res.status(403).json({
@@ -917,11 +926,15 @@ async function handleStreamMedia(req: AuthedRequest, res: Response, headOnly: bo
   }
 
   const room = await roomManager.getOrLoadRoom(record.roomCode);
-  if (room && room.hasPassword) {
+  if (room) {
     const member = room.members.get(req.user!.id);
     const isHostOrAdmin = req.user!.role === 'admin' || req.user!.id === room.hostUserId;
-    if (!isHostOrAdmin && (!member || member.kicked)) {
-      res.status(403).json({ error: 'Join this password-protected room to play its uploads.' });
+    if (
+      !isHostOrAdmin &&
+      (!member || member.kicked) &&
+      !roomManager.hasValidInvite(room, req.user!.id)
+    ) {
+      res.status(403).json({ error: 'This room is invite-only.' });
       return;
     }
   }
@@ -1029,11 +1042,15 @@ async function handleStreamH264Compat(
   }
 
   const room = await roomManager.getOrLoadRoom(record.roomCode);
-  if (room && room.hasPassword) {
+  if (room) {
     const member = room.members.get(req.user!.id);
     const isHostOrAdmin = req.user!.role === 'admin' || req.user!.id === room.hostUserId;
-    if (!isHostOrAdmin && (!member || member.kicked)) {
-      res.status(403).json({ error: 'Join this password-protected room to play its videos.' });
+    if (
+      !isHostOrAdmin &&
+      (!member || member.kicked) &&
+      !roomManager.hasValidInvite(room, req.user!.id)
+    ) {
+      res.status(403).json({ error: 'This room is invite-only.' });
       return;
     }
   }

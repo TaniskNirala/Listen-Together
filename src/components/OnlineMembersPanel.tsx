@@ -4,7 +4,6 @@ import {
   Clock,
   EyeOff,
   Headphones,
-  Lock,
   Radio,
   Tag,
   UserPlus,
@@ -190,12 +189,6 @@ export function OnlineMembersPanel({
                             )}
                             <span className="truncate">{activity.primary}</span>
                           </span>
-                          {member.room.hasPassword && (
-                            <Lock
-                              className="h-3 w-3 shrink-0 text-slate-400"
-                              aria-label="Password protected room"
-                            />
-                          )}
                         </div>
                         {activity.secondary && (
                           <p className="truncate text-slate-500 dark:text-slate-400">

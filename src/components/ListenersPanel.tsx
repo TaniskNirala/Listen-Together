@@ -1,10 +1,11 @@
 import { Check, Crown, Disc3, DoorOpen, History, Shield, Tag, UserMinus, UserPlus, X } from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import { getAvailabilityMeta } from '../shared/userStatus';
-import type { ControlMode, RoomJoinRequest, RoomListener } from '../shared/types';
+import type { ControlMode, RoomJoinRequest, RoomListener, RoomOfflineMember } from '../shared/types';
 
 interface ListenersPanelProps {
   listeners: RoomListener[];
+  offlineMembers?: RoomOfflineMember[];
   joinRequests: RoomJoinRequest[];
   currentUserId: number;
   isAdmin: boolean;
@@ -23,6 +24,7 @@ interface ListenersPanelProps {
 
 export function ListenersPanel({
   listeners,
+  offlineMembers = [],
   joinRequests,
   currentUserId,
   isAdmin,
@@ -188,14 +190,17 @@ export function ListenersPanel({
           <p className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
             {listeners.length} {listeners.length === 1 ? 'listener' : 'listeners'} in room
           </p>
-          <button
-            type="button"
-            onClick={onOpenInviteModal}
-            className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-200 dark:hover:bg-[#242C3D]"
-          >
-            <UserPlus className="h-3 w-3" aria-hidden="true" />
-            Invite
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              data-testid="listeners-invite-btn"
+              onClick={onOpenInviteModal}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-200 dark:hover:bg-[#242C3D]"
+            >
+              <UserPlus className="h-3 w-3" aria-hidden="true" />
+              Invite
+            </button>
+          )}
         </div>
 
         <ul className="divide-y divide-slate-200/70 dark:divide-[#1E2636]">
@@ -325,12 +330,14 @@ export function ListenersPanel({
 
                         <button
                           type="button"
+                          data-testid={`kick-member-btn-${member.userId}`}
                           onClick={() => onKickMember(member.userId)}
                           aria-label={`Kick ${member.username}`}
                           title="Kick from room"
-                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                          className="inline-flex h-8 items-center gap-1 rounded-lg border border-red-200 px-2 text-xs font-medium text-red-600 transition-colors hover:bg-red-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/40"
                         >
-                          <UserMinus className="h-3.5 w-3.5" />
+                          <UserMinus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Kick</span>
                         </button>
                       </>
                     )}
@@ -340,6 +347,68 @@ export function ListenersPanel({
             );
           })}
         </ul>
+
+        {canManage && offlineMembers.length > 0 && (
+          <div
+            data-testid="room-offline-members"
+            className="mt-4 border-t border-slate-200 pt-3 dark:border-[#1E2636]"
+          >
+            <p className="mb-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Joined earlier · Offline ({offlineMembers.length})
+            </p>
+            <ul className="divide-y divide-slate-200/70 dark:divide-[#1E2636]">
+              {offlineMembers.map((member) => {
+                const isSelf = member.userId === currentUserId;
+                const resolved = resolveName(member.userId, member.username);
+                const roleLabel =
+                  member.role === 'host' ? 'Host' : member.role === 'dj' ? 'DJ' : 'Listener';
+                const canKickOffline = !isSelf && member.role !== 'host';
+
+                return (
+                  <li
+                    key={`offline-${member.userId}`}
+                    data-testid={`room-offline-member-${member.userId}`}
+                    className="flex items-center justify-between gap-3 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full bg-slate-300 dark:bg-slate-600"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-sm font-medium text-slate-700 dark:text-slate-300">
+                          {resolved.displayName}
+                        </span>
+                        {resolved.isCustom && (
+                          <span className="truncate text-[11px] text-slate-400 dark:text-slate-500">
+                            @{member.username}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        {roleLabel} · Offline
+                      </p>
+                    </div>
+
+                    {canKickOffline && (
+                      <button
+                        type="button"
+                        data-testid={`kick-member-btn-${member.userId}`}
+                        onClick={() => onKickMember(member.userId)}
+                        aria-label={`Kick ${member.username}`}
+                        title="Kick from room"
+                        className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-red-200 px-2 text-xs font-medium text-red-600 transition-colors hover:bg-red-50 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-950/40"
+                      >
+                        <UserMinus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Kick</span>
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
       </div>
     </div>
   );

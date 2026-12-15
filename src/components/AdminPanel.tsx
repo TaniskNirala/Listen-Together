@@ -490,7 +490,6 @@ export function AdminPanel({
                         </button>
                         <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
                           {room.code}
-                          {room.hasPassword ? ' · Private' : ''}
                         </div>
                       </td>
                       <td className="py-3.5 pr-4 text-xs text-slate-600 dark:text-slate-300">

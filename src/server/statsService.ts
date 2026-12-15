@@ -47,6 +47,7 @@ interface AccessibleRoomRow {
   id: number;
   code: string;
   name: string;
+  host_user_id: number;
   store_all_time_history: boolean;
   total_songs_played: number;
 }
@@ -300,7 +301,7 @@ class ListeningStatsService {
   ): Promise<AccessibleRoomRow[]> {
     if (userRole === 'admin') {
       const res = await db.query<AccessibleRoomRow>(
-        `SELECT r.id, r.code, r.name, r.store_all_time_history, r.total_songs_played
+        `SELECT r.id, r.code, r.name, r.host_user_id, r.store_all_time_history, r.total_songs_played
          FROM rooms r
          ORDER BY r.updated_at DESC
          LIMIT 60`
@@ -309,10 +310,10 @@ class ListeningStatsService {
     }
 
     const res = await db.query<AccessibleRoomRow>(
-      `SELECT r.id, r.code, r.name, r.store_all_time_history, r.total_songs_played
+      `SELECT r.id, r.code, r.name, r.host_user_id, r.store_all_time_history, r.total_songs_played
        FROM rooms r
-       JOIN room_members rm ON rm.room_id = r.id
-       WHERE rm.user_id = $1 AND rm.kicked = FALSE
+       LEFT JOIN room_members rm ON rm.room_id = r.id AND rm.user_id = $1
+       WHERE r.host_user_id = $1 OR (rm.user_id = $1 AND rm.kicked = FALSE)
        ORDER BY r.updated_at DESC
        LIMIT 60`,
       [userId]
@@ -327,7 +328,7 @@ class ListeningStatsService {
   ): Promise<AccessibleRoomRow> {
     const normalizedCode = rawRoomCode.trim().toUpperCase();
     const roomRes = await db.query<AccessibleRoomRow>(
-      `SELECT id, code, name, store_all_time_history, total_songs_played
+      `SELECT id, code, name, host_user_id, store_all_time_history, total_songs_played
        FROM rooms
        WHERE code = $1`,
       [normalizedCode]
@@ -337,7 +338,7 @@ class ListeningStatsService {
       throw new StatsAccessError(404, 'Room not found.');
     }
 
-    if (userRole !== 'admin') {
+    if (userRole !== 'admin' && roomRow.host_user_id !== userId) {
       const memberRes = await db.query<{ kicked: boolean }>(
         'SELECT kicked FROM room_members WHERE room_id = $1 AND user_id = $2',
         [roomRow.id, userId]

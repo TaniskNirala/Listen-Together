@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Loader2, Lock, Send, Users, X } from 'lucide-react';
+import { Check, Loader2, Send, Users, X } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import type { RoomSummary, Track } from '../shared/types';
 
@@ -130,7 +130,7 @@ export function SendToRoomModal({
                 No other rooms available to queue into
               </p>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Create another room or join a password-protected room to queue tracks there.
+                Create another room or join an invite-only room to queue tracks there.
               </p>
             </div>
           ) : (
@@ -149,9 +149,6 @@ export function SendToRoomModal({
                         <span className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {target.name}
                         </span>
-                        {target.hasPassword && (
-                          <Lock className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
-                        )}
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                         <span className="font-mono">{target.code}</span>

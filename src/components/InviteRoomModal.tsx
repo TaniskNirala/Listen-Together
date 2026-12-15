@@ -4,7 +4,6 @@ import {
   Copy,
   Link2,
   Loader2,
-  Lock,
   Search,
   Send,
   Share2,
@@ -18,7 +17,6 @@ import type { InvitableUser } from '../shared/types';
 interface InviteRoomModalProps {
   roomCode: string;
   roomName: string;
-  hasPassword: boolean;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
   onClose: () => void;
 }
@@ -26,7 +24,6 @@ interface InviteRoomModalProps {
 export function InviteRoomModal({
   roomCode,
   roomName,
-  hasPassword,
   onNotify,
   onClose,
 }: InviteRoomModalProps) {
@@ -119,6 +116,23 @@ export function InviteRoomModal({
     }
   };
 
+  const handleRevokeInvite = async (target: InvitableUser) => {
+    setSendingUserId(target.id);
+    try {
+      await apiFetch(`/api/rooms/${encodeURIComponent(roomCode)}/invites/${target.id}`, {
+        method: 'DELETE',
+      });
+      setUsers((prev) =>
+        prev.map((u) => (u.id === target.id ? { ...u, alreadyInvited: false } : u))
+      );
+      onNotify(`Revoked invite for ${target.username}.`, 'info');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not revoke invite.', 'error');
+    } finally {
+      setSendingUserId(null);
+    }
+  };
+
   return (
     <div
       role="dialog"
@@ -165,12 +179,9 @@ export function InviteRoomModal({
               >
                 Invite people directly
               </label>
-              {hasPassword && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  <Lock className="h-3 w-3" aria-hidden="true" />
-                  Direct invites skip password
-                </span>
-              )}
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Invite-only by creator
+              </span>
             </div>
 
             <div className="relative">
@@ -240,16 +251,25 @@ export function InviteRoomModal({
                             Joined
                           </span>
                         ) : member.alreadyInvited ? (
-                          <button
-                            type="button"
-                            disabled={isSending}
-                            onClick={() => void handleSendInvite(member)}
-                            data-testid={`invite-user-btn-${member.username}`}
-                            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300"
-                          >
-                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                            Invited
-                          </button>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              data-testid={`invite-user-btn-${member.username}`}
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+                            >
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Invited
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isSending}
+                              onClick={() => void handleRevokeInvite(member)}
+                              data-testid={`revoke-invite-btn-${member.username}`}
+                              aria-label={`Revoke invite for ${member.username}`}
+                              className="inline-flex h-8 items-center rounded-lg border border-slate-200 px-2 text-xs font-medium text-slate-600 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:border-[#242C3D] dark:text-slate-300 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                            >
+                              Revoke
+                            </button>
+                          </div>
                         ) : (
                           <button
                             type="button"

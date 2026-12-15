@@ -121,6 +121,7 @@ export function canInviteUserToRoom(params: {
   targetDisabled: boolean;
   targetKicked: boolean;
   targetAlreadyOnlineInRoom: boolean;
+  allowReinviteKicked?: boolean;
 }): { ok: true } | { ok: false; reason: string } {
   if (params.inviterUserId === params.targetUserId) {
     return { ok: false, reason: 'You are already in this room.' };
@@ -128,7 +129,7 @@ export function canInviteUserToRoom(params: {
   if (params.targetDisabled) {
     return { ok: false, reason: 'That account is currently disabled.' };
   }
-  if (params.targetKicked) {
+  if (params.targetKicked && !params.allowReinviteKicked) {
     return { ok: false, reason: 'That user was removed from this room by the host.' };
   }
   if (params.targetAlreadyOnlineInRoom) {

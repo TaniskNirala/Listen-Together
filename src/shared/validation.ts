@@ -33,6 +33,33 @@ export function validateUsername(raw: string): UsernameValidationResult {
   };
 }
 
+export const ROOM_NAME_MIN_LENGTH = 2;
+export const ROOM_NAME_MAX_LENGTH = 60;
+
+export type RoomNameValidationResult =
+  | { ok: true; name: string }
+  | { ok: false; error: string };
+
+export function validateRoomName(raw: string): RoomNameValidationResult {
+  const normalized = raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (normalized.length < ROOM_NAME_MIN_LENGTH) {
+    return {
+      ok: false,
+      error: `Room name must be at least ${ROOM_NAME_MIN_LENGTH} characters.`,
+    };
+  }
+  if (normalized.length > ROOM_NAME_MAX_LENGTH) {
+    return {
+      ok: false,
+      error: `Room name must be ${ROOM_NAME_MAX_LENGTH} characters or fewer.`,
+    };
+  }
+  return { ok: true, name: normalized };
+}
+
 export const QUICK_REACTION_EMOJIS = ['🔥', '❤️', '😂', '👏', '🎵', '😭'] as const;
 
 export type SpecialReactionId =
@@ -322,4 +349,75 @@ export function buildReplySnippet(body: string, maxLength = 120): string {
   const normalized = body.replace(/\s+/g, ' ').trim();
   if (normalized.length <= maxLength) return normalized;
   return `${normalized.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+export const EXTRA_BURST_EMOJIS = ['💘', '♾️', '🎯', '💡', '🙏', '👉', '😏', '😆', '💕', '💧'] as const;
+
+const BUNDLED_EMOJI_SET = new Set<string>([
+  ...REACTION_GROUPS.flatMap((group) => [...group.emojis]),
+  ...SPECIAL_REACTIONS.flatMap((special) => [special.emoji, special.accentEmoji]),
+  ...EXTRA_BURST_EMOJIS,
+]);
+
+/**
+ * Converts an emoji sequence into its Twemoji SVG filename (retaining FE0F only inside ZWJ sequences).
+ */
+export function emojiToTwemojiFilename(emoji: string): string {
+  const hasZwj = emoji.includes('\u200d');
+  const codepoints: string[] = [];
+  for (const ch of emoji) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (!hasZwj && cp === 0xfe0f) continue;
+    codepoints.push(cp.toString(16));
+  }
+  return `${codepoints.join('-')}.svg`;
+}
+
+/**
+ * Returns the local static SVG path under /emojis/ for bundled Twemoji assets, or null if not bundled.
+ */
+export function getBundledEmojiAssetPath(emoji: string): string | null {
+  const trimmed = emoji.trim();
+  if (!trimmed) return null;
+  const canonical =
+    REACTION_ALIAS_MAP[trimmed] || REACTION_ALIAS_MAP[trimmed.toLowerCase()] || trimmed;
+  const target = BUNDLED_EMOJI_SET.has(canonical)
+    ? canonical
+    : BUNDLED_EMOJI_SET.has(trimmed)
+    ? trimmed
+    : null;
+  if (!target) return null;
+  return `/emojis/${emojiToTwemojiFilename(target)}`;
+}
+
+const BUNDLED_EMOJI_PATTERN_SOURCE = Array.from(BUNDLED_EMOJI_SET)
+  .sort((a, b) => b.length - a.length)
+  .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
+
+export interface EmojiTextSegment {
+  type: 'text' | 'emoji';
+  value: string;
+}
+
+/**
+ * Splits a chat string into text and bundled-emoji segments for reliable cross-OS vector emoji rendering.
+ */
+export function splitTextWithBundledEmojis(text: string): EmojiTextSegment[] {
+  if (!text || !BUNDLED_EMOJI_PATTERN_SOURCE) {
+    return [{ type: 'text', value: text }];
+  }
+  const regex = new RegExp(`(${BUNDLED_EMOJI_PATTERN_SOURCE})`, 'g');
+  const parts = text.split(regex);
+  const segments: EmojiTextSegment[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    if (BUNDLED_EMOJI_SET.has(part)) {
+      segments.push({ type: 'emoji', value: part });
+    } else {
+      segments.push({ type: 'text', value: part });
+    }
+  }
+  return segments.length > 0 ? segments : [{ type: 'text', value: text }];
 }

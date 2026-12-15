@@ -87,7 +87,7 @@ test('sorts online members with active room listeners first, then availability a
   assert.equal(formatMemberActivityLine(sorted[2]).primary, 'In Lobby');
 });
 
-test('enforces request-to-join eligibility and host/DJ approval rules for password rooms', () => {
+test('enforces request-to-join eligibility and strict creator/admin approval rules', () => {
   const alice: OnlineMemberPresence = {
     userId: 10,
     username: 'alice',
@@ -97,7 +97,7 @@ test('enforces request-to-join eligibility and host/DJ approval rules for passwo
     room: {
       code: 'SECRET',
       name: 'Locked Lounge',
-      hasPassword: true,
+      hasPassword: false,
       listenerCount: 1,
       currentTrackTitle: null,
       currentTrackArtist: null,
@@ -121,14 +121,22 @@ test('enforces request-to-join eligibility and host/DJ approval rules for passwo
     true
   );
 
-  // Password-protected room: regular listener cannot approve, host/DJ/admin can
+  // Regular listener and DJ cannot approve — only room creator (host) or admin
   assert.equal(
     canApproveJoinRequest({
       responderGlobalRole: 'user',
       responderRoomRole: 'listener',
       responderOnlineInRoom: true,
       responderKicked: false,
-      roomHasPassword: true,
+    }),
+    false
+  );
+  assert.equal(
+    canApproveJoinRequest({
+      responderGlobalRole: 'user',
+      responderRoomRole: 'dj',
+      responderOnlineInRoom: true,
+      responderKicked: false,
     }),
     false
   );
@@ -138,20 +146,27 @@ test('enforces request-to-join eligibility and host/DJ approval rules for passwo
       responderRoomRole: 'host',
       responderOnlineInRoom: true,
       responderKicked: false,
-      roomHasPassword: true,
     }),
     true
   );
-  // Open room: online listener can approve a friend's request
+  assert.equal(
+    canApproveJoinRequest({
+      responderGlobalRole: 'admin',
+      responderRoomRole: null,
+      responderOnlineInRoom: false,
+      responderKicked: false,
+    }),
+    true
+  );
+  // Offline host cannot approve via socket unless admin
   assert.equal(
     canApproveJoinRequest({
       responderGlobalRole: 'user',
-      responderRoomRole: 'listener',
-      responderOnlineInRoom: true,
+      responderRoomRole: 'host',
+      responderOnlineInRoom: false,
       responderKicked: false,
-      roomHasPassword: false,
     }),
-    true
+    false
   );
   // Kicked user can never approve
   assert.equal(
@@ -160,9 +175,9 @@ test('enforces request-to-join eligibility and host/DJ approval rules for passwo
       responderRoomRole: 'host',
       responderOnlineInRoom: true,
       responderKicked: true,
-      roomHasPassword: false,
     }),
     false
   );
 });
+
 

@@ -162,17 +162,13 @@ export function canApproveJoinRequest(params: {
   responderRoomRole: RoomRole | null;
   responderOnlineInRoom: boolean;
   responderKicked: boolean;
-  roomHasPassword: boolean;
+  roomHasPassword?: boolean;
 }): boolean {
   if (params.responderKicked) return false;
   if (params.responderGlobalRole === 'admin') return true;
   if (!params.responderOnlineInRoom || !params.responderRoomRole) return false;
 
-  if (params.responderRoomRole === 'host' || params.responderRoomRole === 'dj') {
-    return true;
-  }
-
-  // In password-protected rooms, only Host, DJs, or Admin may admit new listeners
-  return !params.roomHasPassword;
+  // Invite-only rooms admit new users strictly via the room creator (host) or admin
+  return params.responderRoomRole === 'host';
 }
 

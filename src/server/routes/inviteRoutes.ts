@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireAuth, type AuthedRequest } from '../auth';
 import { logger } from '../logger';
 import { roomManager } from '../roomManager';
+import { broadcastRoomsUpdated } from '../socket';
 
 const router = Router();
 router.use(requireAuth);
@@ -44,6 +45,7 @@ router.post('/:id/respond', async (req: AuthedRequest, res) => {
       return;
     }
 
+    broadcastRoomsUpdated([req.user!.id]);
     res.json({ ok: true, action: parsed.data.action, ...result });
   } catch (err) {
     logger.error('respond_invite_error', {

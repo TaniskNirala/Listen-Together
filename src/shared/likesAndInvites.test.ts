@@ -97,6 +97,18 @@ test('canInviteUserToRoom and buildRoomInviteUrl enforce invite eligibility and 
       inviterUserId: 1,
       targetUserId: 2,
       targetDisabled: false,
+      targetKicked: true,
+      targetAlreadyOnlineInRoom: false,
+      allowReinviteKicked: true,
+    }).ok,
+    true
+  );
+
+  assert.equal(
+    canInviteUserToRoom({
+      inviterUserId: 1,
+      targetUserId: 2,
+      targetDisabled: false,
       targetKicked: false,
       targetAlreadyOnlineInRoom: true,
     }).ok,
@@ -114,3 +126,4 @@ test('canInviteUserToRoom and buildRoomInviteUrl enforce invite eligibility and 
     true
   );
 });
+

@@ -23,6 +23,7 @@ import {
 import { formatDuration } from '../shared/sync';
 import { buildReplySnippet } from '../shared/validation';
 import type { ChatLyricTag, ChatMessage, GlobalRole, RoomListener, RoomRole } from '../shared/types';
+import { EmojiText } from './EmojiGlyph';
 import { ReactionPicker } from './ReactionPicker';
 
 interface ChatPanelProps {
@@ -729,7 +730,7 @@ export function ChatPanel({
                       data-testid="chat-msg-body"
                       className="mt-1 break-words text-sm leading-snug text-slate-700 dark:text-slate-300"
                     >
-                      {msg.body}
+                      <EmojiText text={msg.body} />
                     </p>
                   )
                 )}

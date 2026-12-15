@@ -1,5 +1,15 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ArrowRight, ListPlus, Lock, Music2, Plus, RefreshCw, Trash2, UserPlus, Users } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  ArrowRight,
+  ListPlus,
+  Music2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { useNicknames } from '../contexts/NicknameContext';
 import { apiFetch, ApiError } from '../lib/api';
 import type {
@@ -11,11 +21,14 @@ import type {
   UserStatusPreference,
 } from '../shared/types';
 import { AddMusicModal } from './AddMusicModal';
+import { InviteRoomModal } from './InviteRoomModal';
 import { OnlineMembersPanel } from './OnlineMembersPanel';
+import { RenameRoomModal } from './RenameRoomModal';
 
 interface LobbyViewProps {
   user: AuthUser;
   activeRoomCode: string | null;
+  roomsRevision?: number;
   myStatus: UserStatusPreference;
   onlineMembers: OnlineMemberPresence[];
   outgoingJoinRequestCodes: string[];
@@ -24,13 +37,15 @@ interface LobbyViewProps {
   onDeclineInvite: (invite: RoomInvite) => void;
   onRequestJoinRoom: (roomCode: string, targetUserId: number) => void;
   onUpdateStatus: (patch: Partial<UserStatusPreference>) => void;
-  onEnterRoom: (code: string, password?: string) => void;
+  onEnterRoom: (code: string) => void;
+  onRenameRoom: (code: string, name: string) => Promise<void>;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
 export function LobbyView({
   user,
   activeRoomCode,
+  roomsRevision = 0,
   myStatus,
   onlineMembers,
   outgoingJoinRequestCodes,
@@ -40,36 +55,43 @@ export function LobbyView({
   onRequestJoinRoom,
   onUpdateStatus,
   onEnterRoom,
+  onRenameRoom,
   onNotify,
 }: LobbyViewProps) {
   const { resolveName } = useNicknames();
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [joinCode, setJoinCode] = useState('');
-  const [joinPassword, setJoinPassword] = useState('');
 
   // Create room form state
   const [roomName, setRoomName] = useState('');
-  const [roomPassword, setRoomPassword] = useState('');
   const [controlMode, setControlMode] = useState<ControlMode>('everyone');
   const [creating, setCreating] = useState(false);
   const [queueTargetRoom, setQueueTargetRoom] = useState<RoomSummary | null>(null);
+  const [renameTargetRoom, setRenameTargetRoom] = useState<RoomSummary | null>(null);
+  const [inviteTargetRoom, setInviteTargetRoom] = useState<RoomSummary | null>(null);
+  const hasLoadedInitialRef = useRef(false);
 
-  const loadRooms = async () => {
-    setLoading(true);
-    try {
-      const data = await apiFetch<{ rooms: RoomSummary[] }>('/api/rooms');
-      setRooms(data.rooms);
-    } catch (err) {
-      onNotify(err instanceof ApiError ? err.message : 'Failed to load rooms.', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const loadRooms = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const data = await apiFetch<{ rooms: RoomSummary[] }>('/api/rooms');
+        setRooms(data.rooms);
+      } catch (err) {
+        onNotify(err instanceof ApiError ? err.message : 'Failed to load rooms.', 'error');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
-    void loadRooms();
-  }, []);
+    const isSilentRefresh = hasLoadedInitialRef.current;
+    hasLoadedInitialRef.current = true;
+    void loadRooms(isSilentRefresh);
+  }, [loadRooms, roomsRevision]);
 
   const handleCreateRoom = async (e: FormEvent) => {
     e.preventDefault();
@@ -80,14 +102,12 @@ export function LobbyView({
         method: 'POST',
         body: JSON.stringify({
           name: roomName.trim(),
-          password: roomPassword.trim() || undefined,
           controlMode,
         }),
       });
       setRoomName('');
-      setRoomPassword('');
-      onNotify(`Created room "${data.room.name}" (${data.room.code}).`, 'success');
-      onEnterRoom(data.room.code, roomPassword.trim() || undefined);
+      onNotify(`Created invite-only room "${data.room.name}" (${data.room.code}).`, 'success');
+      onEnterRoom(data.room.code);
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : 'Failed to create room.', 'error');
     } finally {
@@ -106,7 +126,7 @@ export function LobbyView({
       onNotify('Enter a room code or paste a room link.', 'warning');
       return;
     }
-    onEnterRoom(cleaned, joinPassword.trim() || undefined);
+    onEnterRoom(cleaned);
   };
 
   const handleDeleteRoom = async (room: RoomSummary) => {
@@ -117,6 +137,13 @@ export function LobbyView({
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : 'Could not delete room.', 'error');
     }
+  };
+
+  const handleRenameFromLobby = async (room: RoomSummary, nextName: string) => {
+    await onRenameRoom(room.code, nextName);
+    setRooms((prev) =>
+      prev.map((r) => (r.code === room.code ? { ...r, name: nextName } : r))
+    );
   };
 
   return (
@@ -172,12 +199,6 @@ export function LobbyView({
                     <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
                       {invite.roomCode}
                     </span>
-                    {invite.hasPassword && (
-                      <Lock
-                        className="h-3 w-3 shrink-0 text-slate-400"
-                        aria-label="Password protected"
-                      />
-                    )}
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     Invited by{' '}
@@ -249,23 +270,6 @@ export function LobbyView({
                 />
               </div>
 
-              <div>
-                <label
-                  htmlFor="join-room-password"
-                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400"
-                >
-                  Password (if required)
-                </label>
-                <input
-                  id="join-room-password"
-                  type="password"
-                  value={joinPassword}
-                  onChange={(e) => setJoinPassword(e.target.value)}
-                  placeholder="Optional room password"
-                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
-                />
-              </div>
-
               <button
                 type="submit"
                 className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-slate-300 bg-slate-900 px-4 text-sm font-semibold text-white transition-colors hover:bg-slate-800 dark:border-[#2A3347] dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
@@ -286,6 +290,9 @@ export function LobbyView({
             >
               Create a new room
             </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Rooms are invite-only by the creator. Invited members and admins can see and join them.
+            </p>
             <form onSubmit={handleCreateRoom} className="mt-4 space-y-4">
               <div>
                 <label
@@ -303,24 +310,6 @@ export function LobbyView({
                   value={roomName}
                   onChange={(e) => setRoomName(e.target.value)}
                   placeholder="e.g. Friday Vinyl Session"
-                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="create-room-password"
-                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400"
-                >
-                  Room password (optional)
-                </label>
-                <input
-                  id="create-room-password"
-                  type="password"
-                  maxLength={64}
-                  value={roomPassword}
-                  onChange={(e) => setRoomPassword(e.target.value)}
-                  placeholder="Leave blank for open invite code"
                   className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
                 />
               </div>
@@ -382,16 +371,24 @@ export function LobbyView({
 
           <section
             aria-labelledby="active-rooms-heading"
+            data-testid="lobby-rooms-section"
             className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-[#242C3D] dark:bg-[#131822]"
           >
-          <div className="mb-4 flex items-center justify-between">
-            <h2
-              id="active-rooms-heading"
-              className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
-            >
-              Saved Rooms
-            </h2>
-            <span className="text-xs text-slate-500 tabular-nums dark:text-slate-400">
+          <div className="mb-4 flex items-start justify-between gap-3">
+            <div>
+              <h2
+                id="active-rooms-heading"
+                className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+              >
+                {user.role === 'admin' ? 'All Rooms (Admin)' : 'Your Rooms'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {user.role === 'admin'
+                  ? 'All invite-only listening rooms across PulseRoom.'
+                  : 'Invite-only rooms you created, joined, or were invited to.'}
+              </p>
+            </div>
+            <span className="shrink-0 text-xs text-slate-500 tabular-nums dark:text-slate-400">
               {rooms.length} {rooms.length === 1 ? 'room' : 'rooms'}
             </span>
           </div>
@@ -411,33 +408,61 @@ export function LobbyView({
                 <Music2 className="h-6 w-6" aria-hidden="true" />
               </div>
               <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                No rooms created yet
+                No accessible rooms yet
               </p>
               <p className="mt-1 max-w-xs text-xs text-slate-500 dark:text-slate-400">
-                Create the first listening room on the left to start queueing YouTube or Spotify
-                tracks together.
+                Create your own invite-only room on the left or wait for a room creator to invite you.
               </p>
             </div>
           ) : (
             <ul className="divide-y divide-slate-200 dark:divide-[#1E2636]">
               {rooms.map((room) => {
                 const canDelete =
-                  user.role === 'admin' || user.username.toLowerCase() === room.hostUsername.toLowerCase();
+                  room.canDelete ??
+                  (user.role === 'admin' ||
+                    user.username.toLowerCase() === room.hostUsername.toLowerCase());
+                const canRename =
+                  room.canRename ??
+                  (user.role === 'admin' ||
+                    user.username.toLowerCase() === room.hostUsername.toLowerCase());
+                const canInvite =
+                  room.canInvite ??
+                  (user.role === 'admin' ||
+                    user.username.toLowerCase() === room.hostUsername.toLowerCase());
+                const accessLabel =
+                  room.accessStatus === 'created'
+                    ? 'Created by you'
+                    : room.accessStatus === 'invited'
+                      ? 'Invited'
+                      : room.accessStatus === 'joined'
+                        ? 'Joined'
+                        : null;
+
                 return (
                   <li
                     key={room.code}
+                    data-testid={`lobby-room-${room.code}`}
                     className="flex flex-wrap items-center justify-between gap-4 py-4 first:pt-1 last:pb-1"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <h3 className="truncate font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                        <h3
+                          data-testid={`lobby-room-name-${room.code}`}
+                          className="truncate font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+                        >
                           {room.name}
                         </h3>
-                        {room.hasPassword && (
-                          <Lock
-                            className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                            aria-label="Password protected"
-                          />
+                        {canRename && (
+                          <button
+                            type="button"
+                            data-testid={`lobby-rename-room-${room.code}`}
+                            onClick={() => setRenameTargetRoom(room)}
+                            aria-label={`Rename room ${room.name}`}
+                            title="Rename room"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-orange-600 dark:text-slate-500 dark:hover:bg-[#1A202E] dark:hover:text-orange-400"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
                         )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
@@ -446,6 +471,14 @@ export function LobbyView({
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>Host: {room.hostUsername}</span>
+                        {accessLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-medium text-slate-700 dark:text-slate-300">
+                              {accessLabel}
+                            </span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span className="inline-flex items-center gap-1 tabular-nums">
                           <Users className="h-3 w-3" aria-hidden="true" />
@@ -462,7 +495,7 @@ export function LobbyView({
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
                       {canDelete && (
                         <button
                           type="button"
@@ -471,6 +504,19 @@ export function LobbyView({
                           className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                         >
                           <Trash2 className="h-4 w-4" />
+                        </button>
+                      )}
+                      {canInvite && (
+                        <button
+                          type="button"
+                          data-testid={`lobby-invite-room-${room.code}`}
+                          onClick={() => setInviteTargetRoom(room)}
+                          aria-label={`Invite users to ${room.name}`}
+                          title={`Invite users to ${room.name}`}
+                          className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#1A202E] dark:text-slate-200 dark:hover:bg-[#242C3D]"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          Invite
                         </button>
                       )}
                       {room.canAddToQueue && (
@@ -487,6 +533,7 @@ export function LobbyView({
                       )}
                       <button
                         type="button"
+                        data-testid={`lobby-enter-room-${room.code}`}
                         onClick={() => onEnterRoom(room.code)}
                         className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl bg-orange-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-orange-500"
                       >
@@ -511,6 +558,24 @@ export function LobbyView({
           importProgress={null}
           onClose={() => setQueueTargetRoom(null)}
           onNotify={onNotify}
+        />
+      )}
+
+      {renameTargetRoom && (
+        <RenameRoomModal
+          roomCode={renameTargetRoom.code}
+          currentName={renameTargetRoom.name}
+          onSave={(nextName) => handleRenameFromLobby(renameTargetRoom, nextName)}
+          onClose={() => setRenameTargetRoom(null)}
+        />
+      )}
+
+      {inviteTargetRoom && (
+        <InviteRoomModal
+          roomCode={inviteTargetRoom.code}
+          roomName={inviteTargetRoom.name}
+          onNotify={onNotify}
+          onClose={() => setInviteTargetRoom(null)}
         />
       )}
     </main>

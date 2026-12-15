@@ -11,11 +11,12 @@ import {
   canControlPlayback,
   canKickMember,
   canManageRoom,
+  canRenameRoom,
 } from './permissions';
 import { roomManager, type RoomRuntime } from './roomManager';
 import { pickAutoplayTracksForRoom } from './autoplayService';
 import { countAutoplayQueueTracks } from '../shared/queueOrder';
-import { normalizeReactionEmoji } from '../shared/validation';
+import { normalizeReactionEmoji, validateRoomName } from '../shared/validation';
 import {
   evaluateAutoPauseDecision,
   shouldAutoResumeOnAudioJoin,
@@ -136,6 +137,10 @@ const kickSchema = z.object({
   targetUserId: z.number().int().positive(),
 });
 
+const renameRoomSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+});
+
 const lyricTagSchema = z.object({
   verseText: z.string().trim().min(1).max(360),
   trackTitle: z.string().trim().min(1).max(160),
@@ -210,9 +215,38 @@ const lastRoomActivitySummary = new Map<string, string>();
 
 export function broadcastOnlineDirectory(): void {
   if (!ioInstance) return;
-  ioInstance.emit('presence:directory', {
-    members: roomManager.getOnlineMembersDirectory(),
+  for (const s of ioInstance.sockets.sockets.values()) {
+    const viewer = (s.data as SocketData | undefined)?.user;
+    if (!viewer) continue;
+    s.emit('presence:directory', {
+      members: roomManager.getOnlineMembersDirectoryForViewer(viewer),
+    });
+  }
+}
+
+export function broadcastRoomsUpdated(targetUserIds?: number[]): void {
+  if (!ioInstance) return;
+  if (!targetUserIds) {
+    ioInstance.emit('rooms:updated', { at: Date.now() });
+    return;
+  }
+  const seen = new Set<string>();
+  for (const userId of targetUserIds) {
+    for (const sid of roomManager.getSocketIdsForUser(userId)) {
+      if (seen.has(sid)) continue;
+      seen.add(sid);
+      ioInstance.to(sid).emit('rooms:updated', { at: Date.now() });
+    }
+  }
+}
+
+export function broadcastRoomRenamed(room: RoomRuntime): void {
+  if (!ioInstance) return;
+  ioInstance.to(getRoomChannel(room.code)).emit('room:renamed', {
+    roomCode: room.code,
+    name: room.name,
   });
+  broadcastRoomsUpdated();
 }
 
 export function broadcastRoomPlayback(room: RoomRuntime): void {
@@ -301,6 +335,7 @@ export function broadcastRoomListeners(room: RoomRuntime): void {
   if (!ioInstance) return;
   ioInstance.to(getRoomChannel(room.code)).emit('room:listeners', {
     listeners: roomManager.getListeners(room),
+    offlineMembers: roomManager.getOfflineMembers(room),
     controlMode: room.controlMode,
   });
 }
@@ -350,6 +385,14 @@ export function emitRoomInviteToUser(inviteeUserId: number, invite: RoomInvite):
   const socketIds = roomManager.getSocketIdsForUser(inviteeUserId);
   for (const sid of socketIds) {
     ioInstance.to(sid).emit('room:invite_received', { invite });
+  }
+}
+
+export function emitRoomInviteRevokedToUser(inviteeUserId: number, roomCode: string): void {
+  if (!ioInstance) return;
+  const socketIds = roomManager.getSocketIdsForUser(inviteeUserId);
+  for (const sid of socketIds) {
+    ioInstance.to(sid).emit('room:invite_revoked', { roomCode });
   }
 }
 
@@ -613,7 +656,7 @@ export function attachSocketServer(
     const user = socket.data.user;
     roomManager.registerSocket(socket.id, user);
     socket.emit('presence:directory', {
-      members: roomManager.getOnlineMembersDirectory(),
+      members: roomManager.getOnlineMembersDirectoryForViewer(user),
     });
     socket.emit('presence:my_status', {
       status: roomManager.getUserStatusPreference(user.id),
@@ -644,7 +687,7 @@ export function attachSocketServer(
       if (typeof ack === 'function') {
         ack({
           ok: true,
-          members: roomManager.getOnlineMembersDirectory(),
+          members: roomManager.getOnlineMembersDirectoryForViewer(socket.data.user),
           outgoingRoomCodes: roomManager.listOutgoingJoinRequestRoomCodes(socket.data.user.id),
           myStatus: roomManager.getUserStatusPreference(socket.data.user.id),
         });
@@ -761,6 +804,10 @@ export function attachSocketServer(
               action: result.action,
               responderUsername: socket.data.user.username,
             });
+          }
+
+          if (result.action === 'approve') {
+            broadcastRoomsUpdated([result.request.requesterUserId]);
           }
 
           ack?.({ ok: true, action: result.action, request: result.request });
@@ -1624,6 +1671,41 @@ export function attachSocketServer(
       }
     });
 
+    socket.on('room:rename', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
+      try {
+        const ctx = await getAuthorizedRoomContext(socket);
+        if (!ctx) return ack?.({ ok: false, error: 'Not in a room.' });
+
+        if (
+          !canRenameRoom({
+            actorUserId: user.id,
+            actorGlobalRole: user.role,
+            roomHostUserId: ctx.room.hostUserId,
+          })
+        ) {
+          return ack?.({ ok: false, error: 'Only the room creator or an administrator can rename this room.' });
+        }
+
+        const parsed = renameRoomSchema.safeParse(rawPayload);
+        if (!parsed.success) {
+          return ack?.({ ok: false, error: 'Enter a room name (2–60 characters).' });
+        }
+
+        const check = validateRoomName(parsed.data.name);
+        if (!check.ok) {
+          return ack?.({ ok: false, error: check.error });
+        }
+
+        const updatedName = await roomManager.renameRoom(ctx.room, check.name);
+        broadcastRoomRenamed(ctx.room);
+        broadcastOnlineDirectory();
+        broadcastRoomToast(ctx.room.code, `Room renamed to "${updatedName}".`, 'info');
+        ack?.({ ok: true, name: updatedName });
+      } catch (err) {
+        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Failed to rename room.' });
+      }
+    });
+
     socket.on('member:kick', async (rawPayload: unknown, ack?: (resp: unknown) => void) => {
       try {
         const ctx = await getAuthorizedRoomContext(socket);
@@ -1647,20 +1729,33 @@ export function attachSocketServer(
         }
 
         const kickedSocketIds = await roomManager.kickMember(ctx.room, target.userId);
+        const notifiedSocketIds = new Set<string>();
         for (const sid of kickedSocketIds) {
+          notifiedSocketIds.add(sid);
           const targetSocket = io.sockets.sockets.get(sid);
           if (targetSocket) {
             targetSocket.leave(getRoomChannel(ctx.room.code));
             (targetSocket.data as SocketData).roomCode = null;
             targetSocket.emit('room:kicked', {
               roomCode: ctx.room.code,
+              roomName: ctx.room.name,
               reason: 'You were removed from the room by the host.',
             });
           }
         }
+        // Also notify any other active tabs of the kicked user (e.g. sitting in Lobby)
+        for (const sid of roomManager.getSocketIdsForUser(target.userId)) {
+          if (notifiedSocketIds.has(sid)) continue;
+          io.to(sid).emit('room:kicked', {
+            roomCode: ctx.room.code,
+            roomName: ctx.room.name,
+            reason: 'You were removed from the room by the host.',
+          });
+        }
         broadcastRoomListeners(ctx.room);
         scheduleRoomAutoPauseCheck(ctx.room, { immediateIfEmpty: true });
         broadcastOnlineDirectory();
+        broadcastRoomsUpdated([target.userId]);
         broadcastRoomToast(ctx.room.code, `${target.username} was removed from the room.`, 'warning');
         ack?.({ ok: true });
       } catch (err) {

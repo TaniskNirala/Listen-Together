@@ -9,6 +9,7 @@ import {
   normalizeReactionEmoji,
   type SpecialReactionDefinition,
 } from '../shared/validation';
+import { EmojiGlyph } from './EmojiGlyph';
 import { getSpecialReactionTheme } from './reactionStyles';
 
 const RECENT_REACTIONS_STORAGE_KEY = 'pulseroom-recent-reactions';
@@ -41,10 +42,10 @@ function SpecialReactionCard({
         popped ? 'scale-105 ring-2 ring-rose-400/60' : ''
       }`}
     >
-      <span className="font-emoji relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/75 text-base shadow-sm dark:bg-slate-950/60">
-        <span>{special.emoji}</span>
-        <span className="absolute -right-1 -top-1 text-[10px] leading-none">
-          {special.accentEmoji}
+      <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/75 shadow-sm dark:bg-slate-950/60">
+        <EmojiGlyph emoji={special.emoji} className="h-4 w-4" decorative />
+        <span className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center">
+          <EmojiGlyph emoji={special.accentEmoji} className="h-3 w-3" decorative />
         </span>
       </span>
       <span className="min-w-0 flex-1">
@@ -151,11 +152,11 @@ export function ReactionPicker({
           type="button"
           onClick={() => triggerReaction(emoji)}
           aria-label={`React with ${emoji}`}
-          className={`${compact && idx >= 4 ? 'hidden sm:flex' : 'flex'} ${buttonSize} font-emoji items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
+          className={`${compact && idx >= 4 ? 'hidden sm:flex' : 'flex'} ${buttonSize} items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1A202E] ${
             lastPopped === emoji ? 'scale-125 bg-orange-500/15' : ''
           }`}
         >
-          <span>{emoji}</span>
+          <EmojiGlyph emoji={emoji} className={compact ? 'h-4 w-4 sm:h-[18px] sm:w-[18px]' : 'h-[18px] w-[18px]'} decorative />
         </button>
       ))}
 
@@ -295,9 +296,7 @@ export function ReactionPicker({
                             lastPopped === emoji ? 'scale-110 ring-1 ring-rose-400' : ''
                           }`}
                         >
-                          <span className="font-emoji text-sm leading-none">
-                            {special.emoji}
-                          </span>
+                          <EmojiGlyph emoji={special.emoji} className="h-4 w-4" decorative />
                           <span className="mt-0.5 max-w-[36px] truncate text-[8px] font-bold leading-none">
                             {special.shortLabel}
                           </span>
@@ -310,11 +309,11 @@ export function ReactionPicker({
                         type="button"
                         onClick={() => triggerReaction(emoji)}
                         aria-label={`React with recent ${emoji}`}
-                        className={`font-emoji flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
+                        className={`flex h-10 w-10 items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
                           lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
                         }`}
                       >
-                        <span>{emoji}</span>
+                        <EmojiGlyph emoji={emoji} className="h-5 w-5" decorative />
                       </button>
                     );
                   })}
@@ -334,11 +333,11 @@ export function ReactionPicker({
                       type="button"
                       onClick={() => triggerReaction(emoji)}
                       aria-label={`React with ${emoji}`}
-                      className={`font-emoji flex h-10 w-10 items-center justify-center rounded-lg text-xl transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
+                      className={`flex h-10 w-10 items-center justify-center rounded-lg transition-transform hover:scale-110 hover:bg-slate-100 active:scale-125 dark:hover:bg-[#1E2636] ${
                         lastPopped === emoji ? 'scale-125 bg-orange-500/20' : ''
                       }`}
                     >
-                      <span>{emoji}</span>
+                      <EmojiGlyph emoji={emoji} className="h-5 w-5" decorative />
                     </button>
                   ))}
                 </div>

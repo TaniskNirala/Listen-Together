@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Loader2, Lock } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import { apiFetch, ApiError } from './lib/api';
 import { disconnectSocket, getSocket } from './lib/socket';
 import {
@@ -62,6 +62,7 @@ import type {
   RoomInvite,
   RoomJoinRequest,
   RoomListener,
+  RoomOfflineMember,
   RoomPlaybackState,
   RoomRole,
   Track,
@@ -90,8 +91,7 @@ export default function App() {
 
   const [activeRoom, setActiveRoom] = useState<RoomFullState | null>(null);
   const [pendingRoomCode, setPendingRoomCode] = useState<string | null>(() => readRoomCodeFromUrl());
-  const [passwordPromptCode, setPasswordPromptCode] = useState<string | null>(null);
-  const [roomPasswordDraft, setRoomPasswordDraft] = useState('');
+  const [roomsRevision, setRoomsRevision] = useState(0);
   const [reactions, setReactions] = useState<ReactionEvent[]>([]);
   const [importProgress, setImportProgress] = useState<PlaylistImportProgress | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -128,7 +128,6 @@ export default function App() {
   );
 
   const activeRoomCodeRef = useRef<string | null>(null);
-  const activeRoomPasswordRef = useRef<string | undefined>(undefined);
   const latestPresenceRef = useRef<{ tabActive: boolean; inChat: boolean; audioJoined?: boolean }>({
     tabActive: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
     inChat: false,
@@ -236,10 +235,9 @@ export default function App() {
   }, [notify]);
 
   const joinRoomViaSocket = useCallback(
-    (code: string, password?: string, inviteId?: number) => {
+    (code: string, inviteId?: number) => {
       const s = getSocket();
       const normalized = code.trim().toUpperCase();
-      activeRoomPasswordRef.current = password;
 
       if (!s.connected) {
         setPendingRoomCode(normalized);
@@ -254,7 +252,6 @@ export default function App() {
         'room:join',
         {
           code: normalized,
-          password,
           inviteId,
           tabActive: isVisible,
           inChat: isVisible && isRejoiningSameRoom ? latestPresenceRef.current.inChat : false,
@@ -265,20 +262,18 @@ export default function App() {
             return;
           }
           if (!resp.ok) {
-            if (resp.code === 'PASSWORD_REQUIRED') {
-              setPasswordPromptCode(normalized);
-              setRoomPasswordDraft('');
-              return;
-            }
             notify(resp.error || 'Could not join room.', 'error');
             setPendingRoomCode(null);
+            if (window.location.pathname.startsWith('/room/')) {
+              window.history.replaceState(null, '', '/');
+            }
             return;
           }
           if (resp.state) {
-            setPasswordPromptCode(null);
             setPendingRoomCode(null);
             setActiveRoom(resp.state);
             setPendingInvites((prev) => prev.filter((inv) => inv.roomCode !== resp.state!.code));
+            setRoomsRevision((n) => n + 1);
             setActiveView('room');
             if (window.location.pathname !== `/room/${resp.state.code}`) {
               window.history.replaceState(null, '', `/room/${resp.state.code}`);
@@ -359,7 +354,7 @@ export default function App() {
       // Automatically rejoin room & resync full state after reconnect / server cold-start
       const codeToJoin = activeRoomCodeRef.current || pendingRoomCode;
       if (codeToJoin) {
-        joinRoomViaSocket(codeToJoin, activeRoomPasswordRef.current);
+        joinRoomViaSocket(codeToJoin);
       }
     };
 
@@ -405,6 +400,7 @@ export default function App() {
 
     const onListenersUpdate = (payload: {
       listeners: RoomListener[];
+      offlineMembers?: RoomOfflineMember[];
       controlMode: ControlMode;
     }) => {
       setActiveRoom((prev) =>
@@ -412,6 +408,7 @@ export default function App() {
           ? {
               ...prev,
               listeners: payload.listeners,
+              offlineMembers: payload.offlineMembers ?? prev.offlineMembers ?? [],
               controlMode: payload.controlMode,
             }
           : prev
@@ -568,11 +565,37 @@ export default function App() {
       }
     };
 
-    const onRoomKicked = (payload: { reason?: string }) => {
-      setActiveRoom(null);
-      setActiveView('lobby');
-      window.history.replaceState(null, '', '/');
+    const onRoomKicked = (payload: { roomCode?: string; roomName?: string; reason?: string }) => {
+      const kickedCode = payload?.roomCode?.toUpperCase() || null;
+      const inKickedRoom =
+        !kickedCode ||
+        (activeRoomCodeRef.current && activeRoomCodeRef.current.toUpperCase() === kickedCode);
+      if (inKickedRoom) {
+        setActiveRoom(null);
+        setIncomingJoinRequests([]);
+        setActiveView('lobby');
+        window.history.replaceState(null, '', '/');
+      }
+      if (kickedCode) {
+        setPendingInvites((prev) =>
+          prev.filter((inv) => inv.roomCode.toUpperCase() !== kickedCode)
+        );
+      }
+      setRoomsRevision((n) => n + 1);
       notify(payload.reason || 'You were removed from the room.', 'warning');
+    };
+
+    const onRoomRenamed = (payload: { roomCode?: string; name?: string }) => {
+      if (!payload?.roomCode || !payload?.name) return;
+      const normalized = payload.roomCode.toUpperCase();
+      setActiveRoom((prev) =>
+        prev && prev.code === normalized ? { ...prev, name: payload.name! } : prev
+      );
+      setRoomsRevision((n) => n + 1);
+    };
+
+    const onRoomsUpdated = () => {
+      setRoomsRevision((n) => n + 1);
     };
 
     const onAuthRevoked = (payload: { reason?: string }) => {
@@ -606,6 +629,7 @@ export default function App() {
         invite,
         ...prev.filter((item) => item.id !== invite.id && item.roomCode !== invite.roomCode),
       ]);
+      setRoomsRevision((n) => n + 1);
       const now = Date.now();
       if (
         myStatusRef.current.availability !== 'dnd' &&
@@ -620,6 +644,14 @@ export default function App() {
           lastSoundAtRef.current = now;
         }
       }
+    };
+
+    const onRoomInviteRevoked = (payload: { roomCode?: string }) => {
+      const code = payload?.roomCode?.toUpperCase();
+      if (code) {
+        setPendingInvites((prev) => prev.filter((item) => item.roomCode.toUpperCase() !== code));
+      }
+      setRoomsRevision((n) => n + 1);
     };
 
     const onPresenceDirectory = (payload: { members?: OnlineMemberPresence[] }) => {
@@ -768,6 +800,9 @@ export default function App() {
     s.on('room:likes', onRoomLikesUpdate);
     s.on('room:all_time_history_updated', onRoomAllTimeHistoryUpdated);
     s.on('room:invite_received', onRoomInviteReceived);
+    s.on('room:invite_revoked', onRoomInviteRevoked);
+    s.on('room:renamed', onRoomRenamed);
+    s.on('rooms:updated', onRoomsUpdated);
     s.on('room:my_role', onMyRole);
     s.on('chat:message', onChatMessage);
     s.on('chat:message_edited', onChatMessageEdited);
@@ -810,6 +845,9 @@ export default function App() {
       s.off('room:likes', onRoomLikesUpdate);
       s.off('room:all_time_history_updated', onRoomAllTimeHistoryUpdated);
       s.off('room:invite_received', onRoomInviteReceived);
+      s.off('room:invite_revoked', onRoomInviteRevoked);
+      s.off('room:renamed', onRoomRenamed);
+      s.off('rooms:updated', onRoomsUpdated);
       s.off('room:my_role', onMyRole);
       s.off('chat:message', onChatMessage);
       s.off('chat:message_edited', onChatMessageEdited);
@@ -995,7 +1033,6 @@ export default function App() {
     setIncomingJoinRequests([]);
     setAutoplayLoading(false);
     setReactions([]);
-    activeRoomPasswordRef.current = undefined;
     latestPresenceRef.current = {
       tabActive: typeof document === 'undefined' ? true : document.visibilityState === 'visible',
       inChat: false,
@@ -1014,6 +1051,27 @@ export default function App() {
     notify(`Username updated to "${data.user.username}".`, 'success');
   };
 
+  const handleRenameRoom = useCallback(
+    async (roomCode: string, nextName: string) => {
+      const normalized = roomCode.trim().toUpperCase();
+      const data = await apiFetch<{ ok: boolean; room: { code: string; name: string } }>(
+        `/api/rooms/${encodeURIComponent(normalized)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ name: nextName }),
+        }
+      );
+      setActiveRoom((prev) =>
+        prev && prev.code === normalized ? { ...prev, name: data.room.name } : prev
+      );
+      setRoomsRevision((n) => n + 1);
+      if (activeRoomCodeRef.current?.toUpperCase() !== normalized) {
+        notify(`Room renamed to "${data.room.name}".`, 'success');
+      }
+    },
+    [notify]
+  );
+
   const handleAcceptInvite = useCallback(
     async (invite: RoomInvite) => {
       setPendingInvites((prev) => prev.filter((item) => item.id !== invite.id));
@@ -1025,7 +1083,7 @@ export default function App() {
       } catch {
         // Still attempt socket join with inviteId in case invite was already accepted
       }
-      joinRoomViaSocket(invite.roomCode, undefined, invite.id);
+      joinRoomViaSocket(invite.roomCode, invite.id);
     },
     [joinRoomViaSocket]
   );
@@ -1221,12 +1279,6 @@ export default function App() {
     ]
   );
 
-  const handlePasswordPromptSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!passwordPromptCode) return;
-    joinRoomViaSocket(passwordPromptCode, roomPasswordDraft);
-  };
-
   if (booting) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] dark:bg-[#0B0E14]">
@@ -1365,12 +1417,14 @@ export default function App() {
           onDeclineJoinRequest={(req) => handleRespondJoinRequest(req, 'decline')}
           notificationSoundEnabled={notificationSoundEnabled}
           onToggleNotificationSound={handleToggleNotificationSound}
+          onRenameRoom={(name) => handleRenameRoom(activeRoom.code, name)}
           onNotify={notify}
         />
       ) : (
         <LobbyView
           user={user}
           activeRoomCode={activeRoom?.code ?? null}
+          roomsRevision={roomsRevision}
           myStatus={myStatus}
           onlineMembers={onlineMembers}
           outgoingJoinRequestCodes={outgoingJoinRequestCodes}
@@ -1379,63 +1433,10 @@ export default function App() {
           onDeclineInvite={(invite) => void handleDeclineInvite(invite)}
           onRequestJoinRoom={handleRequestJoinRoom}
           onUpdateStatus={handleUpdateMyStatus}
-          onEnterRoom={(code, password) => joinRoomViaSocket(code, password)}
+          onEnterRoom={(code) => joinRoomViaSocket(code)}
+          onRenameRoom={handleRenameRoom}
           onNotify={notify}
         />
-      )}
-
-      {/* Room Password Dialog */}
-      {passwordPromptCode && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="room-password-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
-        >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-[#242C3D] dark:bg-[#131822]">
-            <div className="mb-3 flex items-center gap-2.5">
-              <Lock className="h-5 w-5 text-orange-500" aria-hidden="true" />
-              <h2
-                id="room-password-title"
-                className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100"
-              >
-                Password required ({passwordPromptCode})
-              </h2>
-            </div>
-            <form onSubmit={handlePasswordPromptSubmit} className="space-y-4">
-              <div>
-                <label htmlFor="prompt-room-pw" className="sr-only">
-                  Room password
-                </label>
-                <input
-                  id="prompt-room-pw"
-                  type="password"
-                  required
-                  autoFocus
-                  value={roomPasswordDraft}
-                  onChange={(e) => setRoomPasswordDraft(e.target.value)}
-                  placeholder="Enter room password"
-                  className="h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 focus:border-orange-500 focus:outline-none focus:ring-2 focus:ring-orange-500/20 dark:border-[#2A3347] dark:bg-[#0B0E14] dark:text-slate-100"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPasswordPromptCode(null)}
-                  className="h-10 rounded-xl border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-[#242C3D] dark:text-slate-300 dark:hover:bg-[#1A202E]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="h-10 rounded-xl bg-orange-600 px-4 text-sm font-semibold text-white hover:bg-orange-500"
-                >
-                  Unlock room
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
       )}
 
       {/* Change Own Username Dialog */}

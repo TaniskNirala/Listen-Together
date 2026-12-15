@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Minimize2,
   Pause,
+  Pencil,
   Play,
   Plus,
   Radio,
@@ -65,8 +66,10 @@ import { InviteRoomModal } from './InviteRoomModal';
 import { ListenersPanel } from './ListenersPanel';
 import { PlaybackControlsPopover } from './PlaybackControlsPopover';
 import { QueuePanel } from './QueuePanel';
+import { EmojiGlyph } from './EmojiGlyph';
 import { ReactionPicker } from './ReactionPicker';
 import { getReactionBurstVisuals, getSpecialReactionTheme } from './reactionStyles';
+import { RenameRoomModal } from './RenameRoomModal';
 import { SendToRoomModal } from './SendToRoomModal';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 
@@ -138,6 +141,7 @@ interface RoomViewProps {
   onDeclineJoinRequest: (request: RoomJoinRequest) => void;
   notificationSoundEnabled: boolean;
   onToggleNotificationSound: () => void;
+  onRenameRoom: (name: string) => Promise<void>;
   onNotify: (message: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -189,6 +193,7 @@ export function RoomView({
   onDeclineJoinRequest,
   notificationSoundEnabled,
   onToggleNotificationSound,
+  onRenameRoom,
   onNotify,
 }: RoomViewProps) {
   const { resolveName } = useNicknames();
@@ -200,6 +205,7 @@ export function RoomView({
   const [showAddModal, setShowAddModal] = useState(false);
   const [showAutoplayModal, setShowAutoplayModal] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [showRenameRoomModal, setShowRenameRoomModal] = useState(false);
   const [sendToRoomTrack, setSendToRoomTrack] = useState<Pick<
     Track,
     'youtubeId' | 'title' | 'artist' | 'durationSec' | 'thumbnailUrl'
@@ -387,7 +393,7 @@ export function RoomView({
       ) {
         return;
       }
-      if (showAddModal || showInviteModal || showAutoplayModal) return;
+      if (showAddModal || showInviteModal || showAutoplayModal || showRenameRoomModal) return;
 
       if ((e.key === 'v' || e.key === 'V') && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
@@ -430,6 +436,7 @@ export function RoomView({
     showAddModal,
     showInviteModal,
     showAutoplayModal,
+    showRenameRoomModal,
     room.playback.isPlaying,
     onPlay,
     onPause,
@@ -474,9 +481,26 @@ export function RoomView({
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div className="min-w-0">
-            <h1 className="truncate font-display text-lg font-bold text-slate-900 sm:text-xl dark:text-slate-100">
-              {room.name}
-            </h1>
+            <div className="flex items-center gap-1.5">
+              <h1
+                data-testid="room-header-name"
+                className="truncate font-display text-lg font-bold text-slate-900 sm:text-xl dark:text-slate-100"
+              >
+                {room.name}
+              </h1>
+              {canManage && (
+                <button
+                  type="button"
+                  data-testid="room-rename-btn"
+                  onClick={() => setShowRenameRoomModal(true)}
+                  aria-label="Rename room"
+                  title="Rename room"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-orange-600 dark:text-slate-500 dark:hover:bg-[#1E2636] dark:hover:text-orange-400"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500 dark:text-slate-400">
               <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
                 {room.code}
@@ -492,15 +516,17 @@ export function RoomView({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            data-testid="open-invite-modal-btn"
-            onClick={() => setShowInviteModal(true)}
-            className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1A202E]"
-          >
-            <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
-            Invite
-          </button>
+          {canManage && (
+            <button
+              type="button"
+              data-testid="open-invite-modal-btn"
+              onClick={() => setShowInviteModal(true)}
+              className="inline-flex h-10 items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-[#242C3D] dark:bg-[#131822] dark:text-slate-200 dark:hover:bg-[#1A202E]"
+            >
+              <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              Invite
+            </button>
+          )}
 
           {canControl && (
             <button
@@ -702,24 +728,26 @@ export function RoomView({
                         />
                         <span
                           aria-hidden="true"
-                          className={`font-emoji pointer-events-none absolute left-2 top-1 text-sm leading-none ${leftParticleClass}`}
+                          className={`pointer-events-none absolute left-2 top-1 leading-none ${leftParticleClass}`}
                         >
-                          {special.accentEmoji}
+                          <EmojiGlyph emoji={special.accentEmoji} className="h-3.5 w-3.5" decorative />
                         </span>
                         <span
                           aria-hidden="true"
-                          className={`font-emoji pointer-events-none absolute right-2 top-1 text-sm leading-none ${rightParticleClass}`}
+                          className={`pointer-events-none absolute right-2 top-1 leading-none ${rightParticleClass}`}
                         >
-                          {visuals.rightParticle}
+                          <EmojiGlyph emoji={visuals.rightParticle} className="h-3.5 w-3.5" decorative />
                         </span>
                         {r.comboCount && r.comboCount >= 2 && (
                           <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                             ×{r.comboCount}
                           </span>
                         )}
-                        <div className="font-emoji relative flex items-center gap-1 text-2xl leading-none drop-shadow-sm">
-                          <span className={visuals.heroAnimClass}>{special.emoji}</span>
-                          <span className="text-xl">{special.accentEmoji}</span>
+                        <div className="relative flex items-center gap-1.5 leading-none drop-shadow-sm">
+                          <span className={visuals.heroAnimClass}>
+                            <EmojiGlyph emoji={special.emoji} className="h-6 w-6" decorative />
+                          </span>
+                          <EmojiGlyph emoji={special.accentEmoji} className="h-5 w-5" decorative />
                         </div>
                         <span className="mt-1 font-display text-xs font-bold tracking-wide text-white drop-shadow-sm">
                           {special.label}
@@ -742,23 +770,23 @@ export function RoomView({
                       />
                       <span
                         aria-hidden="true"
-                        className={`font-emoji pointer-events-none absolute left-1 top-1 text-xs leading-none ${leftParticleClass}`}
+                        className={`pointer-events-none absolute left-1 top-1 leading-none ${leftParticleClass}`}
                       >
-                        {visuals.leftParticle}
+                        <EmojiGlyph emoji={visuals.leftParticle} className="h-3 w-3" decorative />
                       </span>
                       <span
                         aria-hidden="true"
-                        className={`font-emoji pointer-events-none absolute right-1 top-1 text-xs leading-none ${rightParticleClass}`}
+                        className={`pointer-events-none absolute right-1 top-1 leading-none ${rightParticleClass}`}
                       >
-                        {visuals.rightParticle}
+                        <EmojiGlyph emoji={visuals.rightParticle} className="h-3 w-3" decorative />
                       </span>
                       {r.comboCount && r.comboCount >= 2 && (
                         <span className="absolute -right-2 -top-2 rounded-full bg-orange-600 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm tabular-nums">
                           ×{r.comboCount}
                         </span>
                       )}
-                      <span className={`font-emoji relative text-3xl leading-none drop-shadow-sm ${visuals.heroAnimClass}`}>
-                        {r.emoji}
+                      <span className={`relative leading-none drop-shadow-sm ${visuals.heroAnimClass}`}>
+                        <EmojiGlyph emoji={r.emoji} className="h-7 w-7" decorative />
                       </span>
                       <span className="mt-1 max-w-[96px] truncate text-[10px] font-medium text-slate-100">
                         {r.username}
@@ -1281,6 +1309,7 @@ export function RoomView({
             {(mobileTab === 'listeners' || (mobileTab === 'player' && sideTab === 'listeners')) && (
               <ListenersPanel
                 listeners={room.listeners}
+                offlineMembers={room.offlineMembers ?? []}
                 joinRequests={joinRequests}
                 currentUserId={user.id}
                 isAdmin={user.role === 'admin'}
@@ -1371,24 +1400,26 @@ export function RoomView({
                 />
                 <span
                   aria-hidden="true"
-                  className={`font-emoji pointer-events-none absolute left-1.5 top-1 text-xs leading-none ${leftParticleClass}`}
+                  className={`pointer-events-none absolute left-1.5 top-1 leading-none ${leftParticleClass}`}
                 >
-                  {special.accentEmoji}
+                  <EmojiGlyph emoji={special.accentEmoji} className="h-3 w-3" decorative />
                 </span>
                 <span
                   aria-hidden="true"
-                  className={`font-emoji pointer-events-none absolute right-1.5 top-1 text-xs leading-none ${rightParticleClass}`}
+                  className={`pointer-events-none absolute right-1.5 top-1 leading-none ${rightParticleClass}`}
                 >
-                  {visuals.rightParticle}
+                  <EmojiGlyph emoji={visuals.rightParticle} className="h-3 w-3" decorative />
                 </span>
                 {r.comboCount && r.comboCount >= 2 && (
                   <span className={`absolute -right-2 -top-2 rounded-full bg-white px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow-sm tabular-nums ${theme.burstBadgeClass}`}>
                     ×{r.comboCount}
                   </span>
                 )}
-                <div className="font-emoji relative flex items-center gap-1 text-xl leading-none">
-                  <span className={visuals.heroAnimClass}>{special.emoji}</span>
-                  <span className="text-base">{special.accentEmoji}</span>
+                <div className="relative flex items-center gap-1 leading-none">
+                  <span className={visuals.heroAnimClass}>
+                    <EmojiGlyph emoji={special.emoji} className="h-5 w-5" decorative />
+                  </span>
+                  <EmojiGlyph emoji={special.accentEmoji} className="h-4 w-4" decorative />
                 </div>
                 <span className="mt-1 font-display text-[11px] font-bold tracking-wide text-white">
                   {special.label}
@@ -1411,23 +1442,23 @@ export function RoomView({
               />
               <span
                 aria-hidden="true"
-                className={`font-emoji pointer-events-none absolute left-1 top-1 text-[11px] leading-none ${leftParticleClass}`}
+                className={`pointer-events-none absolute left-1 top-1 leading-none ${leftParticleClass}`}
               >
-                {visuals.leftParticle}
+                <EmojiGlyph emoji={visuals.leftParticle} className="h-3 w-3" decorative />
               </span>
               <span
                 aria-hidden="true"
-                className={`font-emoji pointer-events-none absolute right-1 top-1 text-[11px] leading-none ${rightParticleClass}`}
+                className={`pointer-events-none absolute right-1 top-1 leading-none ${rightParticleClass}`}
               >
-                {visuals.rightParticle}
+                <EmojiGlyph emoji={visuals.rightParticle} className="h-3 w-3" decorative />
               </span>
               {r.comboCount && r.comboCount >= 2 && (
                 <span className="absolute -right-2 -top-2 rounded-full bg-orange-600 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-white shadow-sm tabular-nums">
                   ×{r.comboCount}
                 </span>
               )}
-              <span className={`font-emoji relative text-2xl leading-none ${visuals.heroAnimClass}`}>
-                {r.emoji}
+              <span className={`relative leading-none ${visuals.heroAnimClass}`}>
+                <EmojiGlyph emoji={r.emoji} className="h-6 w-6" decorative />
               </span>
               <span className="mt-1 max-w-[84px] truncate text-[10px] font-medium text-slate-100">
                 {r.username}
@@ -1476,9 +1507,18 @@ export function RoomView({
         <InviteRoomModal
           roomCode={room.code}
           roomName={room.name}
-          hasPassword={room.hasPassword}
           onNotify={onNotify}
           onClose={() => setShowInviteModal(false)}
+        />
+      )}
+
+      {/* Rename Room Modal */}
+      {showRenameRoomModal && (
+        <RenameRoomModal
+          roomCode={room.code}
+          currentName={room.name}
+          onSave={onRenameRoom}
+          onClose={() => setShowRenameRoomModal(false)}
         />
       )}
     </main>

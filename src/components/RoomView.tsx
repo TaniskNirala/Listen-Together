@@ -762,7 +762,9 @@ export function RoomView({
                     <div
                       key={r.id}
                       data-testid="reaction-burst"
-                      className={`animate-reaction-float absolute bottom-4 flex flex-col items-center rounded-2xl border border-white/15 bg-slate-950/85 px-3 py-2 text-center shadow-xl backdrop-blur-md ${laneClass}`}
+                      className={`animate-reaction-float absolute bottom-4 flex flex-col items-center rounded-2xl border px-3 py-2 text-center backdrop-blur-md ${
+                        visuals.cardClass || 'border-white/15 bg-slate-950/85 shadow-xl'
+                      } ${laneClass}`}
                     >
                       <span
                         aria-hidden="true"
@@ -1434,7 +1436,9 @@ export function RoomView({
             <div
               key={r.id}
               data-testid="reaction-burst-mobile"
-              className={`animate-reaction-float absolute bottom-0 flex flex-col items-center rounded-2xl border border-white/15 bg-slate-950/85 px-2.5 py-1.5 text-center shadow-xl backdrop-blur-md ${laneClass}`}
+              className={`animate-reaction-float absolute bottom-0 flex flex-col items-center rounded-2xl border px-2.5 py-1.5 text-center backdrop-blur-md ${
+                visuals.cardClass || 'border-white/15 bg-slate-950/85 shadow-xl'
+              } ${laneClass}`}
             >
               <span
                 aria-hidden="true"

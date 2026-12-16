@@ -8,6 +8,7 @@ import {
   getBackgroundResumeRetryDelayMs,
   isAllowedAudioStreamUrl,
   MIN_FALLBACK_MATCH_SCORE,
+  pickBestYouTubeAudioFormat,
   sanitizeByteRangeHeader,
   scoreAudioFallbackCandidate,
 } from './backgroundPlayback';
@@ -184,4 +185,62 @@ test('scoreAudioFallbackCandidate accepts exact studio matches and hard-rejects 
     { title: 'Ed Sheeran - Shape of You (Official Music Video)', artist: 'Ed Sheeran', durationSec: 263 }
   );
   assert.equal(wrongDurScore, -1);
+
+  const wrongArtistScore = scoreAudioFallbackCandidate(
+    { title: 'Alone', subtitle: 'Marshmello', durationSec: 162 },
+    { title: 'Alone', artist: 'Alan Walker', durationSec: 161 }
+  );
+  assert.equal(wrongArtistScore, -1);
+
+  const fluteInstrumentalScore = scoreAudioFallbackCandidate(
+    { title: 'Kesariya (Flute Version)', subtitle: 'Instrumental BGM', durationSec: 268 },
+    { title: 'Kesariya - Brahmāstra', artist: 'Arijit Singh', durationSec: 268 }
+  );
+  assert.equal(fluteInstrumentalScore, -1);
+
+  const mashupTargetScore = scoreAudioFallbackCandidate(
+    { title: 'Tum Hi Ho', subtitle: 'Arijit Singh', durationSec: 262 },
+    { title: 'Tum Hi Ho (Slowed + Reverb) Lo-fi', artist: 'Chill Vibes', durationSec: 265 }
+  );
+  assert.equal(mashupTargetScore, -1);
+
+  const validArtistStripScore = scoreAudioFallbackCandidate(
+    { title: 'Shape of You', subtitle: 'Ed Sheeran - Divide', durationSec: 234 },
+    { title: 'Ed Sheeran - Shape of You (Official Music Video)', artist: 'Ed Sheeran', durationSec: 235 }
+  );
+  assert.ok(
+    validArtistStripScore >= MIN_FALLBACK_MATCH_SCORE,
+    `expected >= ${MIN_FALLBACK_MATCH_SCORE}, got ${validArtistStripScore}`
+  );
 });
+
+test('pickBestYouTubeAudioFormat skips surround/dubbed/HLS streams and prefers default stereo AAC', () => {
+  const picked = pickBestYouTubeAudioFormat([
+    {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=328',
+      mimeType: 'audio/mp4; codecs="ec-3"',
+      bitrate: 384000,
+      audioTrack: { displayName: 'English original', audioIsDefault: true },
+    },
+    {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140&lang=es',
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      bitrate: 128000,
+      audioTrack: { displayName: 'Spanish (AI dubbed)', audioIsDefault: false },
+    },
+    {
+      url: 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140&lang=en',
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      bitrate: 128000,
+      audioTrack: { displayName: 'English original', audioIsDefault: true },
+    },
+    {
+      url: 'https://rr1---sn-abc.googlevideo.com/manifest/hls_variant/playlist.m3u8',
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      bitrate: 160000,
+    },
+  ]);
+  assert.ok(picked);
+  assert.equal(picked.url, 'https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140&lang=en');
+});
+

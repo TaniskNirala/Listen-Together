@@ -8,9 +8,12 @@ import {
   computeTelegramChunkPlan,
   createTelegramTransferGate,
   formatServerError,
+  formatTelegramConnectError,
   formatTelegramTransferFailure,
   formatTelegramTransferSpeed,
+  isTelegramAccessTokenInvalidError,
   isTelegramChunkLimitError,
+  normalizeTelegramBotToken,
   parseTelegramFloodWaitSec,
   raceWithGateAndTimeout,
   selectTelegramDcCandidates,
@@ -268,4 +271,31 @@ test('formatServerError and collectErrorDetails unwrap AggregateError messages a
   );
   assert.equal(formatServerError(new Error('Connection terminated')), 'Connection terminated');
 });
+
+test('normalizeTelegramBotToken and buildTelegramBotTokenList strip quotes/prefixes and deduplicate', () => {
+  assert.equal(normalizeTelegramBotToken('"111:AAA"'), '111:AAA');
+  assert.equal(normalizeTelegramBotToken("TELEGRAM_BOT_TOKEN='111:AAA'"), '111:AAA');
+  assert.equal(normalizeTelegramBotToken('https://api.telegram.org/bot111:AAA'), '111:AAA');
+  assert.deepEqual(
+    buildTelegramBotTokenList('"111:AAA"', ' "222:BBB", 111:AAA ; https://api.telegram.org/bot333:CCC '),
+    ['111:AAA', '222:BBB', '333:CCC']
+  );
+});
+
+test('isTelegramAccessTokenInvalidError and formatTelegramConnectError provide actionable diagnostics', () => {
+  const err = new Error('400: ACCESS_TOKEN_INVALID (caused by auth.ImportBotAuthorization)');
+  assert.equal(isTelegramAccessTokenInvalidError(err), true);
+  assert.equal(isTelegramAccessTokenInvalidError(new Error('ETIMEDOUT')), false);
+
+  const formatted = formatTelegramConnectError(err);
+  assert.match(formatted, /ACCESS_TOKEN_INVALID/);
+  assert.match(formatted, /@BotFather/);
+  assert.match(formatted, /TELEGRAM_BOT_TOKEN/);
+
+  const apiErr = new Error('400: API_ID_INVALID');
+  assert.match(formatTelegramConnectError(apiErr), /TELEGRAM_API_ID/);
+
+  assert.equal(formatTelegramConnectError(new Error('ETIMEDOUT')), 'ETIMEDOUT');
+});
+
 

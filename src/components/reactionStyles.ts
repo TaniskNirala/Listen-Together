@@ -9,6 +9,7 @@ export interface ReactionBurstVisuals {
   leftParticle: string;
   rightParticle: string;
   isTearDrop?: boolean;
+  cardClass?: string;
 }
 
 export function getReactionAnimationClass(emoji: string): string {
@@ -60,6 +61,38 @@ export function getReactionBurstVisuals(emoji: string): ReactionBurstVisuals {
         ringClass: 'border-fuchsia-400/75 bg-fuchsia-500/20',
         leftParticle: '⚡',
         rightParticle: '💥',
+      };
+    case 'ghost':
+      return {
+        heroAnimClass: 'animate-burst-ghost',
+        ringClass: 'border-violet-300/75 bg-violet-400/20',
+        leftParticle: '🌫️',
+        rightParticle: '✨',
+        cardClass:
+          'border-violet-300/45 bg-gradient-to-br from-slate-950/95 via-indigo-950/90 to-cyan-950/90 shadow-[0_10px_28px_rgba(129,140,248,0.45)]',
+      };
+    case 'icecream':
+      return {
+        heroAnimClass: 'animate-burst-icecream',
+        ringClass: 'border-cyan-300/80 bg-cyan-300/20',
+        leftParticle: '❄️',
+        rightParticle: '🍓',
+        cardClass:
+          'border-cyan-200/55 bg-gradient-to-br from-sky-950/95 via-cyan-950/90 to-rose-950/90 shadow-[0_10px_28px_rgba(56,189,248,0.4)]',
+      };
+    case 'welcome':
+      return {
+        heroAnimClass: 'animate-burst-welcome',
+        ringClass: 'border-amber-300/80 bg-amber-400/20',
+        leftParticle: '🎉',
+        rightParticle: '✨',
+      };
+    case 'bye':
+      return {
+        heroAnimClass: 'animate-burst-bye',
+        ringClass: 'border-indigo-300/75 bg-indigo-400/20',
+        leftParticle: '🌙',
+        rightParticle: '✨',
       };
     default:
       return {
@@ -168,6 +201,28 @@ const SPECIAL_REACTION_THEMES: Record<SpecialReactionId, SpecialReactionTheme> =
     burstMobileCardClass:
       'border-purple-200/70 bg-gradient-to-br from-purple-600/95 via-fuchsia-600/95 to-rose-600/95 shadow-[0_10px_28px_rgba(168,85,247,0.45)]',
     burstBadgeClass: 'text-purple-600',
+  },
+  welcome: {
+    pickerCardClass:
+      'border-amber-400/40 bg-gradient-to-br from-amber-500/15 via-orange-500/15 to-emerald-500/15 hover:border-amber-400/70 hover:from-amber-500/25 hover:to-emerald-500/25 dark:border-amber-400/35',
+    pickerLabelClass: 'text-amber-700 dark:text-amber-200',
+    recentTileClass: 'border-amber-400/35 bg-amber-500/10 text-amber-700 dark:text-amber-200',
+    burstCardClass:
+      'border-amber-200/75 bg-gradient-to-br from-amber-500/95 via-orange-500/95 to-emerald-600/95 shadow-[0_12px_32px_rgba(245,158,11,0.45)]',
+    burstMobileCardClass:
+      'border-amber-200/75 bg-gradient-to-br from-amber-500/95 via-orange-500/95 to-emerald-600/95 shadow-[0_10px_28px_rgba(245,158,11,0.45)]',
+    burstBadgeClass: 'text-amber-600',
+  },
+  bye: {
+    pickerCardClass:
+      'border-indigo-400/40 bg-gradient-to-br from-indigo-500/15 via-violet-500/15 to-slate-500/15 hover:border-indigo-400/70 hover:from-indigo-500/25 hover:to-slate-500/25 dark:border-indigo-400/35',
+    pickerLabelClass: 'text-indigo-700 dark:text-indigo-200',
+    recentTileClass: 'border-indigo-400/35 bg-indigo-500/10 text-indigo-700 dark:text-indigo-200',
+    burstCardClass:
+      'border-indigo-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-slate-700/95 shadow-[0_12px_32px_rgba(99,102,241,0.45)]',
+    burstMobileCardClass:
+      'border-indigo-200/70 bg-gradient-to-br from-indigo-600/95 via-violet-600/95 to-slate-700/95 shadow-[0_10px_28px_rgba(99,102,241,0.45)]',
+    burstBadgeClass: 'text-indigo-600',
   },
 };
 

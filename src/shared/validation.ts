@@ -70,7 +70,9 @@ export type SpecialReactionId =
   | 'aap'
   | 'tu'
   | 'kya_baat'
-  | 'dil_se';
+  | 'dil_se'
+  | 'welcome'
+  | 'bye';
 
 export type SpecialReactionToken =
   | '❤️ I Love You'
@@ -80,7 +82,9 @@ export type SpecialReactionToken =
   | '🙏 Aap'
   | '👉 Tu'
   | '🔥 Kya Baat'
-  | '🤍 Dil Se';
+  | '🤍 Dil Se'
+  | '👋 Welcome'
+  | '✌️ Bye';
 
 export interface SpecialReactionDefinition {
   id: SpecialReactionId;
@@ -165,6 +169,24 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     accentEmoji: '🤍',
     subtitle: 'From the heart',
   },
+  {
+    id: 'welcome',
+    token: '👋 Welcome',
+    label: 'Welcome',
+    shortLabel: 'Welcome',
+    emoji: '👋',
+    accentEmoji: '🎉',
+    subtitle: 'Glad you tuned in',
+  },
+  {
+    id: 'bye',
+    token: '✌️ Bye',
+    label: 'Bye',
+    shortLabel: 'Bye',
+    emoji: '✌️',
+    accentEmoji: '🌙',
+    subtitle: 'Catch you next track',
+  },
 ] as const;
 
 export const REACTION_GROUPS = [
@@ -224,7 +246,7 @@ export const REACTION_GROUPS = [
       '🍿', '🎬', '📽️', '🎟️', '😎', '🥶',
       '🥵', '🤡', '👍', '👎', '✌️', '🤞',
       '🤙', '🥂', '☕', '🍕', '🌟', '💎',
-      '🍦', '🔫', '🔪',
+      '🍦', '🍨', '🔫', '🔪',
     ],
   },
 ] as const;
@@ -279,9 +301,26 @@ const REACTION_ALIAS_MAP: Record<string, ReactionEmoji> = {
   '🔥 kya baat': '🔥 Kya Baat',
   'dil se': '🤍 Dil Se',
   '🤍 dil se': '🤍 Dil Se',
+  'welcome': '👋 Welcome',
+  '👋 welcome': '👋 Welcome',
+  'bye': '✌️ Bye',
+  'bye bye': '✌️ Bye',
+  'goodbye': '✌️ Bye',
+  '✌️ bye': '✌️ Bye',
+  '👋 bye': '✌️ Bye',
 };
 
-export type ReactionAnimationVariant = 'laugh' | 'fire' | 'love' | 'sob' | 'party' | 'shock';
+export type ReactionAnimationVariant =
+  | 'laugh'
+  | 'fire'
+  | 'love'
+  | 'sob'
+  | 'party'
+  | 'shock'
+  | 'ghost'
+  | 'icecream'
+  | 'welcome'
+  | 'bye';
 
 const LAUGH_ANIMATED_EMOJIS = new Set(['😂', '🤣', '😜', '🤪', '😝', '🤭', '🙃']);
 const FIRE_ANIMATED_EMOJIS = new Set(['🔥', '⚡', '💥', '🚀', '💯', '🧨']);
@@ -292,11 +331,13 @@ const SOB_ANIMATED_EMOJIS = new Set(['😭', '🥺', '🥲', '💔', '😫', '�
 const PARTY_ANIMATED_EMOJIS = new Set([
   '👏', '🙌', '🎉', '🥳', '🤩', '🎵', '🎶', '💃', '🕺', '✨', '🫡', '🙏',
 ]);
-const SHOCK_ANIMATED_EMOJIS = new Set(['🤯', '😱', '💀', '👀', '👻', '😈']);
+const SHOCK_ANIMATED_EMOJIS = new Set(['🤯', '😱', '💀', '👀', '😈']);
+const GHOST_ANIMATED_EMOJIS = new Set(['👻']);
+const ICECREAM_ANIMATED_EMOJIS = new Set(['🍦', '🍨']);
 
 /**
  * Maps popular and personalised reactions to dedicated CSS motion styles
- * (chuckle shake for 😂/🤣, heartbeat for ❤️/💖, flame pulse for 🔥, quiver for 😭, etc.).
+ * (chuckle shake for 😂/🤣, heartbeat for ❤️/💖, spectral float for 👻, frosty bounce for 🍦, etc.).
  */
 export function getReactionAnimationVariant(raw: string): ReactionAnimationVariant | null {
   const canonical = normalizeReactionEmoji(raw) ?? raw.trim();
@@ -316,6 +357,10 @@ export function getReactionAnimationVariant(raw: string): ReactionAnimationVaria
         return 'party';
       case 'tu':
         return 'laugh';
+      case 'welcome':
+        return 'welcome';
+      case 'bye':
+        return 'bye';
     }
   }
   if (LAUGH_ANIMATED_EMOJIS.has(canonical)) return 'laugh';
@@ -324,6 +369,8 @@ export function getReactionAnimationVariant(raw: string): ReactionAnimationVaria
   if (SOB_ANIMATED_EMOJIS.has(canonical)) return 'sob';
   if (PARTY_ANIMATED_EMOJIS.has(canonical)) return 'party';
   if (SHOCK_ANIMATED_EMOJIS.has(canonical)) return 'shock';
+  if (GHOST_ANIMATED_EMOJIS.has(canonical)) return 'ghost';
+  if (ICECREAM_ANIMATED_EMOJIS.has(canonical)) return 'icecream';
   return null;
 }
 
@@ -351,7 +398,22 @@ export function buildReplySnippet(body: string, maxLength = 120): string {
   return `${normalized.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
 }
 
-export const EXTRA_BURST_EMOJIS = ['💘', '♾️', '🎯', '💡', '🙏', '👉', '😏', '😆', '💕', '💧'] as const;
+export const EXTRA_BURST_EMOJIS = [
+  '💘',
+  '♾️',
+  '🎯',
+  '💡',
+  '🙏',
+  '👉',
+  '😏',
+  '😆',
+  '💕',
+  '💧',
+  '👋',
+  '🌫️',
+  '❄️',
+  '🧊',
+] as const;
 
 const BUNDLED_EMOJI_SET = new Set<string>([
   ...REACTION_GROUPS.flatMap((group) => [...group.emojis]),

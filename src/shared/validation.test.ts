@@ -94,6 +94,11 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised re
   assert.equal(normalizeReactionEmoji('kya baat'), '🔥 Kya Baat');
   assert.equal(normalizeReactionEmoji('🤍 Dil Se'), '🤍 Dil Se');
   assert.equal(normalizeReactionEmoji('dil se'), '🤍 Dil Se');
+  assert.equal(normalizeReactionEmoji('👋 Welcome'), '👋 Welcome');
+  assert.equal(normalizeReactionEmoji('welcome'), '👋 Welcome');
+  assert.equal(normalizeReactionEmoji('✌️ Bye'), '✌️ Bye');
+  assert.equal(normalizeReactionEmoji('bye'), '✌️ Bye');
+  assert.equal(normalizeReactionEmoji('goodbye'), '✌️ Bye');
 
   assert.equal(getSpecialReaction('❤️ I Love You')?.id, 'love_you');
   assert.equal(getSpecialReaction('🫶 Us')?.id, 'us');
@@ -101,6 +106,8 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised re
   assert.equal(getSpecialReaction('👀 Dikho Seekho Kuch')?.id, 'dikho_seekho_kuch');
   assert.equal(getSpecialReaction('🙏 Aap')?.id, 'aap');
   assert.equal(getSpecialReaction('👉 Tu')?.id, 'tu');
+  assert.equal(getSpecialReaction('👋 Welcome')?.id, 'welcome');
+  assert.equal(getSpecialReaction('✌️ Bye')?.id, 'bye');
   assert.equal(getSpecialReaction('🔥'), null);
 
   assert.equal(normalizeReactionEmoji('💩'), null);
@@ -135,7 +142,7 @@ test('splitTextWithBundledEmojis extracts bundled emojis while preserving surrou
   ]);
 });
 
-test('getReactionAnimationVariant maps laughing, hype, heart, sob, and personalised reactions to motion styles', () => {
+test('getReactionAnimationVariant maps laughing, hype, heart, sob, ghost, ice cream, and personalised reactions to motion styles', () => {
   assert.equal(getReactionAnimationVariant('😂'), 'laugh');
   assert.equal(getReactionAnimationVariant('🤣'), 'laugh');
   assert.equal(getReactionAnimationVariant('🔥'), 'fire');
@@ -143,9 +150,14 @@ test('getReactionAnimationVariant maps laughing, hype, heart, sob, and personali
   assert.equal(getReactionAnimationVariant('😭'), 'sob');
   assert.equal(getReactionAnimationVariant('👏'), 'party');
   assert.equal(getReactionAnimationVariant('🤯'), 'shock');
+  assert.equal(getReactionAnimationVariant('👻'), 'ghost');
+  assert.equal(getReactionAnimationVariant('🍦'), 'icecream');
+  assert.equal(getReactionAnimationVariant('🍨'), 'icecream');
   assert.equal(getReactionAnimationVariant('👀 Dikho Seekho Kuch'), 'shock');
   assert.equal(getReactionAnimationVariant('🙏 Aap'), 'party');
   assert.equal(getReactionAnimationVariant('👉 Tu'), 'laugh');
+  assert.equal(getReactionAnimationVariant('👋 Welcome'), 'welcome');
+  assert.equal(getReactionAnimationVariant('✌️ Bye'), 'bye');
   assert.equal(getReactionAnimationVariant('☕'), null);
 });
 

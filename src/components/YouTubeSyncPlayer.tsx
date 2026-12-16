@@ -275,6 +275,11 @@ export function YouTubeSyncPlayer({
   const directResumeTimerRef = useRef<number | null>(null);
   const manualLocalPauseRef = useRef(false);
   const failedStreamVideoIdRef = useRef<string | null>(null);
+  const audioStreamRetryRef = useRef<{ trackId: string; count: number; timer: number | null }>({
+    trackId: '',
+    count: 0,
+    timer: null,
+  });
 
   const playbackRef = useRef(playback);
   const audioUnlockedRef = useRef(audioUnlocked);
@@ -447,6 +452,18 @@ export function YouTubeSyncPlayer({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (audioStreamRetryRef.current.timer !== null) {
+      window.clearTimeout(audioStreamRetryRef.current.timer);
+      audioStreamRetryRef.current.timer = null;
+    }
+    audioStreamRetryRef.current = {
+      trackId: currentTrack?.id || '',
+      count: 0,
+      timer: null,
+    };
+  }, [currentTrack?.id]);
 
   useEffect(() => {
     // Reset per-track stream failure state when moving to a different video
@@ -1217,6 +1234,11 @@ export function YouTubeSyncPlayer({
       if (activeEngineRef.current === 'audio') {
         clearAudioResumeTimer();
         audioResumeAttemptsRef.current = 0;
+        if (audioStreamRetryRef.current.timer !== null) {
+          window.clearTimeout(audioStreamRetryRef.current.timer);
+          audioStreamRetryRef.current.timer = null;
+        }
+        audioStreamRetryRef.current.count = 0;
         updateBuffering(false, true);
       }
     };
@@ -1282,6 +1304,38 @@ export function YouTubeSyncPlayer({
       // Ignore empty src errors during teardown
       if (!audioEl.getAttribute('src')?.includes('/api/music/stream/')) return;
       clearAudioResumeTimer();
+
+      const retryState = audioStreamRetryRef.current;
+      if (retryState.trackId !== currentTrackNow.id) {
+        retryState.trackId = currentTrackNow.id;
+        retryState.count = 0;
+      }
+      if (retryState.count < 1) {
+        retryState.count += 1;
+        if (retryState.timer !== null) {
+          window.clearTimeout(retryState.timer);
+        }
+        retryState.timer = window.setTimeout(() => {
+          retryState.timer = null;
+          const latest = playbackRef.current;
+          if (
+            activeEngineRef.current !== 'audio' ||
+            latest.currentTrack?.id !== currentTrackNow.id
+          ) {
+            return;
+          }
+          loadedAudioTrackIdRef.current = currentTrackNow.id;
+          loadedAudioVideoIdRef.current = currentTrackNow.youtubeId;
+          pendingAudioSeekRef.current = computeServerExpectedSec();
+          audioEl.src = buildAudioStreamUrl(currentTrackNow);
+          audioEl.load();
+          if (latest.isPlaying && audioUnlockedRef.current) {
+            void audioEl.play().catch(() => {});
+          }
+        }, 700);
+        return;
+      }
+
       updateBuffering(false, true);
       loadedAudioTrackIdRef.current = null;
       loadedAudioVideoIdRef.current = null;
@@ -1300,6 +1354,10 @@ export function YouTubeSyncPlayer({
 
     return () => {
       clearAudioResumeTimer();
+      if (audioStreamRetryRef.current.timer !== null) {
+        window.clearTimeout(audioStreamRetryRef.current.timer);
+        audioStreamRetryRef.current.timer = null;
+      }
       audioEl.removeEventListener('loadedmetadata', handleLoadedMetadata);
       audioEl.removeEventListener('canplay', handleCanPlay);
       audioEl.removeEventListener('canplaythrough', handleCanPlayThrough);

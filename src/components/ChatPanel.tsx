@@ -18,6 +18,9 @@ import {
   canDeleteChatMessage,
   canEditChatMessage,
   DELETED_REPLY_PLACEHOLDER,
+  formatChatDateDividerLabel,
+  formatChatFullDateTime,
+  shouldShowChatDateDivider,
   validateEditedChatBody,
 } from '../shared/chatActions';
 import { formatDuration } from '../shared/sync';
@@ -427,12 +430,21 @@ export function ChatPanel({
             No messages yet. Say hello to the room.
           </div>
         ) : (
-          messages.map((msg) => {
+          messages.map((msg, idx) => {
+            const prevMsg = idx > 0 ? messages[idx - 1] : null;
+            const showDateDivider = shouldShowChatDateDivider(prevMsg?.createdAt, msg.createdAt);
+            const dateDividerLabel = showDateDivider
+              ? formatChatDateDividerLabel(msg.createdAt)
+              : '';
             const isMine = msg.username.toLowerCase() === currentUsername.toLowerCase();
-            const time = new Date(msg.createdAt).toLocaleTimeString([], {
-              hour: '2-digit',
-              minute: '2-digit',
-            });
+            const createdDate = new Date(msg.createdAt);
+            const time = Number.isNaN(createdDate.getTime())
+              ? ''
+              : createdDate.toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                });
+            const fullDateTime = formatChatFullDateTime(msg.createdAt);
             const isHighlighted = highlightedId === msg.id;
             const liveReplyTarget = msg.replyTo ? messagesById.get(msg.replyTo.id) : undefined;
             const rawReplyUsername = liveReplyTarget?.username || msg.replyTo?.username || '';
@@ -476,17 +488,40 @@ export function ChatPanel({
             const isDeletedReply = replySnippet === DELETED_REPLY_PLACEHOLDER;
 
             return (
-              <div
-                key={msg.id}
-                data-testid={`chat-msg-${msg.id}`}
-                ref={(node) => {
-                  if (node) msgRefs.current.set(msg.id, node);
-                  else msgRefs.current.delete(msg.id);
-                }}
-                className={`group rounded-xl px-2 py-1.5 transition-colors hover:bg-slate-50 dark:hover:bg-[#1A202E]/60 ${
-                  isHighlighted ? 'animate-chat-highlight ring-1 ring-orange-500/40' : ''
-                }`}
-              >
+              <div key={msg.id}>
+                {showDateDivider && dateDividerLabel && (
+                  <div
+                    data-testid="chat-date-divider"
+                    role="separator"
+                    aria-label={dateDividerLabel}
+                    className="my-2 flex items-center gap-2.5 px-1"
+                  >
+                    <span
+                      className="h-px flex-1 bg-slate-200 dark:bg-[#1E2636]"
+                      aria-hidden="true"
+                    />
+                    <span
+                      title={fullDateTime || dateDividerLabel}
+                      className="shrink-0 rounded-md border border-slate-200/80 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-500 dark:border-[#242C3D] dark:bg-[#0B0E14] dark:text-slate-400"
+                    >
+                      {dateDividerLabel}
+                    </span>
+                    <span
+                      className="h-px flex-1 bg-slate-200 dark:bg-[#1E2636]"
+                      aria-hidden="true"
+                    />
+                  </div>
+                )}
+                <div
+                  data-testid={`chat-msg-${msg.id}`}
+                  ref={(node) => {
+                    if (node) msgRefs.current.set(msg.id, node);
+                    else msgRefs.current.delete(msg.id);
+                  }}
+                  className={`group rounded-xl px-2 py-1.5 transition-colors hover:bg-slate-50 dark:hover:bg-[#1A202E]/60 ${
+                    isHighlighted ? 'animate-chat-highlight ring-1 ring-orange-500/40' : ''
+                  }`}
+                >
                 {msg.replyTo && (
                   <button
                     type="button"
@@ -528,16 +563,17 @@ export function ChatPanel({
                     >
                       {senderResolved.displayName}
                     </span>
-                    <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums dark:text-slate-500">
+                    <time
+                      dateTime={msg.createdAt}
+                      title={fullDateTime || undefined}
+                      className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums dark:text-slate-500"
+                    >
                       {time}
-                    </span>
+                    </time>
                     {msg.editedAt && (
                       <span
                         data-testid="chat-edited-badge"
-                        title={`Edited ${new Date(msg.editedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}`}
+                        title={`Edited ${formatChatFullDateTime(msg.editedAt)}`}
                         className="shrink-0 text-[10px] italic text-slate-400 dark:text-slate-500"
                       >
                         (edited)
@@ -734,6 +770,7 @@ export function ChatPanel({
                     </p>
                   )
                 )}
+                </div>
               </div>
             );
           })

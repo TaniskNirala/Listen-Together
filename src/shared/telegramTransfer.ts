@@ -112,22 +112,68 @@ export function isTelegramChunkLimitError(err: unknown): boolean {
 }
 
 /**
+ * Normalizes a Telegram bot token in case env vars include wrapping quotes,
+ * a `TELEGRAM_BOT_TOKEN=` prefix, or a `https://api.telegram.org/bot` URL prefix.
+ */
+export function normalizeTelegramBotToken(raw: string | undefined): string {
+  let value = (raw || '').trim();
+  if (!value) return '';
+
+  value = value.replace(/^TELEGRAM_(?:EXTRA_)?BOT_TOKENS?\s*=\s*/i, '').trim();
+
+  if (
+    (value.startsWith("'") && value.endsWith("'")) ||
+    (value.startsWith('"') && value.endsWith('"'))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+
+  value = value.replace(/^https?:\/\/api\.telegram\.org\/bot/i, '').trim();
+  value = value.replace(/^bot(?=\d{5,}:)/i, '').trim();
+
+  return value;
+}
+
+/**
  * Parses comma-separated optional extra bot tokens (deduplicated, preserving primary token first).
  */
 export function buildTelegramBotTokenList(primaryToken: string, extraTokensCsv = ''): string[] {
   const seen = new Set<string>();
   const tokens: string[] = [];
   const add = (raw: string) => {
-    const trimmed = raw.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    tokens.push(trimmed);
+    const cleaned = normalizeTelegramBotToken(raw);
+    if (!cleaned || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    tokens.push(cleaned);
   };
   add(primaryToken);
   for (const part of extraTokensCsv.split(/[\s,;]+/)) {
     add(part);
   }
   return tokens;
+}
+
+/**
+ * Detects Telegram MTProto auth.ImportBotAuthorization rejection due to an invalid/revoked bot token.
+ */
+export function isTelegramAccessTokenInvalidError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = formatServerError(err, '');
+  return /ACCESS_TOKEN_INVALID|TOKEN_INVALID/i.test(msg);
+}
+
+/**
+ * Produces an actionable connection error message for UI/logs while preserving root cause codes.
+ */
+export function formatTelegramConnectError(err: unknown): string {
+  const raw = formatServerError(err, 'Could not connect to Telegram MTProto.');
+  if (/ACCESS_TOKEN_INVALID|TOKEN_INVALID/i.test(raw)) {
+    return 'Telegram rejected TELEGRAM_BOT_TOKEN (ACCESS_TOKEN_INVALID). The bot token was likely revoked, deleted, or pasted with extra characters. Open @BotFather on Telegram to copy or regenerate a fresh token, update TELEGRAM_BOT_TOKEN in your environment (without quotes), and restart.';
+  }
+  if (/API_ID_INVALID|API_ID_PUBLISHED_FLOOD/i.test(raw)) {
+    return `Telegram rejected TELEGRAM_API_ID / TELEGRAM_API_HASH (${raw}). Verify your credentials at my.telegram.org and restart.`;
+  }
+  return raw;
 }
 
 export interface SpeedSample {

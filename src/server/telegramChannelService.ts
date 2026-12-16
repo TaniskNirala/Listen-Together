@@ -19,7 +19,9 @@ import {
   computeTelegramChunkPlan,
   createTelegramTransferGate,
   formatServerError,
+  formatTelegramConnectError,
   formatTelegramTransferFailure,
+  isTelegramAccessTokenInvalidError,
   isTelegramChunkLimitError,
   parseTelegramFloodWaitSec,
   raceWithGateAndTimeout,
@@ -153,6 +155,7 @@ class MultiDcStringSession extends StringSession {
 
 class TelegramChannelService {
   private client: TelegramClient | null = null;
+  private activePrimaryBotToken: string | null = null;
   private workerSessions: Array<{ client: TelegramClient; botToken: string }> = [];
   private workerPoolInitPromise: Promise<void> | null = null;
   private connectingPromise: Promise<void> | null = null;
@@ -165,11 +168,19 @@ class TelegramChannelService {
   private maxKnownMessageId = 0;
   private entries = new Map<string, InternalTelegramEntry>();
 
+  private getConfiguredBotTokens(): string[] {
+    return buildTelegramBotTokenList(config.telegramBotToken, config.telegramExtraBotTokens);
+  }
+
+  private getActivePrimaryBotToken(): string {
+    return this.activePrimaryBotToken || this.getConfiguredBotTokens()[0] || config.telegramBotToken;
+  }
+
   getMissingVars(): string[] {
     const missing: string[] = [];
     if (!config.telegramApiId) missing.push('TELEGRAM_API_ID');
     if (!config.telegramApiHash) missing.push('TELEGRAM_API_HASH');
-    if (!config.telegramBotToken) missing.push('TELEGRAM_BOT_TOKEN');
+    if (this.getConfiguredBotTokens().length === 0) missing.push('TELEGRAM_BOT_TOKEN');
     return missing;
   }
 
@@ -456,15 +467,51 @@ class TelegramChannelService {
     }
 
     this.connectingPromise = (async () => {
-      try {
-        const client = this.createMtProtoClient(ConnectionTCPFull, 3);
+      const candidateTokens = this.getConfiguredBotTokens();
+      let connectedClient: TelegramClient | null = null;
+      let chosenToken: string | null = null;
+      let lastConnectErr: unknown = null;
 
-        await client.start({
-          botAuthToken: config.telegramBotToken,
-        });
+      try {
+        for (let idx = 0; idx < candidateTokens.length; idx++) {
+          const botToken = candidateTokens[idx];
+          const client = this.createMtProtoClient(ConnectionTCPFull, 3);
+          try {
+            await client.start({
+              botAuthToken: botToken,
+            });
+            connectedClient = client;
+            chosenToken = botToken;
+            if (idx > 0) {
+              logger.warn('telegram_primary_bot_token_fallback_connected', {
+                fallbackIndex: idx,
+              });
+            }
+            break;
+          } catch (err) {
+            await client.destroy().catch(() => client.disconnect().catch(() => {}));
+            lastConnectErr = err;
+            const hasMoreTokens = idx + 1 < candidateTokens.length;
+            if (isTelegramAccessTokenInvalidError(err) && hasMoreTokens) {
+              logger.warn('telegram_bot_token_rejected_trying_fallback', {
+                failedIndex: idx,
+                remainingTokens: candidateTokens.length - idx - 1,
+                reason: formatServerError(err),
+              });
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (!connectedClient || !chosenToken) {
+          throw lastConnectErr instanceof Error
+            ? lastConnectErr
+            : new Error('Could not connect to Telegram MTProto.');
+        }
 
         // Listen live for every new video forwarded into any channel where this bot is Admin
-        client.addEventHandler((event) => {
+        connectedClient.addEventHandler((event) => {
           try {
             if (event.message) {
               this.upsertMessage(event.message);
@@ -476,7 +523,8 @@ class TelegramChannelService {
           }
         }, new NewMessage({}));
 
-        this.client = client;
+        this.client = connectedClient;
+        this.activePrimaryBotToken = chosenToken;
         this.connected = true;
         this.lastError = null;
 
@@ -489,7 +537,7 @@ class TelegramChannelService {
 
         // Pre-warm distinct extra bot sessions in background right after boot so DC migration/auth finishes before downloads start
         const extraBotTokens = buildTelegramBotTokenList(
-          config.telegramBotToken,
+          chosenToken,
           config.telegramExtraBotTokens
         );
         if (extraBotTokens.length > 1) {
@@ -497,9 +545,12 @@ class TelegramChannelService {
         }
       } catch (err) {
         this.connected = false;
-        this.lastError =
-          err instanceof Error ? err.message : 'Could not connect to Telegram MTProto.';
-        logger.error('telegram_mtproto_connect_failed', { message: this.lastError });
+        this.activePrimaryBotToken = null;
+        this.lastError = formatTelegramConnectError(err);
+        logger.error('telegram_mtproto_connect_failed', {
+          message: this.lastError,
+          rawMessage: formatServerError(err),
+        });
       } finally {
         this.connectingPromise = null;
       }
@@ -895,11 +946,12 @@ class TelegramChannelService {
     const primary = this.client;
     if (!primary) return [];
 
+    const activePrimaryToken = this.getActivePrimaryBotToken();
     const result: Array<{ client: TelegramClient; botToken: string }> = [
-      { client: primary, botToken: config.telegramBotToken },
+      { client: primary, botToken: activePrimaryToken },
     ];
     const botTokens = buildTelegramBotTokenList(
-      config.telegramBotToken,
+      activePrimaryToken,
       config.telegramExtraBotTokens
     );
     // Single bot token: never open a second session with the same token (which triggers
@@ -919,11 +971,12 @@ class TelegramChannelService {
     if (this.workerSessions.length < targetExtra) {
       if (!this.workerPoolInitPromise) {
         this.workerPoolInitPromise = (async () => {
+          const activeTokens = new Set(this.workerSessions.map((w) => w.botToken));
+          const remainingTokens = botTokens.slice(1).filter((token) => !activeTokens.has(token));
           const needed = targetExtra - this.workerSessions.length;
-          for (let i = 0; i < needed; i++) {
+          for (let i = 0; i < Math.min(needed, remainingTokens.length); i++) {
             if (gate?.isCancelled) break;
-            const tokenIdx = (this.workerSessions.length + 1) % botTokens.length;
-            const botToken = botTokens[tokenIdx];
+            const botToken = remainingTokens[i];
             if (i > 0) {
               await new Promise((r) => setTimeout(r, 200));
             }
@@ -1109,8 +1162,9 @@ class TelegramChannelService {
       thumbSize: '',
     });
 
+    const activePrimaryToken = this.getActivePrimaryBotToken();
     const botTokens = buildTelegramBotTokenList(
-      config.telegramBotToken,
+      activePrimaryToken,
       config.telegramExtraBotTokens
     );
     const runtimeCaps = computeSafeRuntimeDownloadLimits({
@@ -1468,7 +1522,7 @@ class TelegramChannelService {
             const sessions =
               allowExtraSessions && plan.sessionCount > 1
                 ? await this.ensureWorkerSessions(plan.sessionCount, gate)
-                : [{ client: primaryClient, botToken: config.telegramBotToken }];
+                : [{ client: primaryClient, botToken: activePrimaryToken }];
             if (gate.isCancelled || fatalError || nextChunkIdx >= totalChunks) return;
 
             const maxExtraPerSession = Math.max(
@@ -1495,7 +1549,7 @@ class TelegramChannelService {
             const resolveLocationForSession = async (
               session: { client: TelegramClient; botToken: string }
             ): Promise<Api.InputDocumentFileLocation | null> => {
-              if (session.botToken === config.telegramBotToken) {
+              if (session.botToken === activePrimaryToken) {
                 return primaryLocation;
               }
               if (!config.telegramChannelId) return null;
@@ -1902,7 +1956,7 @@ class TelegramChannelService {
             let fallbackErr: unknown = null;
             try {
               await raceWithGateAndTimeout(
-                obfClient.start({ botAuthToken: config.telegramBotToken }),
+                obfClient.start({ botAuthToken: this.getActivePrimaryBotToken() }),
                 { gate, timeoutMs: 10_000, label: 'Connect obfuscated Telegram transport' }
               );
               let obfMsg = msg;

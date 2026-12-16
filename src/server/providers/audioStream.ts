@@ -2,9 +2,12 @@ import {
   buildAudioFallbackSearchQuery,
   isAllowedAudioStreamUrl,
   MIN_FALLBACK_MATCH_SCORE,
+  pickBestYouTubeAudioFormat,
   scoreAudioFallbackCandidate,
+  type SelectableAudioFormat,
 } from '../../shared/backgroundPlayback';
 import { logger } from '../logger';
+import { INVIDIOUS_INSTANCES, PIPED_INSTANCES } from './youtube';
 
 export interface ResolvedAudioStream {
   url: string;
@@ -25,6 +28,7 @@ interface InnerTubeClientSpec {
   name: string;
   userAgent: string;
   client: Record<string, string | number>;
+  thirdParty?: { embedUrl: string };
 }
 
 const INNERTUBE_CLIENTS: readonly InnerTubeClientSpec[] = [
@@ -41,6 +45,29 @@ const INNERTUBE_CLIENTS: readonly InnerTubeClientSpec[] = [
     },
   },
   {
+    name: 'ANDROID',
+    userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+    client: {
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      androidSdkVersion: 35,
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+  {
+    name: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+    userAgent:
+      'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 TV Safari/537.36',
+    client: {
+      clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+      clientVersion: '2.0',
+      hl: 'en',
+      gl: 'US',
+    },
+    thirdParty: { embedUrl: 'https://www.youtube.com/' },
+  },
+  {
     name: 'IOS',
     userAgent: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
     client: {
@@ -54,37 +81,18 @@ const INNERTUBE_CLIENTS: readonly InnerTubeClientSpec[] = [
       gl: 'US',
     },
   },
-  {
-    name: 'ANDROID',
-    userAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
-    client: {
-      clientName: 'ANDROID',
-      clientVersion: '20.10.38',
-      androidSdkVersion: 35,
-      hl: 'en',
-      gl: 'US',
-    },
-  },
 ];
 
 const STREAM_CACHE_TTL_MS = 15 * 60 * 1000;
 const FALLBACK_CACHE_TTL_MS = 60 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 200;
-const RESOLVE_TIMEOUT_MS = 3200;
+const RESOLVE_TIMEOUT_MS = 3400;
+const PROBE_TIMEOUT_MS = 1800;
 const WEB_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
 const streamCache = new Map<string, ResolvedAudioStream>();
 const inFlightResolutions = new Map<string, Promise<ResolvedAudioStream | null>>();
-
-interface AdaptiveFormat {
-  url?: string;
-  mimeType?: string;
-  bitrate?: number;
-  audioQuality?: string;
-  contentLength?: string;
-  audioTrack?: { audioIsDefault?: boolean };
-}
 
 function normalizeAudioMimeType(rawMimeType: string): string {
   const base = rawMimeType.split(';')[0]?.trim().toLowerCase() || '';
@@ -94,37 +102,41 @@ function normalizeAudioMimeType(rawMimeType: string): string {
   return 'audio/mp4';
 }
 
-function pickBestAudioFormat(formats: AdaptiveFormat[]): AdaptiveFormat | null {
-  const validAudio = formats.filter((f) => {
-    if (!f.url || !f.mimeType) return false;
-    const lowerMime = f.mimeType.toLowerCase();
-    if (!lowerMime.startsWith('audio/')) return false;
-    return isAllowedAudioStreamUrl(f.url);
-  });
-
-  if (validAudio.length === 0) return null;
-
-  const scoreFormat = (f: AdaptiveFormat): number => {
-    const mime = (f.mimeType || '').toLowerCase();
-    let score = 0;
-    if (mime.startsWith('audio/mp4')) score += 10_000;
-    else if (mime.startsWith('audio/webm')) score += 4_000;
-    else score += 1_000;
-
-    if (f.audioTrack?.audioIsDefault) score += 2_000;
-
-    const bitrateKbps = Math.round((f.bitrate || 0) / 1000);
-    if (bitrateKbps >= 96 && bitrateKbps <= 192) {
-      score += 1_500 + bitrateKbps;
-    } else {
-      score += Math.min(bitrateKbps, 500);
+/**
+ * Verifies with a tiny 2-byte Range GET that an upstream allowlisted audio URL actually serves
+ * playable bytes instead of returning HTTP 403/404 or an HTML error wall.
+ */
+async function verifyAudioStreamPlayable(url: string, userAgent: string): Promise<boolean> {
+  if (!isAllowedAudioStreamUrl(url)) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': userAgent,
+        Range: 'bytes=0-1',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    const finalUrl = res.url || url;
+    if (!isAllowedAudioStreamUrl(finalUrl)) {
+      await res.body?.cancel().catch(() => {});
+      return false;
     }
-
-    return score;
-  };
-
-  validAudio.sort((a, b) => scoreFormat(b) - scoreFormat(a));
-  return validAudio[0] ?? null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const ok =
+      (res.ok || res.status === 206) &&
+      !ct.startsWith('text/') &&
+      !ct.includes('json');
+    await res.body?.cancel().catch(() => {});
+    return ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function resolveWithInnerTubeClient(
@@ -134,6 +146,11 @@ async function resolveWithInnerTubeClient(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS);
   try {
+    const contextPayload: Record<string, unknown> = { client: spec.client };
+    if (spec.thirdParty) {
+      contextPayload.thirdParty = spec.thirdParty;
+    }
+
     const response = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers: {
@@ -142,7 +159,7 @@ async function resolveWithInnerTubeClient(
       },
       body: JSON.stringify({
         videoId: youtubeId,
-        context: { client: spec.client },
+        context: contextPayload,
         contentCheckOk: true,
         racyCheckOk: true,
       }),
@@ -154,7 +171,7 @@ async function resolveWithInnerTubeClient(
       playabilityStatus?: { status?: string };
       streamingData?: {
         expiresInSeconds?: string;
-        adaptiveFormats?: AdaptiveFormat[];
+        adaptiveFormats?: SelectableAudioFormat[];
       };
     };
 
@@ -163,8 +180,11 @@ async function resolveWithInnerTubeClient(
     const formats = data.streamingData?.adaptiveFormats;
     if (!Array.isArray(formats) || formats.length === 0) return null;
 
-    const best = pickBestAudioFormat(formats);
+    const best = pickBestYouTubeAudioFormat(formats);
     if (!best?.url || !best.mimeType) return null;
+
+    const playable = await verifyAudioStreamPlayable(best.url, spec.userAgent);
+    if (!playable) return null;
 
     const parsedLength = best.contentLength ? Number(best.contentLength) : NaN;
     const upstreamExpirySec = Number(data.streamingData?.expiresInSeconds || 0);
@@ -188,6 +208,159 @@ async function resolveWithInnerTubeClient(
   }
 }
 
+async function resolveWithPipedInstance(
+  baseUrl: string,
+  youtubeId: string
+): Promise<ResolvedAudioStream | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${baseUrl}/streams/${encodeURIComponent(youtubeId)}`, {
+      headers: { Accept: 'application/json', 'User-Agent': WEB_USER_AGENT },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      audioStreams?: Array<{
+        url?: string;
+        mimeType?: string;
+        bitrate?: number;
+        contentLength?: number;
+        audioTrackId?: string;
+        audioTrackName?: string;
+        audioTrackType?: string;
+      }>;
+    };
+    if (!Array.isArray(data.audioStreams) || data.audioStreams.length === 0) return null;
+
+    const formats: SelectableAudioFormat[] = data.audioStreams.map((s) => ({
+      url: s.url ? new URL(s.url, baseUrl).toString() : undefined,
+      mimeType: s.mimeType,
+      bitrate: s.bitrate,
+      contentLength:
+        typeof s.contentLength === 'number' && s.contentLength > 0
+          ? String(s.contentLength)
+          : undefined,
+      audioTrack: s.audioTrackName
+        ? {
+            id: s.audioTrackId,
+            displayName: s.audioTrackName,
+            audioIsDefault:
+              s.audioTrackType?.toLowerCase() === 'original' ||
+              s.audioTrackName.toLowerCase().includes('original'),
+          }
+        : undefined,
+    }));
+
+    const best = pickBestYouTubeAudioFormat(formats);
+    if (!best?.url || !best.mimeType) return null;
+
+    const playable = await verifyAudioStreamPlayable(best.url, WEB_USER_AGENT);
+    if (!playable) return null;
+
+    const parsedLength = best.contentLength ? Number(best.contentLength) : NaN;
+    return {
+      url: best.url,
+      mimeType: normalizeAudioMimeType(best.mimeType),
+      contentLength: Number.isSafeInteger(parsedLength) && parsedLength > 0 ? parsedLength : null,
+      userAgent: WEB_USER_AGENT,
+      expiresAtMs: Date.now() + STREAM_CACHE_TTL_MS,
+      source: 'youtube',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function resolveWithInvidiousInstance(
+  baseUrl: string,
+  youtubeId: string
+): Promise<ResolvedAudioStream | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${baseUrl}/api/v1/videos/${encodeURIComponent(youtubeId)}`, {
+      headers: { Accept: 'application/json', 'User-Agent': WEB_USER_AGENT },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      adaptiveFormats?: Array<{
+        url?: string;
+        type?: string;
+        bitrate?: string | number;
+        clen?: string | number;
+        audioTrack?: { id?: string; displayName?: string; audioIsDefault?: boolean };
+      }>;
+    };
+    if (!Array.isArray(data.adaptiveFormats) || data.adaptiveFormats.length === 0) return null;
+
+    const formats: SelectableAudioFormat[] = data.adaptiveFormats.map((f) => ({
+      url: f.url ? new URL(f.url, baseUrl).toString() : undefined,
+      mimeType: f.type,
+      bitrate: typeof f.bitrate === 'string' ? Number(f.bitrate) : f.bitrate,
+      contentLength: f.clen !== undefined ? String(f.clen) : undefined,
+      audioTrack: f.audioTrack,
+    }));
+
+    const best = pickBestYouTubeAudioFormat(formats);
+    if (!best?.url || !best.mimeType) return null;
+
+    const playable = await verifyAudioStreamPlayable(best.url, WEB_USER_AGENT);
+    if (!playable) return null;
+
+    const parsedLength = best.contentLength ? Number(best.contentLength) : NaN;
+    return {
+      url: best.url,
+      mimeType: normalizeAudioMimeType(best.mimeType),
+      contentLength: Number.isSafeInteger(parsedLength) && parsedLength > 0 ? parsedLength : null,
+      userAgent: WEB_USER_AGENT,
+      expiresAtMs: Date.now() + STREAM_CACHE_TTL_MS,
+      source: 'youtube',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function resolveFirstSuccess(
+  tasks: Array<Promise<ResolvedAudioStream | null>>
+): Promise<ResolvedAudioStream | null> {
+  if (tasks.length === 0) return null;
+  return new Promise<ResolvedAudioStream | null>((resolve) => {
+    let settled = false;
+    let remaining = tasks.length;
+    for (const task of tasks) {
+      void task
+        .then((res) => {
+          if (settled) return;
+          if (res) {
+            settled = true;
+            resolve(res);
+            return;
+          }
+          remaining -= 1;
+          if (remaining <= 0) {
+            settled = true;
+            resolve(null);
+          }
+        })
+        .catch(() => {
+          if (settled) return;
+          remaining -= 1;
+          if (remaining <= 0) {
+            settled = true;
+            resolve(null);
+          }
+        });
+    }
+  });
+}
+
 interface SaavnSearchResult {
   title?: string;
   subtitle?: string;
@@ -201,8 +374,8 @@ interface SaavnSearchResult {
 }
 
 /**
- * Fallback studio AAC resolver when YouTube blocks datacenter IPs with LOGIN_REQUIRED.
- * Uses strict title/artist/duration matching and hard-rejects karaoke/remix/cover knockoffs.
+ * Fallback studio AAC resolver when direct YouTube & Piped/Invidious extraction are blocked.
+ * Uses strict title/artist/duration matching and hard-rejects karaoke/instrumental/cover/remix knockoffs.
  */
 async function resolveStudioFallbackAudio(
   hint?: AudioResolveHint
@@ -324,32 +497,27 @@ export async function resolveYouTubeAudioStream(
   }
 
   const task = (async () => {
-    // Race all InnerTube clients in parallel so one slow/blocked client never adds 5-15s of delay
-    const innerTubeResolved = await new Promise<ResolvedAudioStream | null>((resolve) => {
-      let settled = false;
-      let remaining = INNERTUBE_CLIENTS.length;
-      for (const spec of INNERTUBE_CLIENTS) {
-        void resolveWithInnerTubeClient(youtubeId, spec).then((res) => {
-          if (settled) return;
-          if (res) {
-            settled = true;
-            resolve(res);
-            return;
-          }
-          remaining -= 1;
-          if (remaining <= 0) {
-            settled = true;
-            resolve(null);
-          }
-        });
-      }
-    });
-
+    // Tier 1: Direct InnerTube clients (verified playable, default stereo track)
+    const innerTubeResolved = await resolveFirstSuccess(
+      INNERTUBE_CLIENTS.map((spec) => resolveWithInnerTubeClient(youtubeId, spec))
+    );
     if (innerTubeResolved) {
       setCachedStream(youtubeId, innerTubeResolved);
       return innerTubeResolved;
     }
 
+    // Tier 2: Exact YouTube video streams via public Piped & Invidious mirrors
+    // (guarantees the exact video's audio when datacenter IPs hit LOGIN_REQUIRED)
+    const mirrorResolved = await resolveFirstSuccess([
+      ...PIPED_INSTANCES.map((host) => resolveWithPipedInstance(host, youtubeId)),
+      ...INVIDIOUS_INSTANCES.map((host) => resolveWithInvidiousInstance(host, youtubeId)),
+    ]);
+    if (mirrorResolved) {
+      setCachedStream(youtubeId, mirrorResolved);
+      return mirrorResolved;
+    }
+
+    // Tier 3: Strict studio AAC fallback (only on exact title + artist + duration agreement)
     const fallback = await resolveStudioFallbackAudio(options?.hint);
     if (fallback) {
       setCachedStream(youtubeId, fallback);

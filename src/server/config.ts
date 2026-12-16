@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import dotenv from 'dotenv';
+import { normalizeTelegramBotToken } from '../shared/telegramTransfer';
 
 dotenv.config();
 
@@ -7,6 +8,21 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
   const parsed = Number.parseInt(value, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function stripQuotesAndPrefix(raw: string | undefined, varName?: string): string {
+  let value = (raw || '').trim();
+  if (!value) return '';
+  if (varName) {
+    value = value.replace(new RegExp(`^${varName}\\s*=\\s*`, 'i'), '').trim();
+  }
+  if (
+    (value.startsWith("'") && value.endsWith("'")) ||
+    (value.startsWith('"') && value.endsWith('"'))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
 }
 
 /**
@@ -62,11 +78,14 @@ export const config = {
   maxUploadStorageBytes: parsePositiveInt(process.env.MAX_UPLOAD_STORAGE_MB, 3072) * 1024 * 1024,
   maxExternalCacheBytes: parsePositiveInt(process.env.MAX_EXTERNAL_CACHE_MB, 3072) * 1024 * 1024,
   uploadDir: (process.env.UPLOAD_DIR || '').trim(),
-  telegramApiId: parsePositiveInt(process.env.TELEGRAM_API_ID, 0),
-  telegramApiHash: (process.env.TELEGRAM_API_HASH || '').trim(),
-  telegramBotToken: (process.env.TELEGRAM_BOT_TOKEN || '').trim(),
-  telegramExtraBotTokens: (process.env.TELEGRAM_EXTRA_BOT_TOKENS || '').trim(),
-  telegramChannelId: (process.env.TELEGRAM_CHANNEL_ID || '').trim(),
+  telegramApiId: parsePositiveInt(stripQuotesAndPrefix(process.env.TELEGRAM_API_ID, 'TELEGRAM_API_ID'), 0),
+  telegramApiHash: stripQuotesAndPrefix(process.env.TELEGRAM_API_HASH, 'TELEGRAM_API_HASH'),
+  telegramBotToken: normalizeTelegramBotToken(process.env.TELEGRAM_BOT_TOKEN),
+  telegramExtraBotTokens: stripQuotesAndPrefix(
+    process.env.TELEGRAM_EXTRA_BOT_TOKENS,
+    'TELEGRAM_EXTRA_BOT_TOKENS'
+  ),
+  telegramChannelId: stripQuotesAndPrefix(process.env.TELEGRAM_CHANNEL_ID, 'TELEGRAM_CHANNEL_ID'),
   telegramWorkerSessions: Math.max(
     1,
     Math.min(8, parsePositiveInt(process.env.TELEGRAM_WORKER_SESSIONS, 4))

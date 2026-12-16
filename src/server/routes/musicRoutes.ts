@@ -162,7 +162,7 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
     let upstream = await fetchUpstream(resolved);
 
     // Retry once with a freshly resolved URL if a cached signed URL expired
-    if (!upstream || upstream.status === 403 || upstream.status === 410) {
+    if (!upstream || upstream.status === 403 || upstream.status === 410 || upstream.status === 404) {
       invalidateCachedAudioStream(youtubeId);
       resolved = await resolveYouTubeAudioStream(youtubeId, { forceRefresh: true, hint });
       if (!resolved || !isAllowedAudioStreamUrl(resolved.url)) {
@@ -177,10 +177,16 @@ router.get('/stream/:youtubeId', streamRateLimiter, async (req, res) => {
       return;
     }
 
-    const upstreamType = (upstream.headers.get('content-type') || resolved.mimeType)
+    const rawUpstreamType = (upstream.headers.get('content-type') || '')
       .split(';')[0]
       .trim()
       .toLowerCase();
+    const upstreamType =
+      !rawUpstreamType ||
+      rawUpstreamType === 'application/octet-stream' ||
+      rawUpstreamType === 'binary/octet-stream'
+        ? resolved.mimeType
+        : rawUpstreamType;
     if (!upstreamType.startsWith('audio/')) {
       res.status(502).json({ error: 'Unexpected media stream format.' });
       return;

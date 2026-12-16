@@ -111,9 +111,19 @@ export function getBackgroundResumeRetryDelayMs(input: {
   return delays[input.attemptsSoFar] ?? null;
 }
 
+const TRUSTED_DIRECT_STREAM_HOSTS = new Set([
+  'aac.saavncdn.com',
+  'inv.nadeko.net',
+  'yewtu.be',
+  'invidious.nerdvpn.de',
+  'api.piped.private.coffee',
+  'pipedapi.kavin.rocks',
+  'pipedapi.adminforge.de',
+]);
+
 /**
  * Validates that an upstream audio stream URL resolves strictly to an HTTPS
- * allowlisted media delivery host (*.googlevideo.com or aac.saavncdn.com).
+ * allowlisted media delivery host (*.googlevideo.com, Saavn AAC CDN, or trusted Piped/Invidious mirrors).
  */
 export function isAllowedAudioStreamUrl(rawUrl: string): boolean {
   try {
@@ -123,13 +133,91 @@ export function isAllowedAudioStreamUrl(rawUrl: string): boolean {
     if (host.endsWith('.googlevideo.com') && host.length > '.googlevideo.com'.length) {
       return true;
     }
-    if (host === 'aac.saavncdn.com') {
+    if (TRUSTED_DIRECT_STREAM_HOSTS.has(host)) {
+      return true;
+    }
+    if (
+      host.startsWith('pipedproxy') &&
+      (host.endsWith('.kavin.rocks') ||
+        host.endsWith('.private.coffee') ||
+        host.endsWith('.adminforge.de'))
+    ) {
       return true;
     }
     return false;
   } catch {
     return false;
   }
+}
+
+export interface SelectableAudioFormat {
+  url?: string;
+  mimeType?: string;
+  bitrate?: number;
+  contentLength?: string;
+  audioTrack?: {
+    id?: string;
+    displayName?: string;
+    audioIsDefault?: boolean;
+  };
+}
+
+/**
+ * Selects the best browser-playable stereo audio track from YouTube adaptive formats.
+ * Avoids multi-channel surround codecs (ec-3/ac-3) that mute vocals in <audio> and avoids
+ * non-default dubbed/descriptive audio tracks whenever a default or original track is present.
+ */
+export function pickBestYouTubeAudioFormat<T extends SelectableAudioFormat>(formats: T[]): T | null {
+  const validAudio = formats.filter((f) => {
+    if (!f.url || !f.mimeType) return false;
+    const lowerUrl = f.url.toLowerCase();
+    if (lowerUrl.includes('.m3u8') || lowerUrl.includes('/manifest/hls_')) return false;
+    const lowerMime = f.mimeType.toLowerCase();
+    if (!lowerMime.startsWith('audio/')) return false;
+    if (/codecs="[^"]*(ec-3|ac-3|dtsc)/i.test(lowerMime)) return false;
+    return isAllowedAudioStreamUrl(f.url);
+  });
+
+  if (validAudio.length === 0) return null;
+
+  const hasExplicitDefault = validAudio.some((f) => f.audioTrack?.audioIsDefault === true);
+  const trackFiltered = hasExplicitDefault
+    ? validAudio.filter((f) => f.audioTrack?.audioIsDefault !== false)
+    : validAudio.filter((f) => {
+        const display = (f.audioTrack?.displayName || '').toLowerCase();
+        return !display.includes('descriptive');
+      });
+
+  const pool = trackFiltered.length > 0 ? trackFiltered : validAudio;
+
+  const scoreFormat = (f: SelectableAudioFormat): number => {
+    const mime = (f.mimeType || '').toLowerCase();
+    let score = 0;
+    if (mime.startsWith('audio/mp4')) {
+      score += mime.includes('mp4a.40.5') ? 8_500 : 10_000;
+    } else if (mime.startsWith('audio/webm')) {
+      score += mime.includes('opus') ? 6_000 : 4_500;
+    } else {
+      score += 1_500;
+    }
+
+    if (f.audioTrack?.audioIsDefault === true) score += 20_000;
+    else if (!f.audioTrack || (f.audioTrack.displayName || '').toLowerCase().includes('original')) {
+      score += 5_000;
+    }
+
+    const bitrateKbps = Math.round((f.bitrate || 0) / 1000);
+    if (bitrateKbps >= 96 && bitrateKbps <= 256) {
+      score += 1_500 + bitrateKbps;
+    } else {
+      score += Math.min(bitrateKbps, 500);
+    }
+
+    return score;
+  };
+
+  const sorted = [...pool].sort((a, b) => scoreFormat(b) - scoreFormat(a));
+  return sorted[0] ?? null;
 }
 
 /**
@@ -160,8 +248,11 @@ const DISALLOWED_FALLBACK_VARIANTS = [
   'remix',
   'lofi',
   'lo-fi',
+  'lo fi',
   'slowed',
   'sped up',
+  'sped-up',
+  'speed up',
   'reverb',
   '8d',
   'ringtone',
@@ -173,7 +264,73 @@ const DISALLOWED_FALLBACK_VARIANTS = [
   'made famous',
   'melody version',
   'piano version',
+  'bgm',
+  'theme',
+  'flute',
+  'piano',
+  'guitar',
+  'violin',
+  'sax',
+  'saxophone',
+  'cello',
+  'sitar',
+  'harmonium',
+  'trumpet',
+  'beats',
+  'type beat',
+  'acoustic',
+  'unplugged',
+  'orchestra',
+  'orchestral',
+  'symphony',
+  'mashup',
+  'medley',
+  'reprise',
+  'dialogue',
+  'monologue',
+  'bass boosted',
+  'whistle',
+  'music only',
+  'vocals only',
+  'acapella',
+  'a cappella',
+  'minus one',
+  'soundtrack',
+  'background score',
+  'chillhop',
+  'dj mix',
 ] as const;
+
+const UNSUBSTITUTABLE_TARGET_MARKERS = [
+  'mashup',
+  'medley',
+  'slowed',
+  'reverb',
+  'lofi',
+  'lo-fi',
+  'lo fi',
+  'nightcore',
+  '8d',
+  'remix',
+  'unplugged',
+  'acoustic',
+  'karaoke',
+  'instrumental',
+  'cover',
+  'bgm',
+  'live performance',
+  'full concert',
+  'podcast',
+  'interview',
+  'dialogue',
+  'full movie',
+  'trailer',
+  'teaser',
+  'tutorial',
+] as const;
+
+const CHANNEL_NOISE_REGEX =
+  /\b(vevo|topic|official|music|records|recordz|studios|studio|channel|7clouds.*|t-series|sony music.*|zee music.*|yrf|tips.*|saregama.*|speed records.*|white hill.*|desi music.*|hindi|punjabi|english|tamil|telugu|bollywood|lyrics|lyrical|hits|songs|song)\b/gi;
 
 function decodeBasicEntities(value: string): string {
   return value
@@ -190,6 +347,14 @@ function tokenizeWords(value: string): Set<string> {
       .split(/\s+/)
       .filter((w) => w.length > 1)
   );
+}
+
+function cleanChannelArtist(artist?: string): string {
+  return decodeBasicEntities(artist || '')
+    .replace(CHANNEL_NOISE_REGEX, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -210,14 +375,7 @@ export function buildAudioFallbackSearchQuery(title: string, artist?: string): s
     .replace(/\s+/g, ' ')
     .trim();
 
-  const cleanedArtist = decodeBasicEntities(artist || '')
-    .replace(
-      /\b(vevo|topic|official|music|records|7clouds.*|t-series|sony music.*|zee music.*|yrf|tips.*|saregama.*)\b/gi,
-      ' '
-    )
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleanedArtist = cleanChannelArtist(artist);
 
   if (cleanedArtist) {
     const firstArtistWord = cleanedArtist.toLowerCase().split(' ')[0];
@@ -234,65 +392,99 @@ export interface AudioFallbackCandidate {
   durationSec: number;
 }
 
-export const MIN_FALLBACK_MATCH_SCORE = 65;
+export const MIN_FALLBACK_MATCH_SCORE = 80;
 
 /**
  * Scores a fallback studio audio candidate against the target YouTube track.
- * Hard-rejects karaoke/instrumental/cover/remix knockoffs unless requested in the title,
- * and ensures duration stays closely aligned for synchronized room playback.
+ * Hard-rejects karaoke/instrumental/cover/remix knockoffs, refuses to substitute studio
+ * tracks when the YouTube video is explicitly a mashup/slowed/live/remix video, requires
+ * real artist alignment when the track artist is known, and keeps duration tightly aligned.
  */
 export function scoreAudioFallbackCandidate(
   candidate: AudioFallbackCandidate,
   target: { title: string; artist?: string; durationSec?: number }
 ): number {
-  const candTitle = decodeBasicEntities(candidate.title || '');
-  const candSubtitle = decodeBasicEntities(candidate.subtitle || '');
-  const combinedCand = `${candTitle} ${candSubtitle}`.toLowerCase();
+  const candTitleRaw = decodeBasicEntities(candidate.title || '');
+  const candSubtitleRaw = decodeBasicEntities(candidate.subtitle || '');
+  const combinedCandLower = `${candTitleRaw} ${candSubtitleRaw}`.toLowerCase();
   const targetOrigLower = decodeBasicEntities(target.title || '').toLowerCase();
 
-  for (const variant of DISALLOWED_FALLBACK_VARIANTS) {
-    if (combinedCand.includes(variant) && !targetOrigLower.includes(variant)) {
+  for (const marker of UNSUBSTITUTABLE_TARGET_MARKERS) {
+    if (new RegExp(`\\b${marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(targetOrigLower)) {
       return -1;
     }
   }
 
+  for (const variant of DISALLOWED_FALLBACK_VARIANTS) {
+    if (combinedCandLower.includes(variant) && !targetOrigLower.includes(variant)) {
+      return -1;
+    }
+  }
+
+  const candTitleNormalized = candTitleRaw
+    .replace(/\((?:from|feat\.?|ft\.?)[^)]*\)/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
   const targetTitleClean = buildAudioFallbackSearchQuery(target.title, '');
   const targetTokens = tokenizeWords(targetTitleClean);
-  const candTokens = tokenizeWords(candTitle);
+  const candTokens = tokenizeWords(candTitleNormalized);
   if (targetTokens.size === 0 || candTokens.size === 0) return -1;
 
-  let overlap = 0;
+  const cleanedArtist = cleanChannelArtist(target.artist);
+  const artistTokens = tokenizeWords(cleanedArtist);
+  const candCombinedTokens = tokenizeWords(`${candTitleRaw} ${candSubtitleRaw}`);
+
+  // When a non-label artist is known, require at least one artist token match
+  let artistMatches = 0;
+  for (const w of artistTokens) {
+    if (candCombinedTokens.has(w)) artistMatches += 1;
+  }
+  if (artistTokens.size > 0 && artistMatches === 0) {
+    return -1;
+  }
+
+  // Exclude known artist tokens from targetTitleTokens ONLY when they already matched in the candidate
+  const effectiveTargetTokens = new Set<string>();
   for (const w of targetTokens) {
+    if (artistTokens.has(w) && candCombinedTokens.has(w) && !candTokens.has(w)) {
+      continue;
+    }
+    effectiveTargetTokens.add(w);
+  }
+  if (effectiveTargetTokens.size === 0) return -1;
+
+  let overlap = 0;
+  for (const w of effectiveTargetTokens) {
     if (candTokens.has(w)) overlap += 1;
   }
   if (overlap === 0) return -1;
 
-  const recall = overlap / targetTokens.size;
+  const recall = overlap / effectiveTargetTokens.size;
   const precision = overlap / candTokens.size;
-  // Require meaningful title alignment (handles YouTube titles that also embed artist names)
-  if (precision < 0.5 && recall < 0.5) return -1;
+  if (recall < 0.6 || precision < 0.6) return -1;
 
   let score = recall * 45 + precision * 35;
 
-  // Artist / subtitle overlap bonus
-  const artistTokens = tokenizeWords(`${target.artist || ''} ${target.title || ''}`);
-  const subTokens = tokenizeWords(candSubtitle);
-  let artistMatches = 0;
+  // Subtitle/artist alignment bonus
+  const subTokens = tokenizeWords(candSubtitleRaw);
+  let subtitleArtistMatches = 0;
   for (const w of artistTokens) {
-    if (subTokens.has(w)) artistMatches += 1;
+    if (subTokens.has(w)) subtitleArtistMatches += 1;
   }
-  score += Math.min(20, artistMatches * 7);
+  score += Math.min(25, subtitleArtistMatches * 10);
 
-  // Duration closeness is vital so Audio/Lyrics/Video listeners stay in sync
+  // Strict duration closeness keeps lyrics/video/audio listeners in sync and prevents alt versions
   const targetDur = Number(target.durationSec || 0);
   const candDur = Number(candidate.durationSec || 0);
   if (targetDur > 0 && candDur > 0) {
     const diff = Math.abs(targetDur - candDur);
-    if (diff <= 5) score += 35;
-    else if (diff <= 15) score += 25;
-    else if (diff <= 30) score += 10;
+    if (diff <= 4) score += 30;
+    else if (diff <= 10) score += 18;
+    else if (diff <= 15) score += 5;
     else return -1;
   }
 
   return Math.round(score);
 }
+

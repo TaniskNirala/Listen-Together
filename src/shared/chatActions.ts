@@ -151,3 +151,78 @@ export function applyChatMessageDelete(
   }
   return result;
 }
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * Returns a YYYY-MM-DD key in the caller's local calendar timezone, or null for invalid timestamps.
+ */
+export function getChatLocalDateKey(isoOrDate: string | number | Date): string | null {
+  const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * Returns true when a message should display a date header before it (first message or crosses a local calendar day).
+ */
+export function shouldShowChatDateDivider(
+  previousCreatedAt: string | null | undefined,
+  currentCreatedAt: string
+): boolean {
+  const currentKey = getChatLocalDateKey(currentCreatedAt);
+  if (!currentKey) return false;
+  if (!previousCreatedAt) return true;
+  const previousKey = getChatLocalDateKey(previousCreatedAt);
+  return previousKey !== currentKey;
+}
+
+/**
+ * Formats a concise human-friendly calendar day header ('Today', 'Yesterday', 'Mon, Dec 14', or 'Mon, Dec 14, 2025').
+ */
+export function formatChatDateDividerLabel(
+  isoOrDate: string | number | Date,
+  nowMs: number = Date.now(),
+  locale?: string
+): string {
+  const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  const dateKey = getChatLocalDateKey(date);
+  if (!dateKey) return '';
+
+  const now = new Date(nowMs);
+  const todayKey = getChatLocalDateKey(now);
+  if (dateKey === todayKey) return 'Today';
+
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (dateKey === getChatLocalDateKey(yesterday)) return 'Yesterday';
+
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return new Intl.DateTimeFormat(locale, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  }).format(date);
+}
+
+/**
+ * Formats full date + time for message timestamp tooltips so older messages retain exact date context.
+ */
+export function formatChatFullDateTime(
+  isoOrDate: string | number | Date,
+  locale?: string
+): string {
+  const date = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat(locale, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+

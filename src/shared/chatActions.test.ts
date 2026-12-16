@@ -10,8 +10,12 @@ import {
   clampChatPageLimit,
   DEFAULT_CHAT_PAGE_SIZE,
   DELETED_REPLY_PLACEHOLDER,
+  formatChatDateDividerLabel,
+  formatChatFullDateTime,
+  getChatLocalDateKey,
   MAX_CHAT_PAGE_SIZE,
   mergeOlderChatMessages,
+  shouldShowChatDateDivider,
   validateEditedChatBody,
 } from './chatActions';
 
@@ -153,4 +157,37 @@ test('mergeOlderChatMessages prepends older pages chronologically without duplic
   );
   assert.equal(merged[2].body, 'third');
 });
+
+test('chat date divider helpers distinguish Today, Yesterday, same-year dates, and prior-year dates', () => {
+  const now = new Date(2026, 11, 16, 18, 30, 0); // Dec 16, 2026 local
+  const todayMsg = new Date(2026, 11, 16, 9, 15, 0);
+  const yesterdayMsg = new Date(2026, 11, 15, 23, 45, 0);
+  const olderSameYearMsg = new Date(2026, 10, 8, 14, 0, 0);
+  const priorYearMsg = new Date(2025, 11, 31, 20, 0, 0);
+
+  assert.equal(getChatLocalDateKey(todayMsg), '2026-12-16');
+  assert.equal(getChatLocalDateKey('not-a-date'), null);
+
+  assert.equal(formatChatDateDividerLabel(todayMsg, now.getTime(), 'en-US'), 'Today');
+  assert.equal(formatChatDateDividerLabel(yesterdayMsg, now.getTime(), 'en-US'), 'Yesterday');
+
+  const olderLabel = formatChatDateDividerLabel(olderSameYearMsg, now.getTime(), 'en-US');
+  assert.ok(olderLabel.includes('Nov') && olderLabel.includes('8'), `Unexpected same-year label: ${olderLabel}`);
+  assert.equal(olderLabel.includes('2026'), false);
+
+  const priorYearLabel = formatChatDateDividerLabel(priorYearMsg, now.getTime(), 'en-US');
+  assert.ok(
+    priorYearLabel.includes('Dec') && priorYearLabel.includes('31') && priorYearLabel.includes('2025'),
+    `Unexpected prior-year label: ${priorYearLabel}`
+  );
+
+  assert.equal(shouldShowChatDateDivider(null, todayMsg.toISOString()), true);
+  assert.equal(shouldShowChatDateDivider(todayMsg.toISOString(), new Date(2026, 11, 16, 22, 0, 0).toISOString()), false);
+  assert.equal(shouldShowChatDateDivider(yesterdayMsg.toISOString(), todayMsg.toISOString()), true);
+  assert.equal(shouldShowChatDateDivider(todayMsg.toISOString(), 'invalid-date'), false);
+
+  const fullStamp = formatChatFullDateTime(olderSameYearMsg, 'en-US');
+  assert.ok(fullStamp.includes('Nov') && fullStamp.includes('2026'), `Unexpected full timestamp: ${fullStamp}`);
+});
+
 

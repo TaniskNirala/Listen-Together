@@ -27,7 +27,11 @@ import { formatDuration } from '../shared/sync';
 import { buildReplySnippet } from '../shared/validation';
 import type { ChatLyricTag, ChatMessage, GlobalRole, RoomListener, RoomRole } from '../shared/types';
 import { EmojiText } from './EmojiGlyph';
-import { ReactionPicker } from './ReactionPicker';
+import {
+  ReactionPicker,
+  ReactionTrayContent,
+  useReactionPickerState,
+} from './ReactionPicker';
 
 interface ChatPanelProps {
   messages: ChatMessage[];
@@ -92,6 +96,9 @@ export function ChatPanel({
   const prevLastMsgIdRef = useRef<string | null>(null);
   const prevScrollHeightRef = useRef<number>(0);
   const didInitialScrollRef = useRef<boolean>(false);
+  const isNearBottomRef = useRef<boolean>(true);
+  const reactionContainerRef = useRef<HTMLDivElement | null>(null);
+  const reactionController = useReactionPickerState(onSendReaction);
 
   const messagesById = useMemo(() => {
     const map = new Map<string, ChatMessage>();
@@ -170,7 +177,17 @@ export function ChatPanel({
     prevFirstMsgIdRef.current = firstId;
     prevLastMsgIdRef.current = lastId;
     prevScrollHeightRef.current = listEl.scrollHeight;
+    isNearBottomRef.current =
+      listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180;
   }, [messages, currentUserId, currentUsername]);
+
+  useLayoutEffect(() => {
+    const listEl = listRef.current;
+    if (!listEl || !reactionController.open) return;
+    if (isNearBottomRef.current) {
+      listEl.scrollTop = listEl.scrollHeight;
+    }
+  }, [reactionController.open]);
 
   const handleRequestOlder = () => {
     if (!hasMoreMessages || loadingOlderMessages || !onLoadOlderMessages) return;
@@ -183,6 +200,8 @@ export function ChatPanel({
   const handleListScroll = () => {
     const listEl = listRef.current;
     if (!listEl) return;
+    isNearBottomRef.current =
+      listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 180;
     if (listEl.scrollTop <= 48 && hasMoreMessages && !loadingOlderMessages && onLoadOlderMessages) {
       prevScrollHeightRef.current = listEl.scrollHeight;
       onLoadOlderMessages();
@@ -301,7 +320,7 @@ export function ChatPanel({
   const visibleActiveUsers = [...inChatListeners, ...onScreenListeners];
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full min-h-0 flex-col">
       {/* Live On-Screen Chat Presence Bar */}
       <div
         data-testid="chat-presence-bar"
@@ -778,13 +797,31 @@ export function ChatPanel({
         <div ref={endRef} />
       </div>
 
-      {/* Quick Reactions + Expanded Picker */}
-      <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-3 py-2 dark:border-[#1E2636]">
-        <span className="hidden text-[11px] font-medium text-slate-500 sm:inline dark:text-slate-400">
-          React
-        </span>
-        <div className="flex flex-1 justify-end">
-          <ReactionPicker onSendReaction={onSendReaction} align="right" compact />
+      {/* Docked Reactions Tray + Quick Reactions (keeps new messages visible above) */}
+      <div ref={reactionContainerRef} className="shrink-0">
+        {reactionController.open && (
+          <div
+            role="dialog"
+            aria-label="All reactions"
+            data-testid="reactions-docked-tray"
+            className="border-t border-slate-200 bg-slate-50/95 p-2.5 dark:border-[#1E2636] dark:bg-[#131822]"
+          >
+            <ReactionTrayContent controller={reactionController} docked />
+          </div>
+        )}
+        <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-3 py-2 dark:border-[#1E2636]">
+          <span className="hidden text-[11px] font-medium text-slate-500 sm:inline dark:text-slate-400">
+            React
+          </span>
+          <div className="flex flex-1 justify-end">
+            <ReactionPicker
+              onSendReaction={onSendReaction}
+              controller={reactionController}
+              containerRef={reactionContainerRef}
+              hidePopover
+              compact
+            />
+          </div>
         </div>
       </div>
 

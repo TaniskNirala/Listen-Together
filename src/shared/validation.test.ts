@@ -99,6 +99,18 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised re
   assert.equal(normalizeReactionEmoji('✌️ Bye'), '✌️ Bye');
   assert.equal(normalizeReactionEmoji('bye'), '✌️ Bye');
   assert.equal(normalizeReactionEmoji('goodbye'), '✌️ Bye');
+  assert.equal(normalizeReactionEmoji('💯 Ek Number'), '💯 Ek Number');
+  assert.equal(normalizeReactionEmoji('ek number'), '💯 Ek Number');
+  assert.equal(normalizeReactionEmoji('🎧 Vibe Hai'), '🎧 Vibe Hai');
+  assert.equal(normalizeReactionEmoji('vibe hai'), '🎧 Vibe Hai');
+  assert.equal(normalizeReactionEmoji('🥹 Miss You'), '🥹 Miss You');
+  assert.equal(normalizeReactionEmoji('miss u'), '🥹 Miss You');
+  assert.equal(normalizeReactionEmoji('💥 Banger'), '💥 Banger');
+  assert.equal(normalizeReactionEmoji('banger'), '💥 Banger');
+  assert.equal(normalizeReactionEmoji('👑 Iconic'), '👑 Iconic');
+  assert.equal(normalizeReactionEmoji('iconic'), '👑 Iconic');
+  assert.equal(normalizeReactionEmoji('🥂 Cheers'), '🥂 Cheers');
+  assert.equal(normalizeReactionEmoji('cheers'), '🥂 Cheers');
 
   assert.equal(getSpecialReaction('❤️ I Love You')?.id, 'love_you');
   assert.equal(getSpecialReaction('🫶 Us')?.id, 'us');
@@ -108,6 +120,12 @@ test('normalizeReactionEmoji accepts 100+ unique emojis, special personalised re
   assert.equal(getSpecialReaction('👉 Tu')?.id, 'tu');
   assert.equal(getSpecialReaction('👋 Welcome')?.id, 'welcome');
   assert.equal(getSpecialReaction('✌️ Bye')?.id, 'bye');
+  assert.equal(getSpecialReaction('💯 Ek Number')?.id, 'ek_number');
+  assert.equal(getSpecialReaction('🎧 Vibe Hai')?.id, 'vibe_hai');
+  assert.equal(getSpecialReaction('🥹 Miss You')?.id, 'miss_you');
+  assert.equal(getSpecialReaction('💥 Banger')?.id, 'banger');
+  assert.equal(getSpecialReaction('👑 Iconic')?.id, 'iconic');
+  assert.equal(getSpecialReaction('🥂 Cheers')?.id, 'cheers');
   assert.equal(getSpecialReaction('🔥'), null);
 
   assert.equal(normalizeReactionEmoji('💩'), null);
@@ -158,6 +176,12 @@ test('getReactionAnimationVariant maps laughing, hype, heart, sob, ghost, ice cr
   assert.equal(getReactionAnimationVariant('👉 Tu'), 'laugh');
   assert.equal(getReactionAnimationVariant('👋 Welcome'), 'welcome');
   assert.equal(getReactionAnimationVariant('✌️ Bye'), 'bye');
+  assert.equal(getReactionAnimationVariant('💯 Ek Number'), 'fire');
+  assert.equal(getReactionAnimationVariant('🎧 Vibe Hai'), 'party');
+  assert.equal(getReactionAnimationVariant('🥹 Miss You'), 'love');
+  assert.equal(getReactionAnimationVariant('💥 Banger'), 'shock');
+  assert.equal(getReactionAnimationVariant('👑 Iconic'), 'party');
+  assert.equal(getReactionAnimationVariant('🥂 Cheers'), 'party');
   assert.equal(getReactionAnimationVariant('☕'), null);
 });
 

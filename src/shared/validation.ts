@@ -72,7 +72,13 @@ export type SpecialReactionId =
   | 'kya_baat'
   | 'dil_se'
   | 'welcome'
-  | 'bye';
+  | 'bye'
+  | 'ek_number'
+  | 'vibe_hai'
+  | 'miss_you'
+  | 'banger'
+  | 'iconic'
+  | 'cheers';
 
 export type SpecialReactionToken =
   | '❤️ I Love You'
@@ -84,7 +90,13 @@ export type SpecialReactionToken =
   | '🔥 Kya Baat'
   | '🤍 Dil Se'
   | '👋 Welcome'
-  | '✌️ Bye';
+  | '✌️ Bye'
+  | '💯 Ek Number'
+  | '🎧 Vibe Hai'
+  | '🥹 Miss You'
+  | '💥 Banger'
+  | '👑 Iconic'
+  | '🥂 Cheers';
 
 export interface SpecialReactionDefinition {
   id: SpecialReactionId;
@@ -93,7 +105,6 @@ export interface SpecialReactionDefinition {
   shortLabel: string;
   emoji: string;
   accentEmoji: string;
-  subtitle: string;
 }
 
 export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
@@ -104,7 +115,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'ILY',
     emoji: '❤️',
     accentEmoji: '💘',
-    subtitle: 'Glowing love',
   },
   {
     id: 'us',
@@ -113,7 +123,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Us',
     emoji: '🫶',
     accentEmoji: '♾️',
-    subtitle: 'Just the two of us',
   },
   {
     id: 'relatable',
@@ -122,7 +131,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Relatable',
     emoji: '🥹',
     accentEmoji: '🎯',
-    subtitle: 'Hit right in the feels',
   },
   {
     id: 'dikho_seekho_kuch',
@@ -131,7 +139,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Seekho',
     emoji: '👀',
     accentEmoji: '💡',
-    subtitle: 'Take notes fr',
   },
   {
     id: 'aap',
@@ -140,7 +147,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Aap',
     emoji: '🙏',
     accentEmoji: '✨',
-    subtitle: 'Full respect & pyaar',
   },
   {
     id: 'tu',
@@ -149,7 +155,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Tu',
     emoji: '👉',
     accentEmoji: '😏',
-    subtitle: 'Apna hi vibe',
   },
   {
     id: 'kya_baat',
@@ -158,7 +163,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Kya Baat',
     emoji: '👏',
     accentEmoji: '🔥',
-    subtitle: 'Absolute perfection',
   },
   {
     id: 'dil_se',
@@ -167,7 +171,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Dil Se',
     emoji: '🫂',
     accentEmoji: '🤍',
-    subtitle: 'From the heart',
   },
   {
     id: 'welcome',
@@ -176,7 +179,6 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Welcome',
     emoji: '👋',
     accentEmoji: '🎉',
-    subtitle: 'Glad you tuned in',
   },
   {
     id: 'bye',
@@ -185,7 +187,54 @@ export const SPECIAL_REACTIONS: readonly SpecialReactionDefinition[] = [
     shortLabel: 'Bye',
     emoji: '✌️',
     accentEmoji: '🌙',
-    subtitle: 'Catch you next track',
+  },
+  {
+    id: 'ek_number',
+    token: '💯 Ek Number',
+    label: 'Ek Number',
+    shortLabel: '1 No.',
+    emoji: '💯',
+    accentEmoji: '🤌',
+  },
+  {
+    id: 'vibe_hai',
+    token: '🎧 Vibe Hai',
+    label: 'Vibe Hai',
+    shortLabel: 'Vibe',
+    emoji: '🎧',
+    accentEmoji: '✨',
+  },
+  {
+    id: 'miss_you',
+    token: '🥹 Miss You',
+    label: 'Miss You',
+    shortLabel: 'Miss U',
+    emoji: '🥹',
+    accentEmoji: '🩷',
+  },
+  {
+    id: 'banger',
+    token: '💥 Banger',
+    label: 'Banger',
+    shortLabel: 'Banger',
+    emoji: '💥',
+    accentEmoji: '🔥',
+  },
+  {
+    id: 'iconic',
+    token: '👑 Iconic',
+    label: 'Iconic',
+    shortLabel: 'Iconic',
+    emoji: '👑',
+    accentEmoji: '💎',
+  },
+  {
+    id: 'cheers',
+    token: '🥂 Cheers',
+    label: 'Cheers',
+    shortLabel: 'Cheers',
+    emoji: '🥂',
+    accentEmoji: '🎉',
   },
 ] as const;
 
@@ -308,6 +357,21 @@ const REACTION_ALIAS_MAP: Record<string, ReactionEmoji> = {
   'goodbye': '✌️ Bye',
   '✌️ bye': '✌️ Bye',
   '👋 bye': '✌️ Bye',
+  'ek number': '💯 Ek Number',
+  '1 number': '💯 Ek Number',
+  '💯 ek number': '💯 Ek Number',
+  'vibe hai': '🎧 Vibe Hai',
+  '🎧 vibe hai': '🎧 Vibe Hai',
+  'miss you': '🥹 Miss You',
+  'miss u': '🥹 Miss You',
+  '🥹 miss you': '🥹 Miss You',
+  'banger': '💥 Banger',
+  '💥 banger': '💥 Banger',
+  '🔥 banger': '💥 Banger',
+  'iconic': '👑 Iconic',
+  '👑 iconic': '👑 Iconic',
+  'cheers': '🥂 Cheers',
+  '🥂 cheers': '🥂 Cheers',
 };
 
 export type ReactionAnimationVariant =
@@ -347,14 +411,21 @@ export function getReactionAnimationVariant(raw: string): ReactionAnimationVaria
       case 'love_you':
       case 'us':
       case 'dil_se':
+      case 'miss_you':
         return 'love';
       case 'relatable':
         return 'sob';
       case 'dikho_seekho_kuch':
+      case 'banger':
         return 'shock';
       case 'aap':
       case 'kya_baat':
+      case 'vibe_hai':
+      case 'iconic':
+      case 'cheers':
         return 'party';
+      case 'ek_number':
+        return 'fire';
       case 'tu':
         return 'laugh';
       case 'welcome':
